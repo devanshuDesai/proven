@@ -1,0 +1,142 @@
+//! The engine crate on a prepared dataset: build a segment from the raw vectors, search it, score
+//! the returned rows the way a host would, and compare with the ground truth.
+//!
+//! Usage: provenlab <dataset dir> [--k 10] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1]
+
+use memmap2::Mmap;
+use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
+use std::{env, fs, fs::File, path::Path, time::Instant};
+
+fn floats(m: &[u8]) -> &[f32] {
+    // SAFETY: page-aligned (or Vec-allocated, 4-aligned in practice) bytes of little-endian f32s.
+    unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<f32>(), m.len() / 4) }
+}
+
+/// (instructions retired, cycles) of this process so far. Wall time means little on a loaded
+/// machine; these do not move with the load (the search is one thread, the others are asleep).
+fn counters() -> (u64, u64) {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    let mut info = [0u64; 64]; // rusage_info_v4: instructions and cycles are its 32nd and 33rd words
+    // SAFETY: the buffer is larger than any rusage_info flavor.
+    unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) };
+    (info[31], info[32])
+}
+
+fn sqdist(a: &[f32], b: &[f32]) -> f64 {
+    a.iter().zip(b).map(|(&x, &y)| (x as f64 - y as f64) * (x as f64 - y as f64)).sum()
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let opt = |name: &str, default: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone()).unwrap_or(default.into());
+    let dir = Path::new(&args[1]);
+    let (k, nq): (usize, usize) = (opt("--k", "10").parse().unwrap(), opt("--nq", "200").parse().unwrap());
+    let meta = fs::read_to_string(dir.join("meta.json")).unwrap();
+    let num = |key: &str| -> usize { meta.split(&format!("\"{key}\": ")).nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap() };
+    let (n, d, gt_k) = (num("n"), num("d"), num("gt_k"));
+    // SAFETY: a read-only map of a file nothing rewrites while the lab runs.
+    let base = unsafe { Mmap::map(&File::open(dir.join("base.f32")).unwrap()).unwrap() };
+    let (base, queries, gt) = (floats(&base), fs::read(dir.join("queries.f32")).unwrap(), fs::read(dir.join("gt.i32")).unwrap());
+    let queries = floats(&queries);
+    let gt: Vec<i32> = gt.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+
+    let mut o = BuildOptions::default();
+    // The prepared cosine datasets are unit vectors already, so L2 on them ranks the same.
+    o.metric = if meta.contains("\"cos\"") && args.iter().any(|a| a == "--cosine") { Metric::Cosine } else { Metric::L2 };
+    o.lists = opt("--lists", "0").parse().unwrap();
+    o.copies = opt("--copies", "0").parse().unwrap();
+    o.rest = opt("--rest", "0.006").parse().unwrap();
+    o.sketch = opt("--sketch", "auto").parse().ok(); // a number of coordinates, 0 for none; anything else lets the build choose
+    o.levels = opt("--levels", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let t = Instant::now();
+    let bytes = build(base, d, &ids, &o).unwrap();
+    let build_s = t.elapsed().as_secs_f64();
+    // The allocator's large blocks are 16-aligned; a second copy of a segment this size would not fit beside it.
+    assert!(bytes.as_ptr() as usize % 8 == 0, "the segment's bytes are not 8-aligned");
+    let seg = Segment::from_bytes(&bytes).unwrap();
+    println!("built n={n} d={d} lists={} bytes_per_row={:.0} build_s={build_s:.1}", seg.lists(), bytes.len() as f64 / n as f64);
+
+    let mut scratch = Scratch::default();
+    {
+        // What a query costs before it reads a row: a d x d rotation, here on stand-in numbers.
+        let dot = |b: &[f32], a: &[f32]| -> f32 {
+            let mut s = [0f32; 16];
+            for (b, a) in b.chunks_exact(16).zip(a.chunks_exact(16)) {
+                for i in 0..16 {
+                    s[i] = b[i].mul_add(a[i], s[i]);
+                }
+            }
+            s.iter().sum()
+        };
+        let (m, a) = (&base[..d * d], &queries[..d]);
+        let c0 = counters();
+        let mut sink = 0f32;
+        for _ in 0..100 {
+            sink += m.chunks_exact(d).map(|row| dot(row, std::hint::black_box(a))).sum::<f32>();
+        }
+        let c1 = counters();
+        println!("rotation_kinstr={:.0} kcycles={:.0} ({sink:e})", (c1.0 - c0.0) as f64 / 1e5, (c1.1 - c0.1) as f64 / 1e5);
+    }
+    let tail: f64 = opt("--tail", "1.0").parse().unwrap();
+    let passes: usize = opt("--passes", "1").parse().unwrap();
+    for probes in opt("--probes", "0").split(',').map(|s| s.parse::<usize>().unwrap()) {
+        let (mut ms, mut found, mut same, mut fetched, mut work) = (vec![f64::INFINITY; nq], 0, 0, 0, (0u64, 0u64));
+        let mut settled = 0usize;
+        let mut cycles = vec![u64::MAX; nq];
+        for pass in 0..=passes {
+            scratch = Scratch::default();
+            // the first pass warms the caches and is not counted; of the others each query keeps
+            // its best time and fewest cycles (on a shared machine the best is the least disturbed)
+            (found, same, fetched, work) = (0, 0, 0, (0, 0));
+            settled = 0;
+            for qi in 0..nq {
+                let q = &queries[qi * d..][..d];
+                let (t, before) = (Instant::now(), counters());
+                let hits = seg.search_with(q, k, probes, Tolerance::default(), None, tail, &mut scratch);
+                let took = t.elapsed().as_secs_f64() * 1e3;
+                let after = counters();
+                work = (work.0 + after.0 - before.0, work.1 + after.1 - before.1);
+                if pass == 0 {
+                    continue;
+                }
+                (ms[qi], cycles[qi]) = (ms[qi].min(took), cycles[qi].min(after.1 - before.1));
+                // the host's part: score what came back, keep the best k
+                fetched += hits.len();
+                // rows whose bounds overlap no other row's: a host that trusts the bounds need not score them
+                let mut reach = f64::NEG_INFINITY;
+                for (i, h) in hits.iter().enumerate() {
+                    settled += (h.upper.is_finite() && h.lower > reach && hits.get(i + 1).is_none_or(|n| h.upper < n.lower)) as usize;
+                    reach = reach.max(h.upper);
+                }
+                let mut scored: Vec<(f64, u64)> = hits.iter().map(|h| (sqdist(&base[h.id as usize * d..][..d], q), h.id)).collect();
+                for (h, s) in hits.iter().zip(&scored) {
+                    assert!(o.metric == Metric::Cosine || (h.lower <= s.0 && s.0 <= h.upper), "bounds {}..{} miss {}", h.lower, h.upper, s.0);
+                }
+                scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                scored.truncate(k);
+                let want = &gt[qi * gt_k..][..k];
+                found += scored.iter().filter(|s| want.contains(&(s.1 as i32))).count();
+                same += scored.iter().map(|s| s.1 as i32).eq(want.iter().copied()) as usize;
+            }
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "k={k} probes={probes} tail={tail} recall={:.4} identical={same}/{nq} ms_median={:.3} ms_mean={:.3} ms_p95={:.3} host_fetches={:.1} settled={:.1} kinstr={:.0} kcycles={:.0} swept={:.0} passed={:.0} outlasted={:.0} finished={:.1}",
+            found as f64 / (nq * k) as f64,
+            ms[nq / 2],
+            ms.iter().sum::<f64>() / nq as f64,
+            ms[nq * 95 / 100],
+            fetched as f64 / nq as f64,
+            settled as f64 / nq as f64,
+            work.0 as f64 / nq as f64 / 1e3,
+            cycles.iter().sum::<u64>() as f64 / nq as f64 / 1e3,
+            scratch.swept as f64 / nq as f64,
+            scratch.passed as f64 / nq as f64,
+            scratch.outlasted as f64 / nq as f64,
+            scratch.finished as f64 / nq as f64
+        );
+    }
+}

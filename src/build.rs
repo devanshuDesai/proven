@@ -1,0 +1,623 @@
+//! Building a segment: centre, rotate to the PCA basis, partition, encode.
+//!
+//! Everything the bounds rely on is computed in f64 against the basis as it is stored (f32): the
+//! rotated coordinates, what each code got wrong, the norms of the uncovered coordinates, and how
+//! far the stored basis is from orthonormal.
+
+use crate::{Metric, FIXED, MAGIC, MAX_LEVELS};
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
+use rayon::prelude::*;
+use std::io;
+
+/// How to build a segment. `Default` suits most collections.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct BuildOptions {
+    pub metric: Metric,
+    /// Lists to partition the rows into; 0 picks one for about every 64 rows (short lists and many
+    /// of them: a search then reads few rows it does not need, and ranking the lists is cheap
+    /// because their centres are int8 too).
+    pub lists: usize,
+    /// Rotated coordinates per level, each a multiple of 16 and summing to the dimension rounded up
+    /// to 16; empty picks a sixth of them, the same again, then doubling (128, 128, 256, 256 for 768).
+    pub levels: Vec<usize>,
+    /// The int8 range covers this many standard deviations of each rotated coordinate.
+    pub clip: f32,
+    /// The share of rows also stored under a second list: the rows that lie where a search coming
+    /// for them is most likely to read the wrong list first. A search of some lists reads the
+    /// copies too; a search of every list never does. 0, the default, stores none: on 100k rows
+    /// the recall the copies add costs as many instructions as reading more lists would.
+    pub copies: f32,
+    /// Leading rotated coordinates each row keeps a sign bit for, beside four small numbers: its
+    /// sketch, which a search that is allowed to guess reads first and which settles most rows.
+    /// `None` takes as few (in 64s) as leave at most SKETCH_REST of the rows' variance past them:
+    /// 192 on Cohere's 768-dimension embeddings (32 bytes a row against the first level's 144),
+    /// 384 on OpenAI's 1,536. A number is rounded down to 16 and kept between the centres'
+    /// coordinates and the dimension; `Some(0)` keeps no sketches.
+    pub sketch: Option<usize>,
+    /// The share of the rows' variance that may be left without codes. The trailing rotated
+    /// coordinates that together hold less than this are kept as one norm a row: no codes for
+    /// them, no rows of the basis, and a query is not rotated into them. Their part of an inner
+    /// product is then bounded by the two norms instead of read, which widens a row's bounds by
+    /// about this share of the variance. At the default, 768-dimension Cohere embeddings keep
+    /// codes for 512 coordinates (the last 256 hold 0.5% of the variance): a third less to store
+    /// and a third less rotation. 0 codes every coordinate. Ignored when `levels` is given: they
+    /// then say how many coordinates are coded (fewer than the dimension is allowed).
+    pub rest: f32,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, copies: 0.0, sketch: None, rest: 0.006 }
+    }
+}
+
+const BLOCK: usize = 4096; // rows rotated at a time
+const KM_DIMS: usize = 128; // leading rotated coordinates the partition is trained on
+const KM_ITERS: usize = 10;
+const ROWS_PER_LIST: usize = 64;
+const FLAT_LISTS: usize = 1024; // up to here k-means compares every row with every centre
+const NEAR_GROUPS: usize = 24; // past it, a row is compared with the centres of this many groups
+const ROUNDS: usize = 6; // of Lloyd's steps over all the lists after the groups are split
+const SECOND_LISTS: usize = 16; // lists, nearest a row's own, that its second copy may go to
+const ALONG: f32 = 4.0; // how much more a second list's residual counts along the first's (SOAR's lambda)
+/// The share of the rows' variance a sketch may leave past its coordinates. What lies past them
+/// is what a sketch cannot see, and its allowance grows with it: on OpenAI's embeddings a third of
+/// the variance is past coordinate 192, and with 192 bits 14% of the rows a 512-list search read
+/// passed their sketch (0.9932 in 0.407 ms, kernel); with 384 bits, 15% past them, 1.8% passed
+/// (0.9930 in 0.311 ms), and 512 bits lost recall (0.9914). Cohere's have 16.5% past 192.
+const SKETCH_REST: f64 = 0.18;
+
+fn invalid(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+/// The first-level widths the scan has a kernel for, in 16-coordinate pieces.
+pub(crate) const FIRST_PIECES: [usize; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24];
+
+/// A first level of about a sixth of the coordinates (128 of 768, 256 of 1536: what measured best
+/// on embeddings of those sizes), a second as wide, then doubling.
+fn default_levels(dp: usize) -> Vec<usize> {
+    let first = FIRST_PIECES.iter().map(|p| p * 16).filter(|&w| w <= (dp / 6).max(16)).max().unwrap();
+    let mut levels = vec![first];
+    let mut covered = first;
+    while covered < dp {
+        let w = if levels.len() == MAX_LEVELS - 1 { dp - covered } else { (dp - covered).min(covered) };
+        levels.push(w);
+        covered += w;
+    }
+    levels
+}
+
+/// Rows `rows` of `vectors` as f64, scaled to unit length for cosine, minus `mean` if given.
+fn block(vectors: &[f32], d: usize, rows: std::ops::Range<usize>, metric: Metric, mean: Option<&[f32]>, out: &mut Vec<f64>) {
+    out.clear();
+    for r in rows {
+        let v = &vectors[r * d..][..d];
+        let scale = match metric {
+            Metric::L2 => 1.0,
+            Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
+        };
+        match mean {
+            Some(m) => out.extend(v.iter().zip(m).map(|(&x, &m)| x as f64 * scale - m as f64)),
+            None => out.extend(v.iter().map(|&x| x as f64 * scale)),
+        }
+    }
+}
+
+/// `x` (rows x d, row-major) times the transpose of `b` (k x d, row-major), into `out` (rows x k).
+macro_rules! times_transposed {
+    ($name:ident, $t:ty) => {
+        fn $name(x: &[$t], b: &[$t], d: usize, out: &mut [$t]) {
+            let (rows, k) = (x.len() / d, b.len() / d);
+            matmul(MatMut::from_row_major_slice_mut(out, rows, k), Accum::Replace, MatRef::from_row_major_slice(x, rows, d), MatRef::from_row_major_slice(b, k, d).transpose(), 1.0, Par::rayon(0));
+        }
+    };
+}
+times_transposed!(times_transposed_f32, f32);
+times_transposed!(times_transposed_f64, f64);
+
+/// The list of each row of `x` (rows x cd): the centroid with the smallest squared distance.
+fn assign(x: &[f32], cent: &[f32], cd: usize, out: &mut [u32]) {
+    let lists = cent.len() / cd;
+    let norms: Vec<f32> = cent.chunks_exact(cd).map(|c| c.iter().map(|v| v * v).sum()).collect();
+    let mut scores = vec![0f32; BLOCK * lists];
+    for (xb, ob) in x.chunks(BLOCK * cd).zip(out.chunks_mut(BLOCK)) {
+        let s = &mut scores[..ob.len() * lists];
+        times_transposed_f32(xb, cent, cd, s);
+        ob.par_iter_mut().zip(s.par_chunks_exact(lists)).for_each(|(o, row)| {
+            let mut best = (f32::INFINITY, 0);
+            for (i, (&dot, &n)) in row.iter().zip(&norms).enumerate() {
+                if n - 2.0 * dot < best.0 {
+                    best = (n - 2.0 * dot, i as u32);
+                }
+            }
+            *o = best.1;
+        });
+    }
+}
+
+/// Lloyd's k-means on a strided sample of `x` (n x cd); returns the centroids (lists x cd).
+fn kmeans(x: &[f32], cd: usize, lists: usize) -> Vec<f32> {
+    let n = x.len() / cd;
+    let take = n.min(128 * lists);
+    let sample: Vec<f32> = (0..take).flat_map(|i| x[(i * n / take) * cd..][..cd].iter().copied()).collect();
+    let mut cent: Vec<f32> = (0..lists).flat_map(|i| sample[(i * take / lists) * cd..][..cd].iter().copied()).collect();
+    let mut list = vec![0u32; take];
+    for _ in 0..KM_ITERS {
+        assign(&sample, &cent, cd, &mut list);
+        let (mut sum, mut count) = (vec![0f64; lists * cd], vec![0usize; lists]);
+        for (row, &l) in sample.chunks_exact(cd).zip(&list) {
+            count[l as usize] += 1;
+            for (s, &v) in sum[l as usize * cd..][..cd].iter_mut().zip(row) {
+                *s += v as f64;
+            }
+        }
+        for l in 0..lists {
+            // a list nobody chose keeps its centroid; it stays empty or picks rows up later
+            if count[l] > 0 {
+                for j in 0..cd {
+                    cent[l * cd + j] = (sum[l * cd + j] / count[l] as f64) as f32;
+                }
+            }
+        }
+    }
+    cent
+}
+
+/// Second lists for `share` of the rows: (row, list) pairs.
+///
+/// A search misses a row when the query lies on the far side of the row from its list's centre:
+/// the residual row - centre then points away from the query, and the list ranks low. A second
+/// list covers for that when its own residual is short and points another way, which is SOAR's
+/// loss, |r'|^2 + lambda (r . r' / |r|)^2, taken over the lists nearest the row's own. The rows
+/// that get a copy are those for which that loss is smallest against their first residual: the
+/// ones a second list serves best.
+fn second_lists(x: &[f32], cd: usize, cent: &[f32], list: &[u32], share: f32) -> Vec<(u32, u32)> {
+    let (n, lists) = (list.len(), cent.len() / cd);
+    let want = ((n as f64 * share as f64) as usize).min(n);
+    if want == 0 || lists < 2 {
+        return Vec::new();
+    }
+    let mut rows_of: Vec<Vec<u32>> = vec![Vec::new(); lists];
+    list.iter().enumerate().for_each(|(r, &l)| rows_of[l as usize].push(r as u32));
+    let dist = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum() };
+    let mut best: Vec<(f32, u32, u32)> = (0..lists)
+        .into_par_iter()
+        .flat_map_iter(|l| {
+            let mut by: Vec<(f32, usize)> = (0..lists).filter(|&h| h != l).map(|h| (dist(&cent[l * cd..][..cd], &cent[h * cd..][..cd]), h)).collect();
+            let near = SECOND_LISTS.min(by.len());
+            by.select_nth_unstable_by(near - 1, |a, b| a.partial_cmp(b).unwrap());
+            let (mine, own) = (&rows_of[l], &cent[l * cd..][..cd]);
+            let out: Vec<(f32, u32, u32)> = mine
+                .iter()
+                .map(|&r| {
+                    let row = &x[r as usize * cd..][..cd];
+                    let first: f32 = dist(row, own).max(f32::MIN_POSITIVE);
+                    let loss = |h: usize| {
+                        let other = &cent[h * cd..][..cd];
+                        let (mut len, mut along) = (0f32, 0f32);
+                        for j in 0..cd {
+                            len += (row[j] - other[j]) * (row[j] - other[j]);
+                            along += (row[j] - own[j]) * (row[j] - other[j]);
+                        }
+                        len + ALONG * along * along / first
+                    };
+                    let (score, h) = by[..near].iter().map(|&(_, h)| (loss(h), h)).min_by(|a, b| a.partial_cmp(b).unwrap()).unwrap();
+                    (score / first, r, h as u32)
+                })
+                .collect();
+            out
+        })
+        .collect();
+    if want < best.len() {
+        best.select_nth_unstable_by(want - 1, |a, b| a.partial_cmp(b).unwrap());
+        best.truncate(want);
+    }
+    best.into_iter().map(|(_, r, h)| (r, h)).collect()
+}
+
+/// Centres for about `lists` lists of the rows `x` (n x cd), and each row's list.
+///
+/// Few lists: Lloyd's k-means, every row against every centre. Many: that would cost rows x lists,
+/// so the rows are first split into about sqrt(lists) groups, each group into its share of the
+/// lists, and then Lloyd's steps run over all the lists with each row compared only with the
+/// centres that came from the few groups nearest its own (splitting alone leaves lists a quarter
+/// worse than flat k-means; the steps after it close that). Lists of a group are numbered together,
+/// so lists that are near each other are stored near each other.
+fn partition(x: &[f32], cd: usize, lists: usize) -> (Vec<f32>, Vec<u32>) {
+    let n = x.len() / cd;
+    let mut list = vec![0u32; n];
+    let gather = |points: &[f32], rows: &[u32]| -> Vec<f32> { rows.iter().flat_map(|&r| points[r as usize * cd..][..cd].iter().copied()).collect() };
+    // The groups (one, when the lists are few), the rows of each, and each group's lists.
+    let groups = if lists <= FLAT_LISTS { 1 } else { (lists as f64).sqrt().round() as usize };
+    let group_cent = if groups == 1 { x[..cd].to_vec() } else { kmeans(x, cd, groups) };
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); groups];
+    if groups == 1 {
+        members[0] = (0..n as u32).collect();
+    } else {
+        let mut group = vec![0u32; n];
+        assign(x, &group_cent, cd, &mut group);
+        group.iter().enumerate().for_each(|(r, &g)| members[g as usize].push(r as u32));
+    }
+    // Each group into its share of the lists (at least one, none for an empty group).
+    let parts: Vec<Vec<f32>> = members.par_iter().map(|rows| if rows.is_empty() { Vec::new() } else { kmeans(&gather(x, rows), cd, ((lists * rows.len()) as f64 / n as f64).round().max(1.0) as usize) }).collect();
+    let count: Vec<usize> = parts.iter().map(|p| p.len() / cd).collect();
+    let first: Vec<usize> = count.iter().scan(0, |at, c| { *at += c; Some(*at - c) }).collect();
+    let mut cent: Vec<f32> = parts.concat();
+    drop(parts);
+    let total = cent.len() / cd;
+    // The groups whose lists a row of group g is compared with: the nearest few, itself first.
+    let near: Vec<Vec<usize>> = (0..groups)
+        .map(|g| {
+            let mut by: Vec<(f32, usize)> = (0..groups).map(|h| (group_cent[g * cd..][..cd].iter().zip(&group_cent[h * cd..][..cd]).map(|(a, b)| (a - b) * (a - b)).sum(), h)).collect();
+            by.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            by.iter().take(NEAR_GROUPS).map(|&(_, h)| h).filter(|&h| count[h] > 0).collect()
+        })
+        .collect();
+    // Each of `points` (one per row) to the nearest of the centres its row's group is compared with.
+    let place = |points: &[f32], cent: &[f32], list: &mut [u32]| {
+        let assigned: Vec<Vec<u32>> = (0..groups)
+            .into_par_iter()
+            .map(|g| {
+                let (rows, mut out) = (&members[g], vec![0u32; members[g].len()]);
+                if rows.is_empty() {
+                    return out;
+                }
+                let candidates: Vec<f32> = near[g].iter().flat_map(|&h| cent[first[h] * cd..][..count[h] * cd].iter().copied()).collect();
+                assign(&gather(points, rows), &candidates, cd, &mut out);
+                // from a place among the candidates to a list number
+                let starts: Vec<usize> = near[g].iter().scan(0, |at, &h| { *at += count[h]; Some(*at - count[h]) }).collect();
+                for o in out.iter_mut() {
+                    let at = starts.partition_point(|&s| s <= *o as usize) - 1;
+                    *o = (first[near[g][at]] + *o as usize - starts[at]) as u32;
+                }
+                out
+            })
+            .collect();
+        for (rows, lists_of) in members.iter().zip(&assigned) {
+            rows.iter().zip(lists_of).for_each(|(&r, &l)| list[r as usize] = l);
+        }
+    };
+    // Each centre to the mean of the points in its list.
+    let settle = |points: &[f32], list: &[u32], cent: &mut [f32]| {
+        let (mut sum, mut mass) = (vec![0f64; total * cd], vec![0f64; total]);
+        for (row, &l) in points.chunks_exact(cd).zip(list) {
+            mass[l as usize] += 1.0;
+            sum[l as usize * cd..][..cd].iter_mut().zip(row).for_each(|(s, &v)| *s += v as f64);
+        }
+        // (a list nobody chose keeps its centre; it stays empty or picks rows up later)
+        for l in (0..total).filter(|&l| mass[l] > 0.0) {
+            (0..cd).for_each(|j| cent[l * cd + j] = (sum[l * cd + j] / mass[l]) as f32);
+        }
+    };
+    if groups > 1 {
+        for _ in 0..ROUNDS {
+            place(x, &cent, &mut list);
+            settle(x, &list, &mut cent);
+        }
+    }
+    place(x, &cent, &mut list);
+    (cent, list)
+}
+
+/// An upper bound on |b_out|^2, the part of a row b that the basis B (as stored, its rows the
+/// coded coordinates) does not account for: b_out = b - B'y with y = B b, so that
+/// <a, b> = <B a, y> + <a, b_out> exactly, for any B. With M = B B' and |M - I| <= kappa,
+/// |b_out|^2 = |b|^2 - 2|y|^2 + y'My <= |b|^2 - (1 - kappa)|y|^2. `moved` is how far the given y
+/// may lie from B b (nothing when it was computed in f64). The same holds for a query a, and
+/// |<a, b_out>| <= |a_out| |b_out| + kappa |B a| |y|: the second term is in the scan's guard.
+pub(crate) fn uncoded(y: &[f64], norm2: f64, kappa: f64, moved: f64) -> f64 {
+    let seen = (y.iter().map(|v| v * v).sum::<f64>().sqrt() - moved).max(0.0);
+    (norm2 - (1.0 - kappa) * seen * seen).max(0.0) * (1.0 + 1e-9)
+}
+
+/// What one row keeps: its codes for every level, then per level (l1, err, rho), and |row - mean|^2 / 2
+/// (`norm2` over two: the norm before rotation, which is the one the distance identity uses).
+/// rho, what lies past a level, takes in the coordinates that have no codes (`uncoded`).
+pub(crate) fn encode(y: &[f64], norm2: f64, kappa: f64, moved: f64, step: &[f32], levels: &[usize], codes: &mut [i8], numbers: &mut [f32]) {
+    // A norm as an f32 that is not below it: the f64 sum and square root are within a few 1e-16 of
+    // exact, the cast rounds to nearest, and one step up covers both.
+    let up = |sum_of_squares: f64| ((sum_of_squares.sqrt() * (1.0 + 1e-12)) as f32).next_up();
+    // |y[hi..]|^2 for each level, summed from the far end so nothing is lost to cancellation.
+    let mut ends: Vec<usize> = levels.iter().scan(0, |at, w| { *at += w; Some(*at) }).collect();
+    let mut tails = vec![0f64; levels.len()];
+    let mut tail = uncoded(y, norm2, kappa, moved);
+    for i in (0..levels.len()).rev() {
+        tails[i] = tail;
+        tail += y[ends[i] - levels[i]..ends[i]].iter().map(|v| v * v).sum::<f64>();
+    }
+    ends.clear();
+    let mut lo = 0;
+    for (i, &w) in levels.iter().enumerate() {
+        let (mut e2, mut l1) = (0f64, 0u32);
+        for j in lo..lo + w {
+            let c = (y[j] / step[j] as f64).round().clamp(-127.0, 127.0);
+            codes[j] = c as i8;
+            let e = y[j] - c * step[j] as f64;
+            e2 += e * e;
+            l1 += c.abs() as u32;
+        }
+        lo += w;
+        (numbers[3 * i], numbers[3 * i + 1], numbers[3 * i + 2]) = (l1 as f32, up(e2), up(tails[i]));
+    }
+    numbers[3 * levels.len()] = ((norm2 / 2.0) as f32).next_down();
+}
+
+/// A row's sketch: bit i of byte i / 8 is the sign of the row's offset from its list's centre in
+/// rotated coordinate i (past the centre's coordinates, of the coordinate itself), for `dims`
+/// coordinates, and four numbers. With s the signs as +-1:
+/// kappa = |offset|^2 / <offset, s>, the multiple of s whose product with a query's offset from
+/// the centre is right when the query sits where the row does, and is off by no more on average
+/// for the rows near it: the rows a search is after (the multiple that is best over all queries
+/// reads those low: measured, by 2.3 of its own standard deviations);
+/// base, what is left of <A, B> - |b|^2 / 2 that no query changes once the list's
+/// <A, centre> - |centre|^2 / 2 and kappa <A, s> are taken out;
+/// eps = |offset - kappa s| / sqrt(dims): the standard deviation of what kappa <A - centre, s>
+/// gets wrong, per unit of the query's distance from the centre (measured: 0.98 of it);
+/// rho, the length of the row past the sketch's coordinates (coded or not).
+fn sketch(y: &[f64], norm2: f64, basis_kappa: f64, centre: &[f32], half_centre: f32, dims: usize, bits: &mut [u8]) -> [f32; 4] {
+    let offset = |i: usize| y[i] - centre.get(i).map_or(0.0, |&c| c as f64);
+    let (mut r2, mut r1) = (0f64, 0f64);
+    bits.fill(0);
+    for i in 0..dims {
+        bits[i / 8] |= ((offset(i) >= 0.0) as u8) << (i % 8);
+        r2 += offset(i) * offset(i);
+        r1 += offset(i).abs();
+    }
+    let kappa = if r1 > 0.0 { r2 / r1 } else { 0.0 };
+    let (mut miss, mut along) = (0f64, 0f64);
+    for i in 0..dims {
+        let q = offset(i) - kappa * if offset(i) >= 0.0 { 1.0 } else { -1.0 };
+        miss += q * q;
+        along += centre.get(i).map_or(0.0, |&c| c as f64) * q;
+    }
+    let rho = (y[dims..].iter().map(|v| v * v).sum::<f64>() + uncoded(y, norm2, basis_kappa, 0.0)).sqrt();
+    [kappa as f32, (half_centre as f64 + along - norm2 / 2.0) as f32, (miss / dims as f64).sqrt() as f32, rho as f32]
+}
+
+/// Builds a segment over `vectors` (`ids.len()` rows of `d` floats, row-major); row i is named `ids[i]`.
+pub fn build(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions) -> io::Result<Vec<u8>> {
+    let n = ids.len();
+    if d == 0 || n == 0 || vectors.len() != n * d {
+        return Err(invalid(format!("{} floats are not {n} rows of {d}", vectors.len())));
+    }
+    if vectors.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("vectors must be finite".into()));
+    }
+    let full = d.div_ceil(16) * 16;
+    let mut levels = if o.levels.is_empty() { default_levels(full) } else { o.levels.clone() };
+    if levels.is_empty() || levels.len() > MAX_LEVELS || levels.iter().sum::<usize>() > full || levels.iter().any(|w| w % 16 != 0 || *w == 0) || !FIRST_PIECES.contains(&(levels[0] / 16)) {
+        return Err(invalid(format!("levels {levels:?} are not multiples of 16 covering at most {full} coordinates (first level: one of {FIRST_PIECES:?} x 16)")));
+    }
+    let lists = if o.lists == 0 { (n / ROWS_PER_LIST).max(1) } else { o.lists }.min(n);
+
+    // The mean, then the covariance of a strided sample, in f64.
+    let mut buf = Vec::with_capacity(BLOCK * d);
+    let mut mean64 = vec![0f64; d];
+    for s in (0..n).step_by(BLOCK) {
+        block(vectors, d, s..(s + BLOCK).min(n), o.metric, None, &mut buf);
+        for row in buf.chunks_exact(d) {
+            mean64.iter_mut().zip(row).for_each(|(m, v)| *m += v);
+        }
+    }
+    let mean: Vec<f32> = mean64.iter().map(|m| (m / n as f64) as f32).collect();
+    let stride = (n / 100_000).max(1);
+    let sampled: Vec<usize> = (0..n).step_by(stride).collect();
+    let mut cov = Mat::<f64>::zeros(d, d);
+    for chunk in sampled.chunks(BLOCK) {
+        buf.clear();
+        let mut one = Vec::new();
+        for &r in chunk {
+            block(vectors, d, r..r + 1, o.metric, Some(&mean), &mut one);
+            buf.extend_from_slice(&one);
+        }
+        let a = MatRef::from_row_major_slice(&buf, chunk.len(), d);
+        matmul(cov.as_mut(), Accum::Add, a.transpose(), a, 1.0 / sampled.len() as f64, Par::rayon(0));
+    }
+    let evd = cov.as_ref().self_adjoint_eigen(Side::Lower).map_err(|e| io::Error::other(format!("eigendecomposition failed: {e:?}")))?;
+    let (u, s) = (evd.U(), evd.S().column_vector());
+    let mut order: Vec<usize> = (0..d).collect();
+    order.sort_by(|&a, &b| s[b].partial_cmp(&s[a]).unwrap());
+    if o.levels.is_empty() && o.rest > 0.0 {
+        // Codes stop where what is left holds under `rest` of the variance (never inside the
+        // first level, nor short of the coordinates the lists are made on).
+        let all: f64 = order.iter().map(|&e| s[e].max(0.0)).sum();
+        let mut left = all;
+        let enough = order.iter().position(|&e| { left -= s[e].max(0.0); left <= o.rest as f64 * all }).map_or(d, |i| i + 1);
+        let coded = enough.next_multiple_of(16).clamp(levels[0].max(KM_DIMS.min(full)), full);
+        let mut at = 0;
+        levels = levels.iter().map(|&w| { let kept = w.min(coded - at); at += kept; kept }).filter(|&w| w > 0).collect();
+    }
+    // dp: the rotated coordinates that are coded. (All of them, rounded up to 16, unless some were left out above.)
+    let dp: usize = levels.iter().sum();
+    let cd = KM_DIMS.min(dp);
+    // The basis as stored: row i is the i-th principal direction; rows past d are zero padding.
+    let mut basis = vec![0f32; dp * d];
+    let mut step = vec![1f32; dp];
+    for (i, &e) in order.iter().enumerate().take(dp) {
+        for j in 0..d {
+            basis[i * d + j] = u[(j, e)] as f32;
+        }
+        step[i] = (s[e].max(0.0).sqrt() as f32 * o.clip / 127.0).max(f32::MIN_POSITIVE);
+    }
+    let sk = match o.sketch {
+        Some(0) => 0,
+        Some(dims) => dims.clamp(cd, dp) / 16 * 16,
+        None => {
+            // the variance past each coordinate, as a share of all of it
+            let all: f64 = order.iter().map(|&e| s[e].max(0.0)).sum();
+            let mut rest = all;
+            let enough = order.iter().position(|&e| { rest -= s[e].max(0.0); rest <= SKETCH_REST * all }).map_or(d, |i| i + 1);
+            enough.next_multiple_of(64).clamp(cd, dp)
+        }
+    };
+    let basis64: Vec<f64> = basis.iter().map(|&v| v as f64).collect();
+    // |I - B B'| over the basis's real rows (Frobenius, so at least the spectral norm): how far
+    // they are from orthonormal, which is what treating them so can cost (see `uncoded`).
+    let real = dp.min(d);
+    let mut gram = Mat::<f64>::zeros(real, real);
+    let b = MatRef::from_row_major_slice(&basis64[..real * d], real, d);
+    matmul(gram.as_mut(), Accum::Replace, b, b.transpose(), 1.0, Par::rayon(0));
+    let kappa = (0..real).flat_map(|i| (0..real).map(move |j| (i, j))).map(|(i, j)| (gram[(i, j)] - (i == j) as u8 as f64).powi(2)).sum::<f64>().sqrt();
+
+    // Pass 1: rotate every row, keep the leading coordinates, partition on them.
+    let mut rot = vec![0f64; BLOCK * dp];
+    let mut lead = vec![0f32; n * cd];
+    for s in (0..n).step_by(BLOCK) {
+        let rows = s..(s + BLOCK).min(n);
+        block(vectors, d, rows.clone(), o.metric, Some(&mean), &mut buf);
+        let y = &mut rot[..rows.len() * dp];
+        times_transposed_f64(&buf, &basis64, d, y);
+        for (r, row) in rows.zip(y.chunks_exact(dp)) {
+            lead[r * cd..][..cd].iter_mut().zip(row).for_each(|(o, &v)| *o = v as f32);
+        }
+    }
+    let (cent, list) = partition(&lead, cd, lists);
+    let lists = cent.len() / cd; // what the partition made of the number asked for
+    let second = second_lists(&lead, cd, &cent, &list, o.copies);
+    // The centres as the scan reads them: int8 on the rows' own steps, and |centre|^2 / 2.
+    let cent_codes: Vec<i8> = cent.iter().enumerate().map(|(i, &c)| (c / step[i % cd]).round().clamp(-127.0, 127.0) as i8).collect();
+    let cent_meta: Vec<[f32; 4]> = cent.chunks_exact(cd).map(|c| [0.0, 0.0, 0.0, c.iter().map(|v| v * v).sum::<f32>() / 2.0]).collect();
+    // (as the scan decodes them: what the rows' sketches are taken about)
+    let decoded: Vec<f32> = cent_codes.iter().enumerate().map(|(i, &c)| c as f32 * step[i % cd]).collect();
+    drop(lead);
+    let mut off = vec![0u64; lists + 1];
+    list.iter().for_each(|&l| off[l as usize + 1] += 1);
+    (0..lists).for_each(|i| off[i + 1] += off[i]);
+    // Sketches go sixteen rows to a block, each list starting a block of its own.
+    let mut sk_off = vec![0u64; lists + 1];
+    (0..lists).for_each(|i| sk_off[i + 1] = sk_off[i] + if sk > 0 { (off[i + 1] - off[i]).div_ceil(16) } else { 0 });
+    let (blocks, block_bytes) = (sk_off[lists] as usize, 2 * sk + 128);
+    let mut next = off.clone();
+    let place: Vec<usize> = list
+        .iter()
+        .map(|&l| {
+            next[l as usize] += 1;
+            next[l as usize] as usize - 1
+        })
+        .collect();
+    // The copies, laid out as the rows are: by (second) list. `src` is each copy's own row.
+    let n2 = second.len();
+    let mut off2 = vec![0u64; lists + 1];
+    second.iter().for_each(|&(_, l)| off2[l as usize + 1] += 1);
+    (0..lists).for_each(|i| off2[i + 1] += off2[i]);
+    let mut next2 = off2.clone();
+    let mut copy_at = vec![u32::MAX; n]; // where a row's copy goes, if it has one
+    let mut src = vec![0u32; n2];
+    for &(r, l) in &second {
+        let p = next2[l as usize] as usize;
+        next2[l as usize] += 1;
+        (copy_at[r as usize], src[p]) = (p as u32, place[r as usize] as u32);
+    }
+
+    // The bytes: header words, the section table, then each array at a 64-byte boundary. They are
+    // laid out before the rows are encoded, so each row is written once, where it stays.
+    fn bytes_of<T>(v: &[T]) -> &[u8] {
+        // SAFETY: plain data viewed as its bytes.
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size_of_val(v)) }
+    }
+    let nl = levels.len();
+    // (bytes, elements) of each section: the small ones are ready, the rows' are filled in below.
+    let small: [(&[u8], usize); 6] = [(bytes_of(&mean), d), (bytes_of(&basis), dp * d), (bytes_of(&step), dp), (bytes_of(&cent_codes), lists * cd), (bytes_of(&cent_meta), lists), (bytes_of(&off), lists + 1)];
+    let mut sizes: Vec<(usize, usize)> = small.iter().map(|(b, len)| (b.len(), *len)).collect();
+    sizes.push((8 * n, n)); // ids
+    levels.iter().for_each(|&w| sizes.extend([(n * w, n * w), (16 * n, n)])); // codes, then the rows' four numbers
+    // the copies: their lists' offsets, ids, own rows, then codes and numbers as above
+    let copies_at = sizes.len();
+    sizes.extend([(8 * (lists + 1), lists + 1), (8 * n2, n2), (4 * n2, n2)]);
+    levels.iter().for_each(|&w| sizes.extend([(n2 * w, n2 * w), (16 * n2, n2)]));
+    // the sketches: each list's first block, the blocks
+    let sketch_at = sizes.len();
+    sizes.extend([(8 * (lists + 1), lists + 1), (blocks * block_bytes, blocks * block_bytes)]);
+    let mut words = vec![0u64; FIXED + 2 * sizes.len()];
+    words[..8].copy_from_slice(&[MAGIC, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64]);
+    levels.iter().enumerate().for_each(|(i, &w)| words[8 + i] = w as u64);
+    let mut at = (8 * words.len()).next_multiple_of(64);
+    for (i, &(bytes, len)) in sizes.iter().enumerate() {
+        (words[FIXED + 2 * i], words[FIXED + 2 * i + 1]) = (at as u64, len as u64);
+        at = (at + bytes).next_multiple_of(64);
+    }
+    let start = |section: usize| words[FIXED + 2 * section] as usize;
+    let mut out = vec![0u8; at];
+    for (i, (b, _)) in small.iter().enumerate() {
+        out[start(i)..][..b.len()].copy_from_slice(b);
+    }
+    out[start(copies_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&off2));
+    out[start(copies_at + 2)..][..4 * n2].copy_from_slice(bytes_of(&src));
+    out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
+
+    // Pass 2: rotate again and encode each row straight into its place in list order.
+    let mut bmax = 0f64;
+    let (mut row_codes, mut row_numbers) = (vec![0i8; BLOCK * dp], vec![0f32; BLOCK * (3 * nl + 1)]);
+    let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
+    let mut sk_numbers = vec![[0f32; 4]; if sk > 0 { n } else { 0 }]; // by place, until their largest are known
+    for s in (0..n).step_by(BLOCK) {
+        let rows = s..(s + BLOCK).min(n);
+        block(vectors, d, rows.clone(), o.metric, Some(&mean), &mut buf);
+        let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
+        bmax = norms.iter().fold(bmax, |m, n2| m.max(n2.sqrt()));
+        let y = &mut rot[..rows.len() * dp];
+        times_transposed_f64(&buf, &basis64, d, y);
+        (y.par_chunks_exact(dp), &norms, row_codes.par_chunks_exact_mut(dp), row_numbers.par_chunks_exact_mut(3 * nl + 1)).into_par_iter().for_each(|(y, &n2, c, m)| encode(y, n2, kappa, 0.0, &step, &levels, c, m));
+        if sk > 0 {
+            (y.par_chunks_exact(dp), &norms, &list[rows.clone()], row_bits.par_chunks_exact_mut(sk / 8), &mut row_sketch[..rows.len()]).into_par_iter().for_each(|(y, &n2, &l, bits, numbers)| {
+                *numbers = sketch(y, n2, kappa, &decoded[l as usize * cd..][..cd], cent_meta[l as usize][3], sk, bits);
+            });
+        }
+        for (i, r) in rows.enumerate() {
+            let (p, c, m) = (place[r], &row_codes[i * dp..][..dp], &row_numbers[i * (3 * nl + 1)..][..3 * nl + 1]);
+            if sk > 0 {
+                // byte v of the block holds, for its sixteen rows in turn, their bits of coordinates 8v..8v + 8
+                let (l, at) = (list[r] as usize, p - off[list[r] as usize] as usize);
+                let block = start(sketch_at + 1) + (sk_off[l] as usize + at / 16) * block_bytes;
+                (0..sk / 8).for_each(|v| out[block + 16 * v + at % 16] = row_bits[i * (sk / 8) + v]);
+                sk_numbers[p] = row_sketch[i];
+            }
+            out[start(6) + 8 * p..][..8].copy_from_slice(&ids[r].to_ne_bytes());
+            let p2 = copy_at[r];
+            if p2 != u32::MAX {
+                out[start(copies_at + 1) + 8 * p2 as usize..][..8].copy_from_slice(&ids[r].to_ne_bytes());
+            }
+            let mut lo = 0;
+            for (li, &w) in levels.iter().enumerate() {
+                let numbers = [m[3 * li], m[3 * li + 1], m[3 * li + 2], m[3 * nl]];
+                out[start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
+                out[start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&numbers));
+                if p2 != u32::MAX {
+                    out[start(copies_at + 3 + 2 * li) + p2 as usize * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
+                    out[start(copies_at + 4 + 2 * li) + 16 * p2 as usize..][..16].copy_from_slice(bytes_of(&numbers));
+                }
+                lo += w;
+            }
+        }
+    }
+
+    if !(1e-12..=1e12).contains(&bmax) {
+        return Err(invalid(format!("the rows lie within {bmax:e} of their mean; the bounds need that between 1e-12 and 1e12 (rescale the vectors)")));
+    }
+    if sk > 0 {
+        // The sketches' numbers as 16-bit multiples of a unit each (their largest over 65535, or
+        // 32767 for base, which has a sign): after a block's bits, sixteen kappa, then base, eps, rho.
+        // eps and rho only ever widen an allowance, so they round up.
+        let top = |i: usize| sk_numbers.iter().fold(0f32, |m, v| m.max(v[i].abs())).max(f32::MIN_POSITIVE) as f64;
+        let units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
+        for l in 0..lists {
+            let len = (off[l + 1] - off[l]) as usize;
+            for at in 0..len.div_ceil(16) * 16 {
+                let slot = start(sketch_at + 1) + (sk_off[l] as usize + at / 16) * block_bytes + 2 * sk + 2 * (at % 16);
+                // (a lane past the list's last row: nothing, as far below any bar as base goes)
+                let raw = sk_numbers.get(off[l] as usize + at).filter(|_| at < len).map_or([0, i16::MIN as u16, 0, 0], |v| {
+                    let unit = |i: usize| v[i] as f64 / units[i];
+                    [unit(0).round() as u16, unit(1).round() as i16 as u16, unit(2).ceil() as u16, unit(3).ceil() as u16]
+                });
+                (0..4).for_each(|i| out[slot + 32 * i..][..2].copy_from_slice(&raw[i].to_ne_bytes()));
+            }
+        }
+        (0..4).for_each(|i| words[20 + i] = units[i].to_bits());
+    }
+    (words[16], words[17], words[18], words[19]) = (kappa.to_bits(), bmax.to_bits(), n2 as u64, sk as u64);
+    out[..8 * words.len()].copy_from_slice(bytes_of(&words));
+    Ok(out)
+}

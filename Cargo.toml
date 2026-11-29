@@ -1,0 +1,17 @@
+[package]
+name = "proven"
+version = "0.1.0"
+edition = "2021"
+description = "Bound-driven nearest-neighbour search kernel: exact top-k from compact codes, built to be hosted"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1

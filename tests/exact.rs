@@ -1,0 +1,313 @@
+//! The contract, checked against brute force: every bound holds, and scoring the returned rows
+//! gives exactly the true top k.
+
+use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
+
+/// A small deterministic generator (xorshift), uniform in [-1, 1).
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+}
+
+/// Clustered rows with a decaying spectrum, like embeddings; `scale` moves them off unit size.
+fn data(n: usize, d: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut r = Rng(seed);
+    let centres: Vec<f32> = (0..20 * d).map(|_| r.next()).collect();
+    (0..n).flat_map(|i| { let c = (i * 7) % 20; (0..d).map(move |j| (c, j)) }).map(|(c, j)| scale * (centres[c * d + j] + r.next() / (1.0 + j as f32 * 0.2))).collect()
+}
+
+fn aligned(bytes: &[u8]) -> Vec<u64> {
+    let mut words = vec![0u64; bytes.len().div_ceil(8)];
+    // SAFETY: the words hold at least bytes.len() bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+    words
+}
+
+fn dist2(a: &[f32], b: &[f32], metric: Metric) -> f64 {
+    let n = |v: &[f32]| if metric == Metric::Cosine { v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt() } else { 1.0 };
+    let (na, nb) = (n(a), n(b));
+    a.iter().zip(b).map(|(&x, &y)| (x as f64 / na - y as f64 / nb).powi(2)).sum()
+}
+
+fn check(n: usize, d: usize, metric: Metric, scale: f32, lists: usize) {
+    let (rows, queries) = (data(n, d, 1 + d as u64, scale), data(40, d, 99, scale));
+    let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 5).collect();
+    let mut o = BuildOptions::default();
+    (o.metric, o.lists) = (metric, lists);
+    let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+    // SAFETY: the words' bytes, 8-aligned.
+    let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+    assert_eq!((seg.rows(), seg.dims(), seg.metric()), (n, d, metric));
+    let mut scratch = Scratch::default();
+    for q in queries.chunks_exact(d) {
+        let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, metric), id)).collect();
+        truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for k in [1, 10, 37] {
+            let hits = seg.search(q, k, 0, Tolerance::default(), None, &mut scratch);
+            assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower), "nearest lower bound first");
+            let mut scored: Vec<(f64, u64)> = Vec::new();
+            for h in &hits {
+                let true_d = dist2(q, &rows[((h.id - 5) / 3) as usize * d..][..d], metric);
+                assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} (n={n} d={d} {metric:?})", h.lower, h.upper);
+                scored.push((true_d, h.id));
+            }
+            scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            scored.truncate(k);
+            assert_eq!(scored, truth[..k.min(n)], "top {k} after scoring (n={n} d={d} {metric:?})");
+            assert!(hits.len() <= k + n / 4 + 2, "{} rows returned for k={k}", hits.len());
+            // A host reading in order can stop: unless every row came back, some lower bound reaches the k-th distance.
+            assert!(hits.len() == n || hits.iter().any(|h| h.lower >= truth[k.min(n) - 1].0), "nothing tells the host it has the top {k}");
+        }
+        // Everything within a radius: the 5th-nearest distance, so the answer is neither empty nor everything.
+        let radius2 = truth[4.min(n - 1)].0;
+        let hits = seg.within(q, radius2, Tolerance::default(), None, &mut scratch);
+        let mut inside: Vec<u64> = Vec::new();
+        for h in &hits {
+            let true_d = dist2(q, &rows[((h.id - 5) / 3) as usize * d..][..d], metric);
+            assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d}", h.lower, h.upper);
+            assert!(h.lower <= radius2, "a row that cannot be inside came back");
+            if true_d <= radius2 {
+                inside.push(h.id);
+            }
+        }
+        let mut want: Vec<u64> = truth.iter().take_while(|t| t.0 <= radius2).map(|t| t.1).collect();
+        (inside.sort(), want.sort());
+        assert_eq!(inside, want, "rows within {radius2} (n={n} d={d} {metric:?})");
+        assert!(hits.len() <= want.len() + n / 4 + 2, "{} rows returned for {} inside", hits.len(), want.len());
+    }
+}
+
+#[test]
+fn exact_against_brute_force() {
+    check(3000, 64, Metric::L2, 1.0, 0);
+    check(3000, 64, Metric::Cosine, 1.0, 0);
+    check(2500, 100, Metric::L2, 250.0, 0); // a dimension that needs padding, far from unit scale
+    check(2000, 300, Metric::Cosine, 0.01, 7);
+    check(50, 20, Metric::L2, 1.0, 0); // fewer rows than a sensible index has
+    check(5, 3, Metric::L2, 1.0, 0);
+    check(1500, 32, Metric::L2, 3e-9, 0); // tiny and huge, inside what build accepts
+    check(1500, 32, Metric::L2, 2e9, 0);
+}
+
+/// What a host does with an ordered scan: hand rows out in order, never with a value below the
+/// last one, and search again for four times as many when they run out. Every value handed out
+/// must still be a lower bound of that row's distance, or the host would order rows wrongly.
+#[test]
+fn reading_on_with_a_larger_k_keeps_every_value_a_lower_bound() {
+    let (n, d) = (3000, 40);
+    let rows = data(n, d, 31, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let mut o = BuildOptions::default();
+    for (lists, probes) in [(0, 0), (1, 0), (40, 0), (40, 5)] {
+        o.lists = lists;
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        // SAFETY: the words' bytes, 8-aligned.
+        let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+        let mut scratch = Scratch::default();
+        for q in data(15, d, 77, 1.0).chunks_exact(d) {
+            let (mut last, mut seen, mut k) = (0f64, std::collections::HashSet::new(), 1);
+            loop {
+                for h in seg.search(q, k, probes, Tolerance::default(), None, &mut scratch) {
+                    if seen.insert(h.id) {
+                        last = last.max(h.lower);
+                        let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
+                        assert!(last <= true_d, "row {} handed out at {last}, but it is at {true_d} (k={k}, lists={lists}, probes={probes})", h.id);
+                    }
+                }
+                if k >= n {
+                    break;
+                }
+                k *= 4;
+            }
+            assert!(probes > 0 || seen.len() == n, "an exact scan read to the end returns every row");
+        }
+    }
+}
+
+#[test]
+fn a_query_out_of_range_rules_nothing_out() {
+    let (n, d) = (500, 16);
+    let rows = data(n, d, 21, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    // SAFETY: the words' bytes, 8-aligned.
+    let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+    let hits = seg.search(&vec![3e35f32; d], 5, 0, Tolerance::default(), None, &mut Scratch::default());
+    assert!(hits.len() == n && hits.iter().all(|h| h.lower == 0.0 && h.upper == f64::INFINITY));
+    assert!(build(&data(100, 8, 2, 1e-20), 8, &(0..100).collect::<Vec<u64>>(), &BuildOptions::default()).is_err(), "data too small for f32 bounds is refused");
+}
+
+#[test]
+fn a_few_probes_return_rows_of_those_lists_only() {
+    let (n, d) = (4000, 48);
+    let rows = data(n, d, 7, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    // SAFETY: the words' bytes, 8-aligned.
+    let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+    let mut scratch = Scratch::default();
+    let (few, all) = (seg.search(&rows[..d], 10, 2, Tolerance::default(), None, &mut scratch), seg.search(&rows[..d], 10, 0, Tolerance::default(), None, &mut scratch));
+    assert!(!few.is_empty() && few.iter().any(|h| h.id == 0), "the query's own row is in its nearest list");
+    assert!(all.iter().any(|h| h.id == 0) && all[0].lower <= 1e-6);
+}
+
+#[test]
+fn a_search_that_guesses_still_returns_true_bounds() {
+    let (n, d) = (6000, 64);
+    let rows = data(n, d, 21, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    // Without the rows' sketches, then with them: (neighbours found, of those the lists hold, asked for).
+    let mut tally = [(0, 0, 0); 2];
+    for (sketch, (found, kept, asked)) in [0, 192].into_iter().zip(&mut tally) {
+        let mut o = BuildOptions::default();
+        o.sketch = Some(sketch);
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        // SAFETY: the words' bytes, 8-aligned.
+        let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+        let mut scratch = Scratch::default();
+        for q in rows.chunks_exact(d).step_by(97) {
+            let hits = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, 0.5, &mut scratch);
+            let proving = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, 1.0, &mut scratch);
+            assert!(hits.len() <= proving.len(), "{} rows where the proving search of the same lists returns {}", hits.len(), proving.len());
+            assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower));
+            for h in &hits {
+                let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
+                assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d}", h.lower, h.upper);
+            }
+            let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
+            truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            *found += truth[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
+            // the nearest ten among the lists read, which the proving search cannot miss
+            let mut best: Vec<(f64, u64)> = proving.iter().map(|h| (dist2(q, &rows[h.id as usize * d..][..d], Metric::L2), h.id)).collect();
+            best.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            *kept += best[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
+            *asked += 10;
+        }
+        // (in a build with a kernel for the sketches, the guessing searches of a segment that has them went through them)
+        assert_eq!(scratch.passed > 0, sketch > 0 && cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))));
+    }
+    let [(found, plain, asked), (_, sketched, _)] = tally;
+    assert!(found * 10 >= asked * 6, "a third of the lists found only {found} of {asked} neighbours");
+    assert!(sketched * 100 >= plain * 99, "reading sketches first kept {sketched} of the lists' neighbours, the first level alone {plain}");
+}
+
+/// Codes for some of the coordinates only (here half of them, far more left out than a build
+/// would leave by itself): every bound still holds and the search is still exact, with more rows
+/// handed to the host.
+#[test]
+fn coordinates_left_without_codes_are_still_bounded() {
+    for metric in [Metric::L2, Metric::Cosine] {
+        let (n, d) = (3000, 64);
+        let (rows, queries) = (data(n, d, 17, 1.0), data(30, d, 71, 1.0));
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        (o.metric, o.levels) = (metric, vec![16, 16]);
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        // SAFETY: the words' bytes, 8-aligned.
+        let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+        assert_eq!(seg.shape(), (2, 32));
+        let late = seg.encode(&rows[..d]).unwrap();
+        assert_eq!(late.codes.len(), 32);
+        let mut scratch = Scratch::default();
+        for q in queries.chunks_exact(d) {
+            let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, metric), id)).collect();
+            truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let hits = seg.search(q, 10, 0, Tolerance::default(), None, &mut scratch);
+            for h in &hits {
+                let true_d = dist2(q, &rows[h.id as usize * d..][..d], metric);
+                assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} ({metric:?})", h.lower, h.upper);
+            }
+            assert!(truth[..10].iter().all(|t| hits.iter().any(|h| h.id == t.1)), "a true neighbour is missing ({metric:?})");
+        }
+    }
+}
+
+#[test]
+fn rows_added_after_the_build_are_found_exactly() {
+    for (metric, scale) in [(Metric::L2, 1.0f32), (Metric::Cosine, 1.0), (Metric::L2, 4e6)] {
+        let (n, built, d) = (3000, 2200, 48);
+        let rows = data(n, d, 33, scale);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        o.metric = metric;
+        let words = aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap());
+        // SAFETY: the words' bytes, 8-aligned.
+        let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+        // the rest arrive later, one of them twice as far out as anything built
+        let mut late = rows[built * d..].to_vec();
+        late[..d].iter_mut().for_each(|v| *v *= 2.0);
+        let all: Vec<f32> = rows[..built * d].iter().chain(&late).copied().collect();
+        let encoded: Vec<proven::Encoded> = late.chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let extra = proven::Extra::new(&seg, encoded.len(), |i| (ids[built + i], encoded[i].list, encoded[i].norm, &encoded[i].codes[..], &encoded[i].numbers[..]));
+        assert_eq!(extra.rows(), n - built);
+        // every third added row is left out by a bit
+        let mut bits = vec![0u64; (n - built).div_ceil(64)];
+        (0..n - built).filter(|i| i % 3 != 0).for_each(|i| bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
+        let mut scratch = Scratch::default();
+        for q in all.chunks_exact(d).step_by(131) {
+            for (kept, mask) in [(None, 1), (Some(&bits[..]), 3)] {
+                let live = |id: u64| id < built as u64 || mask == 1 || (id as usize - built) % 3 != 0;
+                let mut truth: Vec<(f64, u64)> = all.chunks_exact(d).zip(&ids).filter(|(_, &id)| live(id)).map(|(r, &id)| (dist2(q, r, metric), id)).collect();
+                truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let hits = seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, (&extra, kept), &mut scratch);
+                let mut scored: Vec<(f64, u64)> = Vec::new();
+                for h in &hits {
+                    let true_d = dist2(q, &all[h.id as usize * d..][..d], metric);
+                    assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} of row {} ({metric:?}, scale {scale})", h.lower, h.upper, h.id);
+                    scored.push((true_d, h.id));
+                }
+                scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                scored.truncate(10);
+                assert_eq!(scored, truth[..10], "top 10 over built and added rows ({metric:?}, scale {scale})");
+                let radius2 = truth[6].0;
+                let inside: Vec<u64> = seg.within_also(q, radius2, Tolerance::default(), None, (&extra, kept), &mut scratch).iter().map(|h| h.id).collect();
+                assert!(truth.iter().take_while(|t| t.0 <= radius2).all(|t| inside.contains(&t.1)), "a row within the radius was missed");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
+    let (n, d) = (6000, 48);
+    let rows = data(n, d, 11, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    // SAFETY: the words' bytes, 8-aligned.
+    let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+    let mut scratch = Scratch::default();
+    for keep_one_in in [2u64, 20, 1000, 7000] {
+        let keeps = |id: u64| (id * 2654435761) % keep_one_in == 0;
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        seg.ids().iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(r, _)| bits[r / 64] |= 1 << (r % 64));
+        for q in data(20, d, 5, 1.0).chunks_exact(d) {
+            let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).filter(|(_, &id)| keeps(id)).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
+            truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let hits = seg.search(q, 10, 0, Tolerance::default(), Some(&bits), &mut scratch);
+            assert!(hits.iter().all(|h| keeps(h.id)), "only included rows come back");
+            let mut scored: Vec<(f64, u64)> = hits.iter().map(|h| (dist2(q, &rows[h.id as usize * d..][..d], Metric::L2), h.id)).collect();
+            scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            scored.truncate(10);
+            assert_eq!(scored, truth[..truth.len().min(10)], "top 10 of one row in {keep_one_in}");
+        }
+    }
+}
+
+#[test]
+fn refuses_what_is_not_a_segment() {
+    assert!(Segment::from_bytes(&[]).is_err());
+    let words = vec![0u64; 64];
+    // SAFETY: the words' bytes, 8-aligned.
+    assert!(Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 512) }).is_err());
+    let rows = data(100, 16, 3, 1.0);
+    let mut words = aligned(&build(&rows, 16, &(0..100).collect::<Vec<u64>>(), &BuildOptions::default()).unwrap());
+    words.truncate(words.len() / 2);
+    // SAFETY: the words' bytes, 8-aligned.
+    assert!(Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).is_err());
+    assert!(build(&rows, 16, &[1, 2, 3], &BuildOptions::default()).is_err());
+}

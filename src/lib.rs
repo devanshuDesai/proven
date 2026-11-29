@@ -1,0 +1,206 @@
+//! proven: a nearest-neighbour search kernel whose answers come with bounds.
+//!
+//! A segment holds, for every row, int8 codes of the vector in a PCA basis, split into levels, and
+//! a few numbers that say how wrong each level's code can be. From those the kernel computes, for
+//! any query, a lower and an upper bound on the true squared distance of a row without seeing the
+//! row's vector. A search scans the first level of every list, drops each row as soon as its lower
+//! bound is above the k-th smallest upper bound, reads deeper levels only for the rest, and returns
+//! every row it could not drop, nearest lower bound first. That set always contains the true top k
+//! of the lists it scanned; scanning all lists makes the search exact once the host has scored the
+//! few rows returned.
+//!
+//! The kernel holds no files, locks or vectors. It builds a segment into bytes the host stores,
+//! reads a segment from bytes the host owns, and names rows by the host's ids.
+
+mod build;
+mod scan;
+
+pub use build::{build, BuildOptions};
+pub use scan::{Encoded, Extra, Hit, Scratch, Tolerance};
+
+use std::io;
+
+const MAGIC: u64 = u64::from_le_bytes(*b"PROVEN04");
+/// Header words before the section table.
+const FIXED: usize = 24;
+const MAX_LEVELS: usize = 8;
+
+/// What a segment's distances mean.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Metric {
+    /// Squared Euclidean distance between the vectors as given.
+    L2 = 0,
+    /// Rows and queries are scaled to unit length first, so the squared distance is 2 - 2 cos.
+    Cosine = 1,
+}
+
+/// A segment read from bytes: every field is a view into them.
+pub struct Segment<'a> {
+    pub(crate) n: usize,
+    pub(crate) d: usize,   // the vectors' dimension; the coded rotated coordinates are d rounded up to 16, or fewer
+    pub(crate) cd: usize,  // leading rotated coordinates the centroids keep
+    pub(crate) metric: Metric,
+    pub(crate) kappa: f64, // how far the basis's rows are from orthonormal: |I - B B'|
+    pub(crate) bmax: f64,  // the largest |row - mean|
+    pub(crate) levels: Vec<Level<'a>>,
+    pub(crate) mean: &'a [f32],
+    pub(crate) basis: &'a [f32], // dp x d, row i is rotated coordinate i
+    pub(crate) step: &'a [f32],  // rotated coordinate j ~ step[j] * code[j]
+    /// The lists' centres, kept the way rows keep their first level: int8 codes of the leading `cd`
+    /// coordinates and |centre|^2 / 2 (in a row's fourth number; the other three are zero), so
+    /// ranking the lists is the same sweep as reading rows.
+    pub(crate) cent: Level<'a>,
+    pub(crate) off: &'a [u64],   // rows of list i are off[i]..off[i + 1]
+    pub(crate) ids: &'a [u64],
+    /// Some rows over again, each under a second list (see `BuildOptions::copies`).
+    pub(crate) copies: Copies<'a>,
+    /// The rows' sketches, if the segment was built with any (see `BuildOptions::sketch`).
+    pub(crate) sketch: Option<Sketch<'a>>,
+}
+
+/// A sign bit for each of a row's leading coordinates and four 16-bit numbers, sixteen rows to a
+/// block: 16 bytes per eight coordinates (byte i is row i's bits of them), then the sixteen rows'
+/// kappa, base, eps and rho in turn (`build::sketch` says what they are), in multiples of `units`.
+/// Each list starts a block of its own; the lanes past its last row can pass no bar.
+pub(crate) struct Sketch<'a> {
+    pub dims: usize,    // leading coordinates with a bit each
+    pub off: &'a [u64], // blocks of list i are off[i]..off[i + 1]
+    pub blocks: &'a [u8],
+    pub units: [f32; 4],
+}
+
+impl Sketch<'_> {
+    pub(crate) fn block_bytes(&self) -> usize {
+        2 * self.dims + 128
+    }
+}
+
+/// The rows stored a second time, laid out as the rows are.
+pub(crate) struct Copies<'a> {
+    pub levels: Vec<Level<'a>>,
+    pub off: &'a [u64], // copies under list i are off[i]..off[i + 1]
+    pub ids: &'a [u64],
+    pub src: &'a [u32], // the row each is a copy of
+}
+
+/// One run of rotated coordinates and what the rows keep for it.
+pub(crate) struct Level<'a> {
+    pub lo: usize,
+    pub hi: usize,
+    pub codes: &'a [i8], // rows x (hi - lo), in list order
+    /// Per row: the sum of |code|; |rotated[lo..hi] - step * code| rounded up; |rotated[hi..]|
+    /// rounded up; and |row - mean|^2 / 2 rounded down (the same in every level, kept beside the
+    /// rest so a row costs one cache line).
+    pub meta: &'a [[f32; 4]],
+}
+
+fn bad(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("proven segment: {what}"))
+}
+
+/// A typed view of a section, checked for bounds and alignment.
+fn view<'a, T>(bytes: &'a [u8], table: &[u64], section: usize) -> io::Result<&'a [T]> {
+    let (off, len) = (table[2 * section] as usize, table[2 * section + 1] as usize);
+    let size = len.checked_mul(size_of::<T>()).ok_or_else(|| bad("section length"))?;
+    let end = off.checked_add(size).ok_or_else(|| bad("section offset"))?;
+    if end > bytes.len() || (bytes.as_ptr() as usize + off) % align_of::<T>() != 0 {
+        return Err(bad("section out of bounds or misaligned"));
+    }
+    // SAFETY: in bounds and aligned (checked above); T is plain data valid for any bit pattern.
+    Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(off).cast::<T>(), len) })
+}
+
+impl<'a> Segment<'a> {
+    /// Reads a segment from bytes aligned to 8. Checks the header and that every array fits; reads
+    /// nothing else.
+    // ponytail: no checksums yet; add a CRC per section before a host trusts bytes from disk.
+    pub fn from_bytes(bytes: &'a [u8]) -> io::Result<Self> {
+        if bytes.len() < 8 * FIXED || bytes.as_ptr() as usize % 8 != 0 {
+            return Err(bad("too short or not aligned to 8 bytes"));
+        }
+        // SAFETY: at least FIXED aligned words (checked above).
+        let h = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), FIXED) };
+        if h[0] != MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a proven segment, or one from another format version"));
+        }
+        let (n, d, dp, lists, cd, nlevels) = (h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize, h[5] as usize, h[6] as usize);
+        let metric = match h[7] {
+            0 => Metric::L2,
+            1 => Metric::Cosine,
+            _ => return Err(bad("unknown metric")),
+        };
+        if nlevels == 0 || nlevels > MAX_LEVELS || dp % 16 != 0 || dp == 0 || cd > dp || cd == 0 || cd % 16 != 0 || lists == 0 {
+            return Err(bad("inconsistent header"));
+        }
+        let sections = 12 + 4 * nlevels;
+        if bytes.len() < 8 * (FIXED + 2 * sections) {
+            return Err(bad("truncated section table"));
+        }
+        // SAFETY: the table's words are inside the buffer (checked above) and aligned.
+        let t = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>().add(FIXED), 2 * sections) };
+        let (mean, basis, step) = (view::<f32>(bytes, t, 0)?, view::<f32>(bytes, t, 1)?, view::<f32>(bytes, t, 2)?);
+        let cent = Level { lo: 0, hi: cd, codes: view(bytes, t, 3)?, meta: view(bytes, t, 4)? };
+        let (off, ids) = (view::<u64>(bytes, t, 5)?, view::<u64>(bytes, t, 6)?);
+        let mut levels = Vec::with_capacity(nlevels);
+        let mut lo = 0;
+        for i in 0..nlevels {
+            let hi = lo + h[8 + i] as usize;
+            let level = Level { lo, hi, codes: view(bytes, t, 7 + 2 * i)?, meta: view(bytes, t, 8 + 2 * i)? };
+            if (hi - lo) % 16 != 0 || hi == lo || level.codes.len() != n * (hi - lo) || level.meta.len() != n {
+                return Err(bad("a level's arrays do not fit the row count"));
+            }
+            levels.push(level);
+            lo = hi;
+        }
+        let n2 = h[18] as usize;
+        let at = 7 + 2 * nlevels;
+        let mut copies = Copies { levels: Vec::with_capacity(nlevels), off: view(bytes, t, at)?, ids: view(bytes, t, at + 1)?, src: view(bytes, t, at + 2)? };
+        for (i, l) in levels.iter().enumerate() {
+            let level = Level { lo: l.lo, hi: l.hi, codes: view(bytes, t, at + 3 + 2 * i)?, meta: view(bytes, t, at + 4 + 2 * i)? };
+            if level.codes.len() != n2 * (l.hi - l.lo) || level.meta.len() != n2 {
+                return Err(bad("a level's copies do not fit their count"));
+            }
+            copies.levels.push(level);
+        }
+        if copies.off.len() != lists + 1 || copies.ids.len() != n2 || copies.src.len() != n2 || copies.off[0] != 0 || copies.off[lists] != n2 as u64 || copies.off.windows(2).any(|w| w[0] > w[1]) || copies.src.iter().any(|&r| r as usize >= n) {
+            return Err(bad("the copies do not fit the header"));
+        }
+        let (sk, at) = (h[19] as usize, at + 3 + 2 * nlevels);
+        let s = Sketch { dims: sk, off: view(bytes, t, at)?, blocks: view(bytes, t, at + 1)?, units: std::array::from_fn(|i| f64::from_bits(h[20 + i]) as f32) };
+        if sk > 0 && (sk % 16 != 0 || sk < cd || sk > dp || s.off.len() != lists + 1 || s.off[0] != 0 || off.len() != lists + 1 || (0..lists).any(|i| off[i] > off[i + 1] || s.off[i + 1] != s.off[i] + (off[i + 1] - off[i]).div_ceil(16)) || s.blocks.len() as u64 != s.off[lists] * s.block_bytes() as u64) {
+            return Err(bad("the sketches do not fit the lists"));
+        }
+        let fits = lo == dp && mean.len() == d && basis.len() == dp * d && step.len() == dp && cent.codes.len() == lists * cd && cent.meta.len() == lists && off.len() == lists + 1 && ids.len() == n;
+        if !fits || off[0] != 0 || off[lists] != n as u64 || off.windows(2).any(|w| w[0] > w[1]) {
+            return Err(bad("arrays do not fit the header"));
+        }
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s) })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.n
+    }
+    pub fn dims(&self) -> usize {
+        self.d
+    }
+    pub fn lists(&self) -> usize {
+        self.off.len() - 1
+    }
+    /// How many levels a row's codes are split into, and how many coordinates they cover in all
+    /// (the dimension rounded up to 16): the shape of what `encode` returns.
+    pub fn shape(&self) -> (usize, usize) {
+        (self.levels.len(), self.levels[self.levels.len() - 1].hi)
+    }
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+    /// The rows' ids in the segment's row order (grouped by list): the order `search`'s `include`
+    /// bits are in, and the order a host keeps its own per-row data in.
+    pub fn ids(&self) -> &'a [u64] {
+        self.ids
+    }
+    /// Rows in the longest list: what a `Scratch` is sized for.
+    pub fn longest_list(&self) -> usize {
+        self.off.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0)
+    }
+}
