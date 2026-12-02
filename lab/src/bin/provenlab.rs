@@ -1,6 +1,9 @@
 //! The engine crate on a prepared dataset: build a segment from the raw vectors, search it, score
 //! the returned rows the way a host would, and compare with the ground truth.
 //!
+//! With the `pages` feature, `--pages FILE` writes the segment's 8 KiB pages each query of the
+//! first pass read, a line a query: probes, query number, pages.
+//!
 //! Usage: provenlab <dataset dir> [--k 10] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1]
 
 use memmap2::Mmap;
@@ -14,6 +17,7 @@ fn floats(m: &[u8]) -> &[f32] {
 
 /// (instructions retired, cycles) of this process so far. Wall time means little on a loaded
 /// machine; these do not move with the load (the search is one thread, the others are asleep).
+#[cfg(target_os = "macos")]
 fn counters() -> (u64, u64) {
     unsafe extern "C" {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
@@ -22,6 +26,12 @@ fn counters() -> (u64, u64) {
     // SAFETY: the buffer is larger than any rusage_info flavor.
     unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) };
     (info[31], info[32])
+}
+
+/// Elsewhere not read (reported as 0): `perf stat` gives them on Linux.
+#[cfg(not(target_os = "macos"))]
+fn counters() -> (u64, u64) {
+    (0, 0)
 }
 
 fn sqdist(a: &[f32], b: &[f32]) -> f64 {
@@ -81,6 +91,8 @@ fn main() {
         println!("rotation_kinstr={:.0} kcycles={:.0} ({sink:e})", (c1.0 - c0.0) as f64 / 1e5, (c1.1 - c0.1) as f64 / 1e5);
     }
     let tail: f64 = opt("--tail", "1.0").parse().unwrap();
+    #[cfg(feature = "pages")]
+    let mut page_file = args.iter().position(|a| a == "--pages").map(|i| std::io::BufWriter::new(File::create(&args[i + 1]).unwrap()));
     let passes: usize = opt("--passes", "1").parse().unwrap();
     for probes in opt("--probes", "0").split(',').map(|s| s.parse::<usize>().unwrap()) {
         let (mut ms, mut found, mut same, mut fetched, mut work) = (vec![f64::INFINITY; nq], 0, 0, 0, (0u64, 0u64));
@@ -98,6 +110,18 @@ fn main() {
                 let hits = seg.search_with(q, k, probes, Tolerance::default(), None, tail, &mut scratch);
                 let took = t.elapsed().as_secs_f64() * 1e3;
                 let after = counters();
+                #[cfg(feature = "pages")]
+                {
+                    // the segment's 8 KiB pages this search read (with --pages, written out a line a query)
+                    let (base_at, len) = (bytes.as_ptr() as usize, bytes.len());
+                    let mut pages: Vec<usize> = proven::touched().into_iter().filter(|&(a, _)| a >= base_at && a < base_at + len).flat_map(|(a, l)| (a - base_at) / 8192..=(a - base_at + l.max(1) - 1) / 8192).collect();
+                    pages.sort_unstable();
+                    pages.dedup();
+                    if let (0, Some(f)) = (pass, page_file.as_mut()) {
+                        use std::io::Write;
+                        writeln!(f, "{probes} {qi} {}", pages.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+                    }
+                }
                 work = (work.0 + after.0 - before.0, work.1 + after.1 - before.1);
                 if pass == 0 {
                     continue;

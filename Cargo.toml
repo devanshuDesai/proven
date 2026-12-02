@@ -6,6 +6,10 @@ description = "Bound-driven nearest-neighbour search kernel: exact top-k from co
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+# Count the bytes a search reads (`touched`), for modelling it on disk; never in a real build.
+pages = []
+
 [dependencies]
 faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg"] }
 rayon = "1.10"

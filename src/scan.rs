@@ -46,6 +46,36 @@ pub struct Tolerance {
     pub absolute: f64,
 }
 
+#[cfg(feature = "pages")]
+thread_local! {
+    static TOUCHED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that a search read these bytes, in builds with the `pages` feature (for counting the
+/// pages a search touches); nothing otherwise.
+#[inline(always)]
+fn touch<T>(_bytes: &[T]) {
+    #[cfg(feature = "pages")]
+    TOUCHED.with(|t| t.borrow_mut().push((_bytes.as_ptr() as usize, size_of_val(_bytes))));
+}
+
+#[inline(always)]
+fn touch_row(_l: &Level, _r: usize) {
+    #[cfg(feature = "pages")]
+    {
+        let w = _l.hi - _l.lo;
+        touch(&_l.codes[_r * w..][..w]);
+        touch(&_l.meta[_r.._r + 1]);
+    }
+}
+
+/// The (address, length) of everything searches on this thread read since the last call, in
+/// builds with the `pages` feature.
+#[cfg(feature = "pages")]
+pub fn touched() -> Vec<(usize, usize)> {
+    TOUCHED.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
 /// Rows swept in one go once the pruning bar is set: several lists, when lists are short.
 const BATCH: usize = 512;
 /// First-level bytes past which a partial search asks for its next lists ahead of reading them.
@@ -905,6 +935,8 @@ impl Segment<'_> {
             order.extend((0..lists).map(|list| (0.0, list))); // every list, as stored: there is nothing to rank for
         } else {
             reach.resize(lists, 0.0);
+            touch(self.cent.codes);
+            touch(self.cent.meta);
             rank(&self.cent, &route, t as f32, reach);
             // The lists to read are those that reach as far as the `probes`-th does: found by
             // selecting on the bare numbers, then one pass.
@@ -1067,6 +1099,7 @@ impl Segment<'_> {
                         if let Some(&ahead) = included.get(i + 8) {
                             prefetch(first, ahead);
                         }
+                        touch_row(first, r);
                         let (ub, known) = first_of(first, q0, r, q0.rest);
                         if ub >= cut {
                             alive.push((ub, r, known));
@@ -1086,6 +1119,8 @@ impl Segment<'_> {
                         // are found, read once the batch's sketches are done).
                         past.clear();
                         for &(x, list) in &order[start..next] {
+                            #[cfg(feature = "pages")]
+                            touch(&sk.blocks[sk.off[list] as usize * sk.block_bytes()..sk.off[list + 1] as usize * sk.block_bytes()]);
                             sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, cut, &mut |r| {
                                 if included(r) {
                                     // (nine in ten of these outlast the first level too: ask for both)
@@ -1099,6 +1134,7 @@ impl Segment<'_> {
                         }
                         *passed += past.len() as u64;
                         for &r in past.iter() {
+                            touch_row(first, r);
                             let (ub, known) = first_of(first, q0, r, q0.rest);
                             if ub >= cut {
                                 alive.push((ub, r, known));
@@ -1107,6 +1143,7 @@ impl Segment<'_> {
                             }
                         }
                     } else {
+                        runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
                         first_level(first, &runs, q0, cut, &mut |r, ub, known| {
                             if included(r) {
                                 alive.push((ub, r, known));
@@ -1128,6 +1165,7 @@ impl Segment<'_> {
                     alive.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap()); // until k rows are bounded, most promising first
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
+                    alive.iter().for_each(|a| touch_row(&levels[1], a.1));
                     next_level(&levels[1], &ql[1], cut, alive);
                     from = 2;
                     if let Some(l) = levels.get(2) {
@@ -1143,6 +1181,7 @@ impl Segment<'_> {
                         continue;
                     }
                     for (l, q) in levels.iter().zip(&ql).skip(from) {
+                        touch_row(l, r);
                         let w = l.hi - l.lo;
                         let [l1, err, rho, half] = l.meta[r];
                         known += q.scale * dot(&l.codes[r * w..][..w], &q.w) as f32 + q.half * l1 + q.norm * err;
@@ -1155,6 +1194,7 @@ impl Segment<'_> {
                     }
                     // Past every level: bound the row from both sides with unrounded weights.
                     *finished += 1;
+                    levels.iter().for_each(|l| touch_row(l, r));
                     let (lower, upper) = bounds(levels, r);
                     let limit = radius.unwrap_or(if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY });
                     if lower > limit {
@@ -1164,6 +1204,8 @@ impl Segment<'_> {
                     if second.is_some() && found.iter().any(|h| h.id == ids[r]) {
                         continue; // met already, as the row or as its copy
                     }
+                    #[cfg(feature = "pages")]
+                    touch(&ids[r..r + 1]);
                     found.push(Hit { id: ids[r], lower, upper });
                     if radius.is_some() {
                         continue;

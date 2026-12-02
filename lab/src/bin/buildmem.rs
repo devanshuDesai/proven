@@ -11,6 +11,7 @@ use proven::{BuildOptions, Metric};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::{env, fs, fs::File, path::Path, time::Instant};
 
+#[cfg(target_os = "macos")]
 fn footprint() -> u64 {
     unsafe extern "C" {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
@@ -19,6 +20,14 @@ fn footprint() -> u64 {
     // SAFETY: the buffer is larger than any rusage_info flavor.
     unsafe { proc_pid_rusage(std::process::id() as i32, 2, info.as_mut_ptr()) };
     info[9]
+}
+
+/// On Linux, the process's anonymous resident memory (RssAnon), the nearest to macOS's footprint
+/// (swapped pages are not in it).
+#[cfg(not(target_os = "macos"))]
+fn footprint() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("RssAnon:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0) * 1024
 }
 
 fn main() {

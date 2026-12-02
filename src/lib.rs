@@ -19,6 +19,8 @@ mod scan;
 pub use build::{build, build_to, BuildOptions};
 pub use fold::{Fold, Source};
 pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tolerance};
+#[cfg(feature = "pages")]
+pub use scan::touched;
 
 use std::io;
 
