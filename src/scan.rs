@@ -78,12 +78,17 @@ const SKETCH_SPREAD: f64 = 0.25;
 /// (`Segment::encode`), filed under its lists, and laid out as the segment lays out its own, so
 /// a search reads them the same way and bounds them by the same proof.
 pub struct Extra {
-    codes: Vec<Vec<i8>>,        // per level, rows x width, in list order
-    meta: Vec<Vec<[f32; 4]>>,   // per level, as `Level::meta`
-    pub(crate) off: Vec<u64>,   // rows of list i are off[i]..off[i + 1]
+    pub(crate) codes: Vec<Vec<i8>>,      // per level, rows x width, in list order
+    pub(crate) meta: Vec<Vec<[f32; 4]>>, // per level, as `Level::meta`
+    pub(crate) off: Vec<u64>,            // rows of list i are off[i]..off[i + 1]
     pub(crate) ids: Vec<u64>,
-    pub(crate) bmax: f64,       // the largest |row - mean| among them
-    order: Vec<u32>,            // for each row as given, its place here
+    pub(crate) bmax: f64,                // the largest |row - mean| among them
+    order: Vec<u32>,                     // for each row as given, its place here
+    given: Vec<u32>,                     // for each place here, the row as given
+    /// Each row's sketch (`Encoded::sketch`), rows x (sketch bits / 8), and its four numbers; empty
+    /// if the segment keeps no sketches. Read only when the rows are folded into a segment.
+    pub(crate) sketch: Vec<u8>,
+    pub(crate) sketch_numbers: Vec<[f32; 4]>,
 }
 
 /// One row as `Segment::encode` returns it: what the host stores for a row added after the build.
@@ -97,32 +102,53 @@ pub struct Encoded {
     pub codes: Vec<i8>,
     /// Per level (sum of |code|, error norm, tail norm), then |row - mean|^2 / 2.
     pub numbers: Vec<f32>,
+    /// The row's sketch as the build makes them (a sign bit per sketched coordinate, then its four
+    /// numbers), so that a fold can give the row one; empty bits if the segment keeps none.
+    pub sketch: Vec<u8>,
+    pub sketch_numbers: [f32; 4],
+}
+
+/// An added row as the host hands it to `Extra::new`: the parts of an `Encoded`, and its id.
+pub struct Added<'r> {
+    pub id: u64,
+    pub list: u32,
+    pub norm: f32,
+    pub codes: &'r [i8],
+    pub numbers: &'r [f32],
+    pub sketch: &'r [u8],
+    pub sketch_numbers: [f32; 4],
 }
 
 impl Extra {
-    /// Gathers `rows` added rows of `seg`, row i being `row(i)`: (id, list, norm, codes, numbers) as
-    /// `Segment::encode` gave them.
-    pub fn new<'r>(seg: &Segment, rows: usize, row: impl Fn(usize) -> (u64, u32, f32, &'r [i8], &'r [f32])) -> Extra {
-        let (lists, nl) = (seg.lists(), seg.levels.len());
+    /// Gathers `rows` added rows of `seg`, row i being `row(i)`, as `Segment::encode` gave them.
+    pub fn new<'r>(seg: &Segment, rows: usize, row: impl Fn(usize) -> Added<'r>) -> Extra {
+        let (lists, nl, sk) = (seg.lists(), seg.levels.len(), seg.sketch.as_ref().map_or(0, |s| s.dims / 8));
         let mut off = vec![0u64; lists + 1];
-        (0..rows).for_each(|i| off[row(i).1 as usize + 1] += 1);
+        (0..rows).for_each(|i| off[row(i).list as usize + 1] += 1);
         (0..lists).for_each(|l| off[l + 1] += off[l]);
         let mut next = off.clone();
         let (mut ids, mut order, mut bmax) = (vec![0u64; rows], vec![0u32; rows], 0f64);
         let mut codes: Vec<Vec<i8>> = seg.levels.iter().map(|l| vec![0i8; rows * (l.hi - l.lo)]).collect();
         let mut meta: Vec<Vec<[f32; 4]>> = (0..nl).map(|_| vec![[0f32; 4]; rows]).collect();
+        let (mut sketch, mut sketch_numbers) = (vec![0u8; rows * sk], vec![[0f32; 4]; if sk > 0 { rows } else { 0 }]);
         for i in 0..rows {
-            let (id, list, norm, c, numbers) = row(i);
-            assert!(c.len() == seg.levels[nl - 1].hi && numbers.len() == 3 * nl + 1, "a row encoded by this segment");
-            let p = next[list as usize] as usize;
-            next[list as usize] += 1;
-            (ids[p], order[i], bmax) = (id, p as u32, bmax.max(norm as f64));
+            let a = row(i);
+            assert!(a.codes.len() == seg.levels[nl - 1].hi && a.numbers.len() == 3 * nl + 1 && a.sketch.len() == sk && (a.list as usize) < lists, "a row encoded by this segment");
+            let p = next[a.list as usize] as usize;
+            next[a.list as usize] += 1;
+            (ids[p], order[i], bmax) = (a.id, p as u32, bmax.max(a.norm as f64));
             for (li, l) in seg.levels.iter().enumerate() {
-                codes[li][p * (l.hi - l.lo)..][..l.hi - l.lo].copy_from_slice(&c[l.lo..l.hi]);
-                meta[li][p] = [numbers[3 * li], numbers[3 * li + 1], numbers[3 * li + 2], numbers[3 * nl]];
+                codes[li][p * (l.hi - l.lo)..][..l.hi - l.lo].copy_from_slice(&a.codes[l.lo..l.hi]);
+                meta[li][p] = [a.numbers[3 * li], a.numbers[3 * li + 1], a.numbers[3 * li + 2], a.numbers[3 * nl]];
+            }
+            if sk > 0 {
+                sketch[p * sk..][..sk].copy_from_slice(a.sketch);
+                sketch_numbers[p] = a.sketch_numbers;
             }
         }
-        Extra { codes, meta, off, ids, bmax, order }
+        let mut given = vec![0u32; rows];
+        order.iter().enumerate().for_each(|(i, &p)| given[p as usize] = i as u32);
+        Extra { codes, meta, off, ids, bmax, order, given, sketch, sketch_numbers }
     }
 
     pub fn rows(&self) -> usize {
@@ -133,6 +159,16 @@ impl Extra {
     /// bits for them are in.
     pub fn order(&self) -> &[u32] {
         &self.order
+    }
+
+    /// The rows' ids, by place (in list order).
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    /// For a place among the added rows, the row as it was given to `new`.
+    pub fn given(&self, place: usize) -> usize {
+        self.given[place] as usize
     }
 
     fn levels<'a>(&'a self, seg: &Segment) -> Vec<Level<'a>> {
@@ -721,7 +757,16 @@ impl Segment<'_> {
         let mut reach = vec![0f32; self.lists()];
         rank(&self.cent, &route, t as f32, &mut reach);
         let list = (0..reach.len()).max_by(|&a, &b| reach[a].partial_cmp(&reach[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0) as u32;
-        Some(Encoded { list, norm: ((norm2.sqrt() * (1.0 + 1e-12)) as f32).next_up(), codes, numbers })
+        // its sketch, about its list's centre as the scan decodes it (from the f32 rotation: a sketch
+        // only ever decides what a search that guesses reads first)
+        let (mut sketch, mut sketch_numbers) = (Vec::new(), [0f32; 4]);
+        if let Some(s) = &self.sketch {
+            let l = list as usize;
+            let centre: Vec<f32> = self.cent.codes[l * self.cd..][..self.cd].iter().zip(self.step).map(|(&c, &st)| c as f32 * st).collect();
+            sketch = vec![0u8; s.dims / 8];
+            sketch_numbers = crate::build::sketch(&y, norm2, self.kappa, &centre, self.cent.meta[l][3], s.dims, &mut sketch);
+        }
+        Some(Encoded { list, norm: ((norm2.sqrt() * (1.0 + 1e-12)) as f32).next_up(), codes, numbers, sketch, sketch_numbers })
     }
 
     /// The rows of the `probes` nearest lists that may be among the query's `k` nearest: every row
@@ -747,20 +792,20 @@ impl Segment<'_> {
     /// the bounds of the rows returned are still true bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail, None, None, scratch)
+        self.scan(query, k, probes, tol, include, tail, None, &[], scratch)
     }
 
     /// `search_with` over the segment's rows and rows added since (`also`: the rows, and optionally a
     /// bit per added row in their own order to restrict the search to). An added row is read as
     /// any other: it is filed under one of the segment's lists and bounded by the same proof.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, also: (&Extra, Option<&[u64]>), scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail, None, Some(also), scratch)
+    pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        self.scan(query, k, probes, tol, include, tail, None, also, scratch)
     }
 
     /// `within` over the segment's rows and rows added since.
-    pub fn within_also(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, also: (&Extra, Option<&[u64]>), scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), Some(also), scratch)
+    pub fn within_also(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), also, scratch)
     }
 
     /// Every row that may be within `radius2` (a squared distance) of the query: all rows whose
@@ -768,16 +813,16 @@ impl Segment<'_> {
     /// below `radius2` too is certainly inside; the host scores the others. Every list is read and
     /// every dismissal is a proof, so no row inside is missed.
     pub fn within(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), None, scratch)
+        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), &[], scratch)
     }
 
     /// The scan behind both: the k nearest (the bar is the k-th upper bound found so far), or, with
     /// `radius`, everything within it (the bar is fixed from the start).
     #[allow(clippy::too_many_arguments)]
-    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, radius: Option<f64>, also: Option<(&Extra, Option<&[u64]>)>, scratch: &mut Scratch) -> Vec<Hit> {
+    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
-        let bmax = also.map_or(self.bmax, |(extra, _)| self.bmax.max(extra.bmax));
-        if let Some((extra, bits)) = also {
+        let bmax = also.iter().fold(self.bmax, |m, (extra, _)| m.max(extra.bmax));
+        for (extra, bits) in also {
             assert!(extra.off.len() == self.off.len() && bits.is_none_or(|b| b.len() * 64 >= extra.ids.len()), "added rows of this segment, one bit each");
         }
         if let Some(bits) = include {
@@ -839,7 +884,7 @@ impl Segment<'_> {
                 (0..ids.len()).filter(|&r| bits.is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1)).map(|r| Hit { id: ids[r], lower: 0.0, upper: f64::INFINITY }).collect()
             };
             let mut hits = all(self.ids, include);
-            hits.extend(also.map_or(Vec::new(), |(extra, bits)| all(&extra.ids, bits)));
+            also.iter().for_each(|&(extra, bits)| hits.extend(all(&extra.ids, bits)));
             return hits;
         }
 
@@ -926,17 +971,14 @@ impl Segment<'_> {
         let mut heap: BinaryHeap<Kept> = BinaryHeap::with_capacity(if radius.is_some() { 0 } else { k + 1 });
         let mut found: Vec<Hit> = Vec::new();
         // Where rows are read from: the segment's arrays, then the added rows' (same lists, same layout).
-        let extra_levels: Vec<Level> = also.map_or(Vec::new(), |(extra, _)| extra.levels(self));
+        let extra_levels: Vec<Vec<Level>> = also.iter().map(|(extra, _)| extra.levels(self)).collect();
         // In between, when only some lists are read, the second copies of rows: under other lists
         // than their own, so a row is met in whichever of its two is read. (They share the rows'
         // bits, by way of the row each is a copy of. A search of every list meets every row anyway.)
         type Store<'s> = (&'s [Level<'s>], &'s [u64], &'s [u64], Option<&'s [u64]>, Option<&'s [u32]>);
         let second = (probes < lists && radius.is_none() && !self.copies.ids.is_empty()).then_some(&self.copies);
-        let stores: [Option<Store>; 3] = [
-            Some((&self.levels, self.off, self.ids, include, None)),
-            second.map(|c| (&c.levels[..], c.off, c.ids, include, Some(c.src))),
-            also.map(|(extra, bits)| (&extra_levels[..], &extra.off[..], &extra.ids[..], bits, None)),
-        ];
+        let mut stores: Vec<Option<Store>> = vec![Some((&self.levels, self.off, self.ids, include, None)), second.map(|c| (&c.levels[..], c.off, c.ids, include, Some(c.src)))];
+        stores.extend(also.iter().zip(&extra_levels).map(|(&(extra, bits), levels)| Some((&levels[..], &extra.off[..], &extra.ids[..], bits, None))));
         let mut beyond: Option<(usize, usize)> = None; // a (store, row) that was ruled out with proof (at `tail` 1.0, every dismissal is one)
         // A row is dropped when (its upper bound on <A, B>) - |b|^2/2 is below the bar.
         // (The k-th upper bound is on the host's value; a true distance must clear it by the tolerance.)

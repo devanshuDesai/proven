@@ -122,8 +122,10 @@ times_transposed!(times_transposed_f64, f64);
 fn assign(x: &[f32], cent: &[f32], cd: usize, out: &mut [u32]) {
     let lists = cent.len() / cd;
     let norms: Vec<f32> = cent.chunks_exact(cd).map(|c| c.iter().map(|v| v * v).sum()).collect();
-    let mut scores = vec![0f32; BLOCK * lists];
-    for (xb, ob) in x.chunks(BLOCK * cd).zip(out.chunks_mut(BLOCK)) {
+    // (rows at a time such that their scores stay near a million floats: several of these run at once)
+    let at_once = ((1 << 20) / lists.max(1)).clamp(16, BLOCK);
+    let mut scores = vec![0f32; at_once * lists];
+    for (xb, ob) in x.chunks(at_once * cd).zip(out.chunks_mut(at_once)) {
         let s = &mut scores[..ob.len() * lists];
         times_transposed_f32(xb, cent, cd, s);
         ob.par_iter_mut().zip(s.par_chunks_exact(lists)).for_each(|(o, row)| {
@@ -166,6 +168,30 @@ fn kmeans(x: &[f32], cd: usize, lists: usize) -> Vec<f32> {
     cent
 }
 
+/// The rows' leading rotated coordinates, kept as int8 on the rows' own steps (as the first level
+/// codes them): what the lists are made from, at a quarter of what f32 would hold in memory.
+struct Lead<'a> {
+    codes: &'a [i8],
+    step: &'a [f32],
+}
+
+impl Lead<'_> {
+    fn rows(&self) -> usize {
+        self.codes.len() / self.step.len()
+    }
+    /// The given rows, decoded, one after another.
+    fn gather(&self, rows: impl Iterator<Item = usize>) -> Vec<f32> {
+        let cd = self.step.len();
+        rows.flat_map(|r| self.codes[r * cd..][..cd].iter().zip(self.step).map(|(&c, &s)| c as f32 * s)).collect()
+    }
+    /// Each row's list for all rows, by `assign` a block of decoded rows at a time.
+    fn assign(&self, cent: &[f32], out: &mut [u32]) {
+        for (b, ob) in out.chunks_mut(BLOCK).enumerate() {
+            assign(&self.gather(b * BLOCK..b * BLOCK + ob.len()), cent, self.step.len(), ob);
+        }
+    }
+}
+
 /// Second lists for `share` of the rows: (row, list) pairs.
 ///
 /// A search misses a row when the query lies on the far side of the row from its list's centre:
@@ -174,7 +200,8 @@ fn kmeans(x: &[f32], cd: usize, lists: usize) -> Vec<f32> {
 /// loss, |r'|^2 + lambda (r . r' / |r|)^2, taken over the lists nearest the row's own. The rows
 /// that get a copy are those for which that loss is smallest against their first residual: the
 /// ones a second list serves best.
-fn second_lists(x: &[f32], cd: usize, cent: &[f32], list: &[u32], share: f32) -> Vec<(u32, u32)> {
+fn second_lists(x: &Lead, cent: &[f32], list: &[u32], share: f32) -> Vec<(u32, u32)> {
+    let cd = x.step.len();
     let (n, lists) = (list.len(), cent.len() / cd);
     let want = ((n as f64 * share as f64) as usize).min(n);
     if want == 0 || lists < 2 {
@@ -193,7 +220,7 @@ fn second_lists(x: &[f32], cd: usize, cent: &[f32], list: &[u32], share: f32) ->
             let out: Vec<(f32, u32, u32)> = mine
                 .iter()
                 .map(|&r| {
-                    let row = &x[r as usize * cd..][..cd];
+                    let row = &x.gather(std::iter::once(r as usize))[..];
                     let first: f32 = dist(row, own).max(f32::MIN_POSITIVE);
                     let loss = |h: usize| {
                         let other = &cent[h * cd..][..cd];
@@ -226,23 +253,23 @@ fn second_lists(x: &[f32], cd: usize, cent: &[f32], list: &[u32], share: f32) ->
 /// centres that came from the few groups nearest its own (splitting alone leaves lists a quarter
 /// worse than flat k-means; the steps after it close that). Lists of a group are numbered together,
 /// so lists that are near each other are stored near each other.
-fn partition(x: &[f32], cd: usize, lists: usize) -> (Vec<f32>, Vec<u32>) {
-    let n = x.len() / cd;
+fn partition(x: &Lead, lists: usize) -> (Vec<f32>, Vec<u32>) {
+    let (n, cd) = (x.rows(), x.step.len());
     let mut list = vec![0u32; n];
-    let gather = |points: &[f32], rows: &[u32]| -> Vec<f32> { rows.iter().flat_map(|&r| points[r as usize * cd..][..cd].iter().copied()).collect() };
+    let gather = |rows: &[u32]| -> Vec<f32> { x.gather(rows.iter().map(|&r| r as usize)) };
     // The groups (one, when the lists are few), the rows of each, and each group's lists.
     let groups = if lists <= FLAT_LISTS { 1 } else { (lists as f64).sqrt().round() as usize };
-    let group_cent = if groups == 1 { x[..cd].to_vec() } else { kmeans(x, cd, groups) };
+    let group_cent = if groups == 1 { x.gather(0..1) } else { let take = n.min(128 * groups); kmeans(&x.gather((0..take).map(|i| i * n / take)), cd, groups) };
     let mut members: Vec<Vec<u32>> = vec![Vec::new(); groups];
     if groups == 1 {
         members[0] = (0..n as u32).collect();
     } else {
         let mut group = vec![0u32; n];
-        assign(x, &group_cent, cd, &mut group);
+        x.assign(&group_cent, &mut group);
         group.iter().enumerate().for_each(|(r, &g)| members[g as usize].push(r as u32));
     }
     // Each group into its share of the lists (at least one, none for an empty group).
-    let parts: Vec<Vec<f32>> = members.par_iter().map(|rows| if rows.is_empty() { Vec::new() } else { kmeans(&gather(x, rows), cd, ((lists * rows.len()) as f64 / n as f64).round().max(1.0) as usize) }).collect();
+    let parts: Vec<Vec<f32>> = members.par_iter().map(|rows| if rows.is_empty() { Vec::new() } else { kmeans(&gather(rows), cd, ((lists * rows.len()) as f64 / n as f64).round().max(1.0) as usize) }).collect();
     let count: Vec<usize> = parts.iter().map(|p| p.len() / cd).collect();
     let first: Vec<usize> = count.iter().scan(0, |at, c| { *at += c; Some(*at - c) }).collect();
     let mut cent: Vec<f32> = parts.concat();
@@ -256,8 +283,8 @@ fn partition(x: &[f32], cd: usize, lists: usize) -> (Vec<f32>, Vec<u32>) {
             by.iter().take(NEAR_GROUPS).map(|&(_, h)| h).filter(|&h| count[h] > 0).collect()
         })
         .collect();
-    // Each of `points` (one per row) to the nearest of the centres its row's group is compared with.
-    let place = |points: &[f32], cent: &[f32], list: &mut [u32]| {
+    // Each row to the nearest of the centres its group is compared with.
+    let place = |cent: &[f32], list: &mut [u32]| {
         let assigned: Vec<Vec<u32>> = (0..groups)
             .into_par_iter()
             .map(|g| {
@@ -266,7 +293,7 @@ fn partition(x: &[f32], cd: usize, lists: usize) -> (Vec<f32>, Vec<u32>) {
                     return out;
                 }
                 let candidates: Vec<f32> = near[g].iter().flat_map(|&h| cent[first[h] * cd..][..count[h] * cd].iter().copied()).collect();
-                assign(&gather(points, rows), &candidates, cd, &mut out);
+                assign(&gather(rows), &candidates, cd, &mut out);
                 // from a place among the candidates to a list number
                 let starts: Vec<usize> = near[g].iter().scan(0, |at, &h| { *at += count[h]; Some(*at - count[h]) }).collect();
                 for o in out.iter_mut() {
@@ -280,12 +307,14 @@ fn partition(x: &[f32], cd: usize, lists: usize) -> (Vec<f32>, Vec<u32>) {
             rows.iter().zip(lists_of).for_each(|(&r, &l)| list[r as usize] = l);
         }
     };
-    // Each centre to the mean of the points in its list.
-    let settle = |points: &[f32], list: &[u32], cent: &mut [f32]| {
+    // Each centre to the mean of the rows in its list.
+    let settle = |list: &[u32], cent: &mut [f32]| {
         let (mut sum, mut mass) = (vec![0f64; total * cd], vec![0f64; total]);
-        for (row, &l) in points.chunks_exact(cd).zip(list) {
-            mass[l as usize] += 1.0;
-            sum[l as usize * cd..][..cd].iter_mut().zip(row).for_each(|(s, &v)| *s += v as f64);
+        for (b, lb) in list.chunks(BLOCK).enumerate() {
+            for (row, &l) in x.gather(b * BLOCK..b * BLOCK + lb.len()).chunks_exact(cd).zip(lb) {
+                mass[l as usize] += 1.0;
+                sum[l as usize * cd..][..cd].iter_mut().zip(row).for_each(|(s, &v)| *s += v as f64);
+            }
         }
         // (a list nobody chose keeps its centre; it stays empty or picks rows up later)
         for l in (0..total).filter(|&l| mass[l] > 0.0) {
@@ -294,11 +323,11 @@ fn partition(x: &[f32], cd: usize, lists: usize) -> (Vec<f32>, Vec<u32>) {
     };
     if groups > 1 {
         for _ in 0..ROUNDS {
-            place(x, &cent, &mut list);
-            settle(x, &list, &mut cent);
+            place(&cent, &mut list);
+            settle(&list, &mut cent);
         }
     }
-    place(x, &cent, &mut list);
+    place(&cent, &mut list);
     (cent, list)
 }
 
@@ -357,7 +386,7 @@ pub(crate) fn encode(y: &[f64], norm2: f64, kappa: f64, moved: f64, step: &[f32]
 /// eps = |offset - kappa s| / sqrt(dims): the standard deviation of what kappa <A - centre, s>
 /// gets wrong, per unit of the query's distance from the centre (measured: 0.98 of it);
 /// rho, the length of the row past the sketch's coordinates (coded or not).
-fn sketch(y: &[f64], norm2: f64, basis_kappa: f64, centre: &[f32], half_centre: f32, dims: usize, bits: &mut [u8]) -> [f32; 4] {
+pub(crate) fn sketch(y: &[f64], norm2: f64, basis_kappa: f64, centre: &[f32], half_centre: f32, dims: usize, bits: &mut [u8]) -> [f32; 4] {
     let offset = |i: usize| y[i] - centre.get(i).map_or(0.0, |&c| c as f64);
     let (mut r2, mut r1) = (0f64, 0f64);
     bits.fill(0);
@@ -377,8 +406,44 @@ fn sketch(y: &[f64], norm2: f64, basis_kappa: f64, centre: &[f32], half_centre: 
     [kappa as f32, (half_centre as f64 + along - norm2 / 2.0) as f32, (miss / dims as f64).sqrt() as f32, rho as f32]
 }
 
+pub(crate) fn bytes_of<T>(v: &[T]) -> &[u8] {
+    // SAFETY: plain data viewed as its bytes.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size_of_val(v)) }
+}
+
+/// A segment's header words and section table, and its length in bytes: the header, the table,
+/// then each array at a 64-byte boundary. `head` is the first eight words; the sections are the
+/// mean, basis, steps, the centres' codes and numbers, the lists' offsets, the ids, each level's
+/// codes and numbers; the copies' offsets, ids, own rows, codes and numbers; the sketches' offsets
+/// and blocks (`sketch_bytes` of them). Words 16 to 23 are the caller's to fill.
+pub(crate) fn layout(head: [u64; 8], levels: &[usize], n: usize, n2: usize, sketch_bytes: usize) -> (Vec<u64>, usize) {
+    let (d, dp, lists, cd) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize);
+    // (bytes, elements) of each section
+    let mut sizes = vec![(4 * d, d), (4 * dp * d, dp * d), (4 * dp, dp), (lists * cd, lists * cd), (16 * lists, lists), (8 * (lists + 1), lists + 1), (8 * n, n)];
+    levels.iter().for_each(|&w| sizes.extend([(n * w, n * w), (16 * n, n)])); // codes, then the rows' four numbers
+    sizes.extend([(8 * (lists + 1), lists + 1), (8 * n2, n2), (4 * n2, n2)]);
+    levels.iter().for_each(|&w| sizes.extend([(n2 * w, n2 * w), (16 * n2, n2)]));
+    sizes.extend([(8 * (lists + 1), lists + 1), (sketch_bytes, sketch_bytes)]);
+    let mut words = vec![0u64; FIXED + 2 * sizes.len()];
+    words[..8].copy_from_slice(&head);
+    levels.iter().enumerate().for_each(|(i, &w)| words[8 + i] = w as u64);
+    let mut at = (8 * words.len()).next_multiple_of(64);
+    for (i, &(bytes, len)) in sizes.iter().enumerate() {
+        (words[FIXED + 2 * i], words[FIXED + 2 * i + 1]) = (at as u64, len as u64);
+        at = (at + bytes).next_multiple_of(64);
+    }
+    (words, at)
+}
+
 /// Builds a segment over `vectors` (`ids.len()` rows of `d` floats, row-major); row i is named `ids[i]`.
 pub fn build(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions) -> io::Result<Vec<u8>> {
+    build_to(vectors, d, ids, o, |len| Ok(vec![0u8; len]))
+}
+
+/// `build`, into a buffer the host makes: `make(len)` returns zeroed bytes, at least `len` of them
+/// (a map of a file, say, so the segment costs page cache rather than memory), of which the
+/// segment takes the first `len`.
+pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions, make: impl FnOnce(usize) -> io::Result<B>) -> io::Result<B> {
     let n = ids.len();
     if d == 0 || n == 0 || vectors.len() != n * d {
         return Err(invalid(format!("{} floats are not {n} rows of {d}", vectors.len())));
@@ -464,19 +529,20 @@ pub fn build(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions) -> io::Re
 
     // Pass 1: rotate every row, keep the leading coordinates, partition on them.
     let mut rot = vec![0f64; BLOCK * dp];
-    let mut lead = vec![0f32; n * cd];
+    let mut lead = vec![0i8; n * cd];
     for s in (0..n).step_by(BLOCK) {
         let rows = s..(s + BLOCK).min(n);
         block(vectors, d, rows.clone(), o.metric, Some(&mean), &mut buf);
         let y = &mut rot[..rows.len() * dp];
         times_transposed_f64(&buf, &basis64, d, y);
         for (r, row) in rows.zip(y.chunks_exact(dp)) {
-            lead[r * cd..][..cd].iter_mut().zip(row).for_each(|(o, &v)| *o = v as f32);
+            lead[r * cd..][..cd].iter_mut().zip(row).zip(&step).for_each(|((o, &v), &s)| *o = (v / s as f64).round().clamp(-127.0, 127.0) as i8);
         }
     }
-    let (cent, list) = partition(&lead, cd, lists);
+    let x = Lead { codes: &lead, step: &step[..cd] };
+    let (cent, list) = partition(&x, lists);
     let lists = cent.len() / cd; // what the partition made of the number asked for
-    let second = second_lists(&lead, cd, &cent, &list, o.copies);
+    let second = second_lists(&x, &cent, &list, o.copies);
     // The centres as the scan reads them: int8 on the rows' own steps, and |centre|^2 / 2.
     let cent_codes: Vec<i8> = cent.iter().enumerate().map(|(i, &c)| (c / step[i % cd]).round().clamp(-127.0, 127.0) as i8).collect();
     let cent_meta: Vec<[f32; 4]> = cent.chunks_exact(cd).map(|c| [0.0, 0.0, 0.0, c.iter().map(|v| v * v).sum::<f32>() / 2.0]).collect();
@@ -512,36 +578,15 @@ pub fn build(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions) -> io::Re
         (copy_at[r as usize], src[p]) = (p as u32, place[r as usize] as u32);
     }
 
-    // The bytes: header words, the section table, then each array at a 64-byte boundary. They are
-    // laid out before the rows are encoded, so each row is written once, where it stays.
-    fn bytes_of<T>(v: &[T]) -> &[u8] {
-        // SAFETY: plain data viewed as its bytes.
-        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size_of_val(v)) }
-    }
+    // The bytes are laid out before the rows are encoded, so each row is written once, where it stays.
     let nl = levels.len();
-    // (bytes, elements) of each section: the small ones are ready, the rows' are filled in below.
-    let small: [(&[u8], usize); 6] = [(bytes_of(&mean), d), (bytes_of(&basis), dp * d), (bytes_of(&step), dp), (bytes_of(&cent_codes), lists * cd), (bytes_of(&cent_meta), lists), (bytes_of(&off), lists + 1)];
-    let mut sizes: Vec<(usize, usize)> = small.iter().map(|(b, len)| (b.len(), *len)).collect();
-    sizes.push((8 * n, n)); // ids
-    levels.iter().for_each(|&w| sizes.extend([(n * w, n * w), (16 * n, n)])); // codes, then the rows' four numbers
-    // the copies: their lists' offsets, ids, own rows, then codes and numbers as above
-    let copies_at = sizes.len();
-    sizes.extend([(8 * (lists + 1), lists + 1), (8 * n2, n2), (4 * n2, n2)]);
-    levels.iter().for_each(|&w| sizes.extend([(n2 * w, n2 * w), (16 * n2, n2)]));
-    // the sketches: each list's first block, the blocks
-    let sketch_at = sizes.len();
-    sizes.extend([(8 * (lists + 1), lists + 1), (blocks * block_bytes, blocks * block_bytes)]);
-    let mut words = vec![0u64; FIXED + 2 * sizes.len()];
-    words[..8].copy_from_slice(&[MAGIC, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64]);
-    levels.iter().enumerate().for_each(|(i, &w)| words[8 + i] = w as u64);
-    let mut at = (8 * words.len()).next_multiple_of(64);
-    for (i, &(bytes, len)) in sizes.iter().enumerate() {
-        (words[FIXED + 2 * i], words[FIXED + 2 * i + 1]) = (at as u64, len as u64);
-        at = (at + bytes).next_multiple_of(64);
-    }
+    let small: [&[u8]; 6] = [bytes_of(&mean), bytes_of(&basis), bytes_of(&step), bytes_of(&cent_codes), bytes_of(&cent_meta), bytes_of(&off)];
+    let (mut words, len) = layout([MAGIC, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, n, n2, blocks * block_bytes);
+    let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
     let start = |section: usize| words[FIXED + 2 * section] as usize;
-    let mut out = vec![0u8; at];
-    for (i, (b, _)) in small.iter().enumerate() {
+    let mut made = make(len)?;
+    let out = &mut made.as_mut()[..len];
+    for (i, b) in small.iter().enumerate() {
         out[start(i)..][..b.len()].copy_from_slice(b);
     }
     out[start(copies_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&off2));
@@ -619,5 +664,5 @@ pub fn build(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions) -> io::Re
     }
     (words[16], words[17], words[18], words[19]) = (kappa.to_bits(), bmax.to_bits(), n2 as u64, sk as u64);
     out[..8 * words.len()].copy_from_slice(bytes_of(&words));
-    Ok(out)
+    Ok(made)
 }

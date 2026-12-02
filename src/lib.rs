@@ -13,10 +13,12 @@
 //! reads a segment from bytes the host owns, and names rows by the host's ids.
 
 mod build;
+mod fold;
 mod scan;
 
-pub use build::{build, BuildOptions};
-pub use scan::{Encoded, Extra, Hit, Scratch, Tolerance};
+pub use build::{build, build_to, BuildOptions};
+pub use fold::{Fold, Source};
+pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tolerance};
 
 use std::io;
 
@@ -110,6 +112,19 @@ fn view<'a, T>(bytes: &'a [u8], table: &[u64], section: usize) -> io::Result<&'a
     Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(off).cast::<T>(), len) })
 }
 
+/// Where a segment's ids lie, (byte offset, count), from its first `HEAD_BYTES` bytes alone: what a
+/// host that stores the segment in pieces reads to name its rows without reading the rest.
+pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
+    let word = |i: usize| head.get(8 * i..8 * i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(|| bad("too short"));
+    if word(0)? as u64 != MAGIC {
+        return Err(bad("not a segment"));
+    }
+    Ok((word(FIXED + 12)?, word(FIXED + 13)?))
+}
+
+/// Bytes of a segment's start that hold what `ids_at` reads.
+pub const HEAD_BYTES: usize = 8 * (FIXED + 14);
+
 impl<'a> Segment<'a> {
     /// Reads a segment from bytes aligned to 8. Checks the header and that every array fits; reads
     /// nothing else.
@@ -193,6 +208,10 @@ impl<'a> Segment<'a> {
     }
     pub fn metric(&self) -> Metric {
         self.metric
+    }
+    /// Bytes of a row's sketch bits (`Encoded::sketch`); 0 if the segment keeps no sketches.
+    pub fn sketch_bytes(&self) -> usize {
+        self.sketch.as_ref().map_or(0, |s| s.dims / 8)
     }
     /// The rows' ids in the segment's row order (grouped by list): the order `search`'s `include`
     /// bits are in, and the order a host keeps its own per-row data in.

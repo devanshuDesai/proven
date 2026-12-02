@@ -89,17 +89,27 @@ computes the real distance with the query's own operator and reorders. So the ro
 order a sort would give, and the index needs no copy of the vectors. The bounds are widened by what
 pgvector's float4 sums can be off by, so they hold for the value the executor computes.
 
-- **Storage.** The segment is written to the index's pages through Postgres's bulk writer, so it is
-  logged, replicated and backed up like any index. Searches do not read those pages: they read a
-  second copy, a cache file under `$PGDATA/pg_proven/` that every backend maps and that is rebuilt
-  from the pages if missing. So the index takes its size twice on disk, and once in memory.
+- **Storage.** The build writes the segment into a cache file under `$PGDATA/pg_proven/`, and
+  from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
+  backed up like any index. Searches do not read those pages: they read the cache, which every
+  backend maps. A cache is derived data, made again from the pages by a node that has none (a
+  standby, a restored backup). So the index takes its size twice on disk, and once in memory.
 - **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
   comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
   filtered query is exact too and costs less the fewer rows pass.
-- **Inserts.** Rows added after the build go to a delta in the index's pages (generic WAL), which
-  every scan scores exactly and merges. `REINDEX` folds them into the segment.
-- **Deletes.** Vacuum marks dead rows (a bit per segment row, a tombstone per delta record) so no
-  scan returns a ctid that may since belong to another row.
+- **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
+  nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
+  the rows not yet folded in batches, each at most half the size of the one before, so a backend
+  that queries between inserts lays out only the newest rows again; a scan reads them list by
+  list beside the segment's, under the same proof. A *fold* writes a new cache: each list's rows
+  followed by the rows added to it, with sketches. Vacuum folds (in its cleanup, and whenever it
+  removes rows); an insert folds when the unfolded rows pass both 10,000 and a sixteenth of the
+  folded ones (that insert waits for it); `SELECT proven_fold('idx'::regclass)` folds now. The
+  lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
+  to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
+  `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
+- **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
+  so no cache holds a row whose ctid may since belong to another.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
@@ -124,7 +134,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   It runs as an index scan or as a bitmap that Postgres can combine with other indexes.
 
 `engine/pg/sql/check.sql` runs index scans against sequential scans through a row's whole life
-(build, inserts, updates, deletes, vacuum, reindex; both operators; with and without filters), and
+(build, inserts, folds, updates, deletes, vacuum, reindex; both operators; with and without
+filters), and
 `==>` queries over sets against the heap's own answer.
 
 ## The kernel's API
@@ -134,7 +145,7 @@ use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
 
 let mut o = BuildOptions::default();
 o.metric = Metric::Cosine;
-let bytes = build(&vectors, dim, &ids, &o)?;          // the bytes the host stores
+let bytes = build(&vectors, dim, &ids, &o)?;          // the bytes the host stores (or build_to, into the host's own buffer)
 let seg = Segment::from_bytes(&bytes_aligned_to_8)?;  // a view; reads nothing but the header
 let hits = seg.search(&query, 10, 0, Tolerance::default(), None, &mut Scratch::default());
 // hits: every row that may be among the 10 nearest, as (id, lower, upper) on the squared distance
@@ -143,7 +154,10 @@ let hits = seg.search(&query, 10, 0, Tolerance::default(), None, &mut Scratch::d
 The kernel holds no files, locks or vectors. `search` takes the number of lists to visit (0: all),
 what the host's own distance arithmetic can be off by, and optionally a bit per row to restrict
 the search to. `search_with` adds the weight given to a row's unread part (1.0 proves), and
-`within(query, radius2, ..)` returns every row that may lie inside a radius.
+`within(query, radius2, ..)` returns every row that may lie inside a radius. Rows added later go
+through `encode` (codes, numbers, sketch and list, as the build gives a row), are read by
+`search_also` beside the segment's in batches (`Extra`), and are folded into a new segment with
+the same basis and lists by `fold`, which can leave rows out.
 
 ## Not yet
 
@@ -152,14 +166,20 @@ the search to. `search_with` adds the weight given to a row's unread part (1.0 p
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
 - Inner product (`<#>`), `halfvec` and `sparsevec`.
-- Building within `maintenance_work_mem`: a build writes the vectors to a Postgres temporary file
-  and maps it, so they cost page cache, but it holds the index it is making and 512 bytes a row
-  of working data in memory whatever the setting says.
-- Merging the delta without a full `REINDEX`; concurrent inserts take turns.
+- Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
+  being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
+  row of working data (the rows' leading coordinates as int8, their lists and places) and some
+  200 MB of buffers are held in memory whatever the setting says.
+- Folding in the background: the insert that crosses the line folds (about 0.1 s at 50k rows,
+  more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
+  metapage (eight clients: 10,000 to 15,000 rows a second).
+- A node that makes a folded cache again reads every folded record into memory at once.
+- An index built on an empty table keeps the rows added to it as vectors, scored one by one,
+  until a `REINDEX`: it has no basis to encode them with, and nothing to fold them into.
 - Filter columns of other types, and `IN` lists.
 - Checksums on the segment. On x86-64 the sketches are swept with pshufb (builds for x86-64-v2
   and up) but the int8 levels run plain loops, and nothing there has been timed: the tests pass
   under Rosetta, which says nothing about speed.
-- Sketches for rows added after the build and for second copies: those are read at the first level.
+- Sketches for rows not yet folded and for second copies: those are read at the first level.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.

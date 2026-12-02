@@ -21,6 +21,16 @@ fn data(n: usize, d: usize, seed: u64, scale: f32) -> Vec<f32> {
     (0..n).flat_map(|i| { let c = (i * 7) % 20; (0..d).map(move |j| (c, j)) }).map(|(c, j)| scale * (centres[c * d + j] + r.next() / (1.0 + j as f32 * 0.2))).collect()
 }
 
+/// An encoded row as `Extra::new` takes it.
+fn added(e: &proven::Encoded, id: u64) -> proven::Added<'_> {
+    proven::Added { id, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
+}
+
+fn segment(words: &[u64]) -> Segment<'_> {
+    // SAFETY: the words' bytes, 8-aligned.
+    Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap()
+}
+
 fn aligned(bytes: &[u8]) -> Vec<u64> {
     let mut words = vec![0u64; bytes.len().div_ceil(8)];
     // SAFETY: the words hold at least bytes.len() bytes.
@@ -243,18 +253,26 @@ fn rows_added_after_the_build_are_found_exactly() {
         late[..d].iter_mut().for_each(|v| *v *= 2.0);
         let all: Vec<f32> = rows[..built * d].iter().chain(&late).copied().collect();
         let encoded: Vec<proven::Encoded> = late.chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
-        let extra = proven::Extra::new(&seg, encoded.len(), |i| (ids[built + i], encoded[i].list, encoded[i].norm, &encoded[i].codes[..], &encoded[i].numbers[..]));
-        assert_eq!(extra.rows(), n - built);
+        // in two batches, as a host gathers them while rows keep arriving
+        let half = (n - built) / 3;
+        let batch = |from: usize, to: usize| proven::Extra::new(&seg, to - from, |i| added(&encoded[from + i], ids[built + from + i]));
+        let (first, second) = (batch(0, half), batch(half, n - built));
+        assert_eq!(first.rows() + second.rows(), n - built);
         // every third added row is left out by a bit
-        let mut bits = vec![0u64; (n - built).div_ceil(64)];
-        (0..n - built).filter(|i| i % 3 != 0).for_each(|i| bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
+        let bits_of = |extra: &proven::Extra, from: usize| {
+            let mut bits = vec![0u64; extra.rows().div_ceil(64)];
+            (0..extra.rows()).filter(|i| (from + i) % 3 != 0).for_each(|i| bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
+            bits
+        };
+        let (bits1, bits2) = (bits_of(&first, 0), bits_of(&second, half));
         let mut scratch = Scratch::default();
         for q in all.chunks_exact(d).step_by(131) {
-            for (kept, mask) in [(None, 1), (Some(&bits[..]), 3)] {
+            for (kept, mask) in [([(&first, None), (&second, None)], 1), ([(&first, Some(&bits1[..])), (&second, Some(&bits2[..]))], 3)] {
+                let kept = &kept[..];
                 let live = |id: u64| id < built as u64 || mask == 1 || (id as usize - built) % 3 != 0;
                 let mut truth: Vec<(f64, u64)> = all.chunks_exact(d).zip(&ids).filter(|(_, &id)| live(id)).map(|(r, &id)| (dist2(q, r, metric), id)).collect();
                 truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let hits = seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, (&extra, kept), &mut scratch);
+                let hits = seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, kept, &mut scratch);
                 let mut scored: Vec<(f64, u64)> = Vec::new();
                 for h in &hits {
                     let true_d = dist2(q, &all[h.id as usize * d..][..d], metric);
@@ -265,7 +283,7 @@ fn rows_added_after_the_build_are_found_exactly() {
                 scored.truncate(10);
                 assert_eq!(scored, truth[..10], "top 10 over built and added rows ({metric:?}, scale {scale})");
                 let radius2 = truth[6].0;
-                let inside: Vec<u64> = seg.within_also(q, radius2, Tolerance::default(), None, (&extra, kept), &mut scratch).iter().map(|h| h.id).collect();
+                let inside: Vec<u64> = seg.within_also(q, radius2, Tolerance::default(), None, kept, &mut scratch).iter().map(|h| h.id).collect();
                 assert!(truth.iter().take_while(|t| t.0 <= radius2).all(|t| inside.contains(&t.1)), "a row within the radius was missed");
             }
         }
@@ -310,4 +328,79 @@ fn refuses_what_is_not_a_segment() {
     // SAFETY: the words' bytes, 8-aligned.
     assert!(Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).is_err());
     assert!(build(&rows, 16, &[1, 2, 3], &BuildOptions::default()).is_err());
+}
+
+/// Rows added after the build, folded into a segment of their own with some old and some added
+/// rows left out: the folded segment answers exactly over the rows kept, its rows' sources say
+/// where each came from, and the added rows have sketches a guessing search reads.
+#[test]
+fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
+    for metric in [Metric::L2, Metric::Cosine] {
+        let (n, built, d) = (5000, 3000, 64);
+        let rows = data(n, d, 41, 1.0);
+        let ids: Vec<u64> = (0..n as u64).map(|i| i * 7 + 1).collect();
+        let mut o = BuildOptions::default();
+        o.metric = metric;
+        let words = aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap());
+        let seg = segment(&words);
+        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        assert!(encoded.iter().all(|e| e.sketch.len() * 8 >= 64), "added rows carry sketches");
+        let batch = |from: usize, to: usize| proven::Extra::new(&seg, to - from, |i| added(&encoded[from + i], ids[built + from + i]));
+        let (first, second) = (batch(0, 700), batch(700, n - built));
+        // vacuum's verdict: every fifth built row, and every fourth added one, is gone
+        let row_of = |id: u64| ((id - 1) / 7) as usize;
+        let gone = |id: u64| { let r = row_of(id); if r < built { r % 5 == 0 } else { r % 4 == 0 } };
+        let keep: Vec<u64> = seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!gone(id)) as u64) << i)).collect();
+        let bits = |extra: &proven::Extra| -> Vec<u64> {
+            let mut b = vec![0u64; extra.rows().div_ceil(64)];
+            (0..extra.rows()).filter(|&p| !gone(extra_id(extra, p))).for_each(|p| b[p / 64] |= 1 << (p % 64));
+            b
+        };
+        fn extra_id(e: &proven::Extra, place: usize) -> u64 {
+            e.ids()[place]
+        }
+        let (b1, b2) = (bits(&first), bits(&second));
+        let fold = seg.fold(Some(&keep), &[(&first, Some(&b1)), (&second, Some(&b2))]);
+        let mut bytes = vec![0u8; fold.len()];
+        fold.write(&mut bytes);
+        let words2 = aligned(&bytes);
+        let folded = segment(&words2);
+        let live: Vec<u64> = ids.iter().copied().filter(|&id| !gone(id)).collect();
+        assert_eq!(folded.rows(), live.len());
+        let mut got: Vec<u64> = folded.ids().to_vec();
+        got.sort();
+        assert_eq!(got, live, "the folded segment holds exactly the rows kept");
+        for i in 0..folded.rows() {
+            let id = match fold.source(i) {
+                proven::Source::Built(r) => seg.ids()[r],
+                proven::Source::Added(0, g) => ids[built + g],
+                proven::Source::Added(_, g) => ids[built + 700 + g],
+            };
+            assert_eq!(id, folded.ids()[i], "row {i}'s source");
+        }
+        let mut scratch = Scratch::default();
+        let (mut found, mut asked) = (0, 0);
+        for q in rows.chunks_exact(d).step_by(97) {
+            let mut truth: Vec<(f64, u64)> = live.iter().map(|&id| (dist2(q, &rows[row_of(id) * d..][..d], metric), id)).collect();
+            truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let hits = folded.search(q, 10, 0, Tolerance::default(), None, &mut scratch);
+            let mut scored: Vec<(f64, u64)> = hits.iter().map(|h| {
+                let true_d = dist2(q, &rows[row_of(h.id) * d..][..d], metric);
+                assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss {true_d} ({metric:?})", h.lower, h.upper);
+                (true_d, h.id)
+            }).collect();
+            scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            scored.truncate(10);
+            assert_eq!(scored, truth[..10], "top 10 of the folded segment ({metric:?})");
+            let guessed = folded.search_with(q, 10, folded.lists() / 3, Tolerance::default(), None, 0.5, &mut scratch);
+            for h in &guessed {
+                let true_d = dist2(q, &rows[row_of(h.id) * d..][..d], metric);
+                assert!(h.lower <= true_d && true_d <= h.upper, "a guessing search's bounds {}..{} miss {true_d}", h.lower, h.upper);
+            }
+            found += truth[..10].iter().filter(|t| guessed.iter().any(|h| h.id == t.1)).count();
+            asked += 10;
+        }
+        assert!(found * 10 >= asked * 6, "a third of the folded lists found {found} of {asked}");
+        assert_eq!(scratch.passed > 0, cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))), "the guessing searches read sketches");
+    }
 }

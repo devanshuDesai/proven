@@ -1,0 +1,150 @@
+//! Folding rows added after the build into a segment of their own: the same basis, steps, centres
+//! and lists, with each list's rows followed by the rows added to it. Nothing is encoded again, so
+//! the new segment bounds every row exactly as the old one and the added rows did; the added rows
+//! gain what only a segment gives them (sketches, and one store to read).
+
+use crate::build::{bytes_of, layout};
+use crate::scan::Extra;
+use crate::{Segment, FIXED, MAGIC};
+
+/// Where a row of a folded segment came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Row r of the old segment (in its row order, as `ids()` and `include` bits are).
+    Built(usize),
+    /// The added rows of batch `b` (as passed to `fold`), in the order they were given to `Extra::new`.
+    Added(usize, usize),
+}
+
+/// A folded segment, planned: its length, where each of its rows comes from, and `write`.
+pub struct Fold<'s> {
+    seg: &'s Segment<'s>,
+    added: Vec<&'s Extra>,
+    rows: Vec<(u32, u32)>, // per new row, in order: (0, old row) or (1 + batch, place in the batch)
+    off: Vec<u64>,
+    sk_off: Vec<u64>,
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl<'s> Segment<'s> {
+    /// Plans the segment that holds this one's rows whose `keep` bit is set (all if `None`) and the
+    /// added rows of each batch whose bit is set: per list, the old rows in their order, then each
+    /// batch's in theirs. Second copies are not carried over.
+    pub fn fold(&'s self, keep: Option<&[u64]>, added: &[(&'s Extra, Option<&[u64]>)]) -> Fold<'s> {
+        let lists = self.lists();
+        let has = |bits: Option<&[u64]>, r: usize| bits.is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
+        let mut rows = Vec::new();
+        let mut off = vec![0u64; lists + 1];
+        for l in 0..lists {
+            rows.extend((self.off[l]..self.off[l + 1]).map(|r| r as usize).filter(|&r| has(keep, r)).map(|r| (0, r as u32)));
+            for (b, &(extra, bits)) in added.iter().enumerate() {
+                assert_eq!(extra.off.len(), lists + 1, "added rows of this segment");
+                rows.extend((extra.off[l]..extra.off[l + 1]).map(|r| r as usize).filter(|&r| has(bits, r)).map(|r| (1 + b as u32, r as u32)));
+            }
+            off[l + 1] = rows.len() as u64;
+        }
+        let sk = self.sketch.as_ref().map_or(0, |s| s.dims);
+        let mut sk_off = vec![0u64; lists + 1];
+        (0..lists).for_each(|l| sk_off[l + 1] = sk_off[l] + if sk > 0 { (off[l + 1] - off[l]).div_ceil(16) } else { 0 });
+        let widths: Vec<usize> = self.levels.iter().map(|l| l.hi - l.lo).collect();
+        let dp = widths.iter().sum::<usize>() as u64;
+        let head = [MAGIC, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
+        let (words, len) = layout(head, &widths, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128));
+        Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len }
+    }
+}
+
+impl Fold<'_> {
+    /// The new segment's length in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+    /// Its rows: how many, and where row i (in its row order) came from.
+    pub fn rows(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn source(&self, i: usize) -> Source {
+        match self.rows[i] {
+            (0, r) => Source::Built(r as usize),
+            (b, p) => Source::Added(b as usize - 1, self.added[b as usize - 1].given(p as usize)),
+        }
+    }
+
+    /// Writes the segment into `out`, which is `len()` bytes, zeroed.
+    pub fn write(&self, out: &mut [u8]) {
+        assert_eq!(out.len(), self.len, "the planned length");
+        let (seg, nl, lists) = (self.seg, self.seg.levels.len(), self.seg.lists());
+        let start = |section: usize| self.words[FIXED + 2 * section] as usize;
+        let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
+        let small: [&[u8]; 6] = [bytes_of(seg.mean), bytes_of(seg.basis), bytes_of(seg.step), bytes_of(seg.cent.codes), bytes_of(seg.cent.meta), bytes_of(&self.off)];
+        for (i, b) in small.iter().enumerate() {
+            out[start(i)..][..b.len()].copy_from_slice(b);
+        }
+        out[start(copies_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&vec![0u64; lists + 1]));
+        out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&self.sk_off));
+        let bmax = self.added.iter().fold(seg.bmax, |m, e| m.max(e.bmax));
+        for (p, &(b, r)) in self.rows.iter().enumerate() {
+            let r = r as usize;
+            let id = if b == 0 { seg.ids[r] } else { self.added[b as usize - 1].ids[r] };
+            out[start(6) + 8 * p..][..8].copy_from_slice(&id.to_ne_bytes());
+            for (li, l) in seg.levels.iter().enumerate() {
+                let w = l.hi - l.lo;
+                let (codes, meta) = if b == 0 { (&l.codes[r * w..][..w], l.meta[r]) } else { let e = self.added[b as usize - 1]; (&e.codes[li][r * w..][..w], e.meta[li][r]) };
+                out[start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(codes));
+                out[start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&meta));
+            }
+        }
+        let mut units = [0f64; 4];
+        if let Some(s) = &seg.sketch {
+            // The sketches: the old rows' as their blocks hold them, the added rows' as encoded; the
+            // numbers in units for the largest of them all (as the build sets them; eps and rho,
+            // which only widen an allowance, round up).
+            let (dims, block_bytes) = (s.dims, s.block_bytes());
+            let lane = |list: usize, at: usize| (s.off[list] as usize + at / 16) * block_bytes;
+            let old_numbers = |r: usize| -> [f64; 4] {
+                let list = seg.off.partition_point(|&o| o as usize <= r) - 1;
+                let (block, i) = (lane(list, r - seg.off[list] as usize), (r - seg.off[list] as usize) % 16);
+                std::array::from_fn(|k| {
+                    let raw = u16::from_ne_bytes([s.blocks[block + 2 * dims + 32 * k + 2 * i], s.blocks[block + 2 * dims + 32 * k + 2 * i + 1]]);
+                    (if k == 1 { raw as i16 as f64 } else { raw as f64 }) * s.units[k] as f64
+                })
+            };
+            let numbers: Vec<[f64; 4]> = self.rows.iter().map(|&(b, r)| if b == 0 { old_numbers(r as usize) } else { self.added[b as usize - 1].sketch_numbers[r as usize].map(|x| x as f64) }).collect();
+            let top = |k: usize| numbers.iter().fold(0f64, |m, v| m.max(v[k].abs())).max(f32::MIN_POSITIVE as f64);
+            units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
+            let blocks = start(sketch_at + 1);
+            for l in 0..lists {
+                let len = (self.off[l + 1] - self.off[l]) as usize;
+                for at in 0..len.div_ceil(16) * 16 {
+                    let block = blocks + (self.sk_off[l] as usize + at / 16) * block_bytes;
+                    let raw = if at < len {
+                        let p = self.off[l] as usize + at;
+                        let (b, r) = (self.rows[p].0, self.rows[p].1 as usize);
+                        for v in 0..dims / 8 {
+                            out[block + 16 * v + at % 16] = if b == 0 {
+                                let i = r - seg.off[l] as usize;
+                                s.blocks[lane(l, i) + 16 * v + i % 16]
+                            } else {
+                                self.added[b as usize - 1].sketch[r * (dims / 8) + v]
+                            };
+                        }
+                        let v = numbers[p];
+                        let unit = |k: usize| v[k] / units[k];
+                        [unit(0).round() as u16, unit(1).round() as i16 as u16, unit(2).ceil() as u16, unit(3).ceil() as u16]
+                    } else {
+                        [0, i16::MIN as u16, 0, 0] // a lane past the list's last row
+                    };
+                    (0..4).for_each(|k| out[block + 2 * dims + 32 * k + 2 * (at % 16)..][..2].copy_from_slice(&raw[k].to_ne_bytes()));
+                }
+            }
+        }
+        let mut words = self.words.clone();
+        (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), bmax.to_bits(), 0, seg.sketch.as_ref().map_or(0, |s| s.dims as u64));
+        (0..4).for_each(|k| words[20 + k] = units[k].to_bits());
+        out[..8 * words.len()].copy_from_slice(bytes_of(&words));
+    }
+}
