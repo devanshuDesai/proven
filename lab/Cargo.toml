@@ -9,7 +9,7 @@ pages = ["proven/pages"]
 
 [dependencies]
 memmap2 = "0.9"
-proven = { path = "../../../engine" }
+proven = { path = ".." }
 
 [profile.release]
 opt-level = 3
