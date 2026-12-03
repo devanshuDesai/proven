@@ -102,8 +102,16 @@ const SEED_SHARE: usize = 8;
 /// pass 871 / 1,391 / 1,620 rows a query; 2 lose 2 neighbours in 10,000 and pass 596 / 848 / 939;
 /// 1.5 lose 8 to 14 in 10,000 and pass 457 / 604 / 650.)
 const SKETCH_DEVIATIONS: f64 = 4.0;
-/// Whether this build sweeps sketches sixteen rows at a time: NEON, or SSSE3's pshufb (x86-64-v2 and up).
-const SKETCH_KERNEL: bool = cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3")));
+/// Whether this machine sweeps sketches of `dims` coordinates sixteen rows at a time: NEON, or
+/// pshufb (SSSE3, x86-64-v2 and up; found when the program runs, so a baseline build has it too).
+/// The kernels add a row's lookups, at most 254 for eight coordinates, in 16 bits.
+fn sketch_kernel(dims: usize) -> bool {
+    let fits = dims / 8 * 254 <= u16::MAX as usize;
+    #[cfg(target_arch = "x86_64")]
+    return fits && x86::isa() >= x86::Isa::Ssse3;
+    #[cfg(not(target_arch = "x86_64"))]
+    return fits && cfg!(target_arch = "aarch64");
+}
 const SKETCH_MEAN: f64 = 0.4;
 const SKETCH_SPREAD: f64 = 0.25;
 
@@ -257,7 +265,7 @@ struct QSketch {
 /// blocks from `s.off[list]`) that its sketch does not put below `cut`. `reach` is the list's
 /// <A, centre> - |centre|^2 / 2. What `sketch_sweep` must equal; it is the kernel on machines
 /// without one written by hand.
-#[cfg_attr(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3")), allow(dead_code))]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn sketch_sweep_plain(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) {
     let (vecs, away) = (s.dims / 8, (q.head2 - 2.0 * reach).max(0.0).sqrt());
     for (i, r) in rows.enumerate() {
@@ -332,57 +340,12 @@ fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach:
             }
         }
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
-    {
-        // The same sweep on pshufb, which is the same table lookup. (ponytail: 128 bits at a time;
-        // on AVX2 one shuffle can do a byte's two lookups, low nibbles in one half of the
-        // register and high in the other. Worth writing once there is an x86 machine to time it on.)
-        use std::arch::x86_64::*;
-        let (vecs, bytes) = (s.dims / 8, s.block_bytes());
-        let blocks = s.off[list] as usize..s.off[list + 1] as usize;
-        assert!(q.tables.len() == 2 * vecs && blocks.end * bytes <= s.blocks.len() && rows.len() <= 16 * blocks.len());
-        let away = (q.head2 - 2.0 * reach).max(0.0).sqrt();
-        // SAFETY: every block read is inside `s.blocks` (asserted), 16 vecs bytes of bits and 128 of numbers each.
-        unsafe {
-            let (lift, drop, base, eps, mid, wide, cuts) = (_mm_set1_ps(q.lift), _mm_set1_ps(-q.drop), _mm_set1_ps(q.base), _mm_set1_ps(q.eps * away), _mm_set1_ps(q.mid), _mm_set1_ps(q.wide), _mm_set1_ps(cut - reach));
-            let (low, zero, tables) = (_mm_set1_epi8(15), _mm_setzero_si128(), q.tables.as_ptr().cast::<__m128i>());
-            // a + b c, rounded as `fma` rounds it in this build
-            let fma = |a: __m128, b: __m128, c: __m128| -> __m128 {
-                #[cfg(target_feature = "fma")]
-                return _mm_fmadd_ps(b, c, a);
-                #[cfg(not(target_feature = "fma"))]
-                return _mm_add_ps(a, _mm_mul_ps(b, c));
-            };
-            for (i, b) in blocks.enumerate() {
-                let block = s.blocks.as_ptr().add(b * bytes);
-                let (mut lo, mut hi) = (zero, zero);
-                for v in 0..vecs {
-                    let x = _mm_loadu_si128(block.add(16 * v).cast());
-                    // (there is no shift of bytes: shift 16-bit lanes and mask what crossed over)
-                    let t = _mm_add_epi8(_mm_shuffle_epi8(_mm_loadu_si128(tables.add(2 * v)), _mm_and_si128(x, low)), _mm_shuffle_epi8(_mm_loadu_si128(tables.add(2 * v + 1)), _mm_and_si128(_mm_srli_epi16(x, 4), low)));
-                    lo = _mm_add_epi16(lo, _mm_unpacklo_epi8(t, zero));
-                    hi = _mm_add_epi16(hi, _mm_unpackhi_epi8(t, zero));
-                }
-                let numbers = block.add(16 * vecs).cast::<__m128i>(); // kappa, base, eps, rho: two registers of eight rows each
-                for g in 0..4 {
-                    // rows 4g..4g + 4 of a register of eight 16-bit values, as four 32-bit ones
-                    let four = |v: __m128i| if g % 2 == 0 { _mm_unpacklo_epi16(v, zero) } else { _mm_unpackhi_epi16(v, zero) };
-                    let number = |k: usize| _mm_cvtepi32_ps(four(_mm_loadu_si128(numbers.add(2 * k + g / 2))));
-                    let b16 = _mm_loadu_si128(numbers.add(2 + g / 2));
-                    let signed = _mm_cvtepi32_ps(_mm_srai_epi32(if g % 2 == 0 { _mm_unpacklo_epi16(b16, b16) } else { _mm_unpackhi_epi16(b16, b16) }, 16));
-                    let (x, rho) = (_mm_mul_ps(number(2), eps), number(3));
-                    let y = _mm_mul_ps(rho, wide);
-                    let known = fma(fma(_mm_mul_ps(number(0), fma(drop, _mm_cvtepi32_ps(four(if g < 2 { lo } else { hi })), lift)), signed, base), rho, mid);
-                    let ub = _mm_add_ps(known, _mm_sqrt_ps(fma(_mm_mul_ps(x, x), y, y)));
-                    let pass = _mm_movemask_ps(_mm_cmpge_ps(ub, cuts));
-                    for r in (0..4).filter(|&j| pass >> j & 1 == 1).map(|j| rows.start + 16 * i + 4 * g + j).filter(|&r| r < rows.end) {
-                        keep(r);
-                    }
-                }
-            }
-        }
+    // x86: pshufb, 128 or 256 bits at a time, as the machine has it (`x86::sketch_sweep`)
+    #[cfg(target_arch = "x86_64")]
+    if !x86::sketch_sweep(x86::isa(), s, list, rows.clone(), q, reach, cut, keep) {
+        sketch_sweep_plain(s, list, rows, q, reach, cut, keep)
     }
-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     sketch_sweep_plain(s, list, rows, q, reach, cut, keep)
 }
 
@@ -925,7 +888,7 @@ impl Segment<'_> {
             .collect();
         // The rows' sketches are read first by a search that is allowed to guess, in builds with
         // a kernel for them (a row at a time, the sweep costs more than the first level it saves).
-        let sketch = self.sketch.as_ref().filter(|_| SKETCH_KERNEL && tail < 1.0 && radius.is_none() && !sparse).map(|s| {
+        let sketch = self.sketch.as_ref().filter(|s| sketch_kernel(s.dims) && tail < 1.0 && radius.is_none() && !sparse).map(|s| {
             let dims = s.dims;
             let spans: Vec<f64> = rot[..dims].chunks_exact(4).map(|g| g.iter().map(|v| v.abs()).sum()).collect();
             let unit = (spans.iter().fold(0f64, |m, &x| m.max(x)) * 2.0 / 127.0).max(1e-300);
@@ -1318,6 +1281,12 @@ mod tests {
             sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| plain.push(r));
             sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| fast.push(r));
             assert_eq!(plain, fast, "list of {len} rows");
+            #[cfg(target_arch = "x86_64")]
+            for isa in [x86::Isa::Ssse3, x86::Isa::Avx2].into_iter().filter(|&i| i <= x86::isa()) {
+                let mut each = Vec::new();
+                assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| each.push(r)));
+                assert_eq!(plain, each, "list of {len} rows, {isa:?}");
+            }
             (kept, seen) = (kept + plain.len(), seen + len);
         }
         assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen}");
