@@ -1449,38 +1449,45 @@ impl Segment<'_> {
 mod tests {
     use super::*;
 
-    /// The hand-written sweep keeps exactly the rows the plain one keeps, lists of every length.
+    /// The hand-written sweep keeps exactly the rows the plain one keeps: sketches of every width
+    /// its loops take apart differently (a multiple of four eight-coordinate pieces or not), up to
+    /// the widest whose sums `sketch_kernel` lets it carry in 16 bits, tables at random and all at
+    /// their largest, and lists of every length to 64 rows.
     #[test]
     fn the_sketch_kernel_matches_the_plain_one() {
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let dims = 48;
-        let lens = [0usize, 1, 15, 16, 17, 64, 100];
-        let mut off = vec![0u64];
-        lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
-        let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
-        let s = Sketch { dims, off: &off, blocks: &blocks, units: [1.0; 4] };
-        let q = QSketch { tables: (0..dims / 4).map(|_| std::array::from_fn(|_| (next() % 128) as u8)).collect(), lift: 3e-4, drop: 0.2, base: 1e-3, eps: 2e-4, mid: 1e-4, wide: 3e-3, head2: 9.0 };
-        let (mut kept, mut seen) = (0, 0);
-        for (list, &len) in lens.iter().enumerate() {
-            let (mut plain, mut fast) = (Vec::new(), Vec::new());
-            sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| plain.push(r));
-            sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| fast.push(r));
-            assert_eq!(plain, fast, "list of {len} rows");
-            #[cfg(target_arch = "x86_64")]
-            for isa in [x86::Isa::Ssse3, x86::Isa::Avx2].into_iter().filter(|&i| i <= x86::isa()) {
-                let mut each = Vec::new();
-                assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| each.push(r)));
-                assert_eq!(plain, each, "list of {len} rows, {isa:?}");
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let lens: Vec<usize> = (0..=64).chain([100]).collect();
+        const WIDEST: usize = 258 * 8; // 258 pieces of at most 254: 65,532
+        assert!(!sketch_kernel(WIDEST + 8), "sums past 16 bits");
+        #[cfg(target_arch = "aarch64")]
+        assert!(sketch_kernel(WIDEST));
+        for dims in [8, 16, 24, 32, 40, 48, 56, 64, 72, 128, 192, 384, WIDEST] {
+            let mut off = vec![0u64];
+            lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
+            let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
+            let s = Sketch { dims, off: &off, blocks: &blocks, units: [1.0; 4] };
+            for largest in [false, true] {
+                // (the sums grow with the width: `lift` keeps their part of the estimate the same,
+                // and `drop` keeps it as small when every sum is the largest)
+                let tables = (0..dims / 4).map(|_| std::array::from_fn(|_| if largest { 127 } else { (next() % 128) as u8 })).collect();
+                let q = QSketch { tables, lift: 1.8e-3 / (dims / 8) as f32, drop: if largest { 0.43 } else { 0.2 }, base: 1e-3, eps: 2e-4, mid: 1e-4, wide: 3e-3, head2: 9.0 };
+                let (mut kept, mut seen) = (0, 0);
+                for (list, &len) in lens.iter().enumerate() {
+                    let (mut plain, mut fast) = (Vec::new(), Vec::new());
+                    sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| plain.push(r));
+                    sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| fast.push(r));
+                    assert_eq!(plain, fast, "{dims} coordinates, list of {len} rows, largest tables: {largest}");
+                    #[cfg(target_arch = "x86_64")]
+                    for isa in [x86::Isa::Ssse3, x86::Isa::Avx2].into_iter().filter(|&i| i <= x86::isa()) {
+                        let mut each = Vec::new();
+                        assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| each.push(r)));
+                        assert_eq!(plain, each, "{dims} coordinates, list of {len} rows, largest tables: {largest}, {isa:?}");
+                    }
+                    (kept, seen) = (kept + plain.len(), seen + len);
+                }
+                assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen} ({dims} coordinates, largest tables: {largest})");
             }
-            (kept, seen) = (kept + plain.len(), seen + len);
         }
-        assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen}");
     }
 
     fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -1520,9 +1527,10 @@ mod tests {
         (next() >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    /// Rows of 16 P random codes, and numbers that make their bounds land near each other.
+    /// Rows of 16 P random codes (one in seven all -128, one in seven all 127: the largest dot
+    /// products), and numbers that make their bounds land near each other.
     fn rows_of(next: &mut impl FnMut() -> u64, n: usize, w: usize) -> (Vec<i8>, Vec<[f32; 4]>) {
-        let codes: Vec<i8> = (0..n * w).map(|_| code(next)).collect();
+        let codes: Vec<i8> = (0..n * w).map(|i| match i / w % 7 { 0 => -128, 1 => 127, _ => code(next) }).collect();
         let meta = codes.chunks_exact(w).map(|c| [c.iter().map(|&x| (x as i32).abs()).sum::<i32>() as f32, unit(next), unit(next) * 3.0, unit(next) * 0.1]).collect();
         (codes, meta)
     }
@@ -1542,7 +1550,17 @@ mod tests {
         [x86::Isa::Avx2, x86::Isa::Vnni].into_iter().filter(|&i| i <= x86::isa()).collect()
     }
 
-    const LENGTHS: [usize; 7] = [0, 1, 3, 4, 5, 17, 64];
+    /// Runs of every length to 64: the kernels take four rows at a time, the last four of a run
+    /// overlapping the ones before.
+    const LENGTHS: [usize; 65] = {
+        let mut l = [0; 65];
+        let mut i = 0;
+        while i < 65 {
+            l[i] = i;
+            i += 1;
+        }
+        l
+    };
 
     /// Each kernel for the first level keeps exactly the rows `first_of` keeps, with the same bits.
     fn first_level_matches<const P: usize>(seed: u64, two: bool) {
@@ -1566,7 +1584,7 @@ mod tests {
                 want.push((r, ub.to_bits(), known.to_bits()));
             }
         }
-        assert!(want.len() > 10 && want.len() < 100, "the cut should split the rows: {}", want.len());
+        assert!(want.len() > n / 8 && want.len() < n * 7 / 8, "the cut should split the rows: {} of {n}", want.len());
         let mut got = Vec::new();
         first_level_c::<P>(&l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
         assert_eq!(want, got, "P = {P}, two terms: {two}");
@@ -1673,11 +1691,21 @@ mod tests {
                 let a: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
                 let b: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
                 let want = dot(&a, &b);
-                assert_eq!(want, a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>());
+                assert_eq!(want, a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>(), "{w} coordinates");
                 assert_eq!(dot_row(&a, &b), want, "{w} coordinates");
                 #[cfg(target_arch = "x86_64")]
                 for isa in kernels() {
                     assert_eq!(x86::dot(isa, &a, &b), Some(want), "{w} coordinates, {isa:?}");
+                }
+            }
+            // the extremes: every product as large as it gets, of either sign
+            for (x, y) in [(-128i8, -128i8), (-128, 127), (127, 127), (-128, -127)] {
+                let (a, b) = (vec![x; w], vec![y; w]);
+                let want = w as i32 * x as i32 * y as i32;
+                assert_eq!((dot(&a, &b), dot_row(&a, &b)), (want, want), "{w} coordinates of {x} and {y}");
+                #[cfg(target_arch = "x86_64")]
+                for isa in kernels() {
+                    assert_eq!(x86::dot(isa, &a, &b), Some(want), "{w} coordinates of {x} and {y}, {isa:?}");
                 }
             }
         }
