@@ -573,3 +573,155 @@ pub(super) fn rotate(isa: Isa, basis: &[f32], a: &[f32]) -> Option<Vec<f64>> {
     }
     Some(out)
 }
+
+/// `super::dot` for one pair of runs of any length (a multiple of 16): each 32 bytes widened to 16
+/// bits and multiplied in pairs (vpmaddwd: a pair is at most 2 x 128 x 128 = 32768, exact in 32
+/// bits), the sums in 32 bits. Exact, as the plain loop is, so it equals it whatever the order.
+#[target_feature(enable = "avx2,avx512f,avx512bw")]
+unsafe fn dot_avx512(a: &[i8], b: &[i8]) -> i32 {
+    let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
+    let (mut s, mut i) = (_mm512_setzero_si512(), 0);
+    // SAFETY: every load is of 32 (or, last, 16) bytes below n, in both runs (the caller's lengths).
+    while i + 32 <= n {
+        s = _mm512_add_epi32(s, _mm512_madd_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256(pa.add(i).cast())), _mm512_cvtepi8_epi16(_mm256_loadu_si256(pb.add(i).cast()))));
+        i += 32;
+    }
+    if i < n {
+        let half = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(pa.add(i).cast())), _mm256_cvtepi8_epi16(_mm_loadu_si128(pb.add(i).cast())));
+        s = _mm512_add_epi32(s, _mm512_zextsi256_si512(half));
+    }
+    _mm512_reduce_add_epi32(s)
+}
+
+/// `dot_avx512` sixteen bytes at a time in 256-bit registers.
+#[target_feature(enable = "avx2")]
+unsafe fn dot_avx2(a: &[i8], b: &[i8]) -> i32 {
+    let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
+    let (mut s, mut i) = (_mm256_setzero_si256(), 0);
+    // SAFETY: every load is of 16 bytes below n, in both runs (the caller's lengths).
+    while i + 16 <= n {
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(pa.add(i).cast())), _mm256_cvtepi8_epi16(_mm_loadu_si128(pb.add(i).cast()))));
+        i += 16;
+    }
+    let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+    _mm_cvtsi128_si32(s)
+}
+
+/// `super::dot` of one pair of runs on the kernel `isa` picks; `None` if it has none, or the runs
+/// are not of one length that is a multiple of 16.
+#[inline(always)]
+pub(super) fn dot(isa: Isa, a: &[i8], b: &[i8]) -> Option<i32> {
+    assert!(isa <= self::isa());
+    if a.len() != b.len() || !a.len().is_multiple_of(16) {
+        return None;
+    }
+    // SAFETY: the machine has what the kernel is compiled for (`isa` is this machine's or less); the
+    // runs are of one length, a multiple of 16 (checked above).
+    unsafe {
+        match isa {
+            Isa::Vnni => Some(dot_avx512(a, b)),
+            Isa::Avx2 => Some(dot_avx2(a, b)),
+            _ => None,
+        }
+    }
+}
+
+/// `super::level_sums`: every level's `dot_codes` of one row at once, each level's sixteen running
+/// sums in a register of their own (lane for lane the plain loop's), so the levels' sums are in
+/// flight together. Then the registers are turned so that a register holds one running sum of
+/// every level, and those are added in the plain loop's order, from where `Iterator::sum` starts:
+/// each level's sixteen added up as `dot_codes` adds them, the levels side by side. The same f32s,
+/// bit for bit.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn level_sums_avx512(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) {
+    const _: () = assert!(crate::MAX_LEVELS == 8);
+    // (the levels side by side, a step of each in turn: every level's sums wait on their own
+    // last step only, so the levels' steps overlap)
+    let (mut codes, mut weights, mut steps) = ([std::ptr::null::<i8>(); 8], [std::ptr::null::<f32>(); 8], [0usize; 8]);
+    for (j, l) in levels.iter().enumerate() {
+        let width = l.hi - l.lo;
+        (codes[j], weights[j], steps[j]) = (l.codes[r * width..][..width].as_ptr(), w[l.lo..l.hi].as_ptr(), width / 16);
+    }
+    let mut s = [_mm512_setzero_ps(); 8];
+    for i in 0..steps.iter().copied().max().unwrap_or(0) {
+        for j in 0..8 {
+            if i < steps[j] {
+                // SAFETY: step i of level j reads 16 codes and 16 weights below its width (a multiple of 16, checked by the caller).
+                s[j] = fma16(s[j], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(codes[j].add(16 * i).cast()))), _mm512_loadu_ps(weights[j].add(16 * i)));
+            }
+        }
+    }
+    // Within each 128-bit lane k: t holds pairs of levels' sums 4k..4k + 4, u four levels' sum 4k + j.
+    let t = [
+        _mm512_unpacklo_ps(s[0], s[1]),
+        _mm512_unpackhi_ps(s[0], s[1]),
+        _mm512_unpacklo_ps(s[2], s[3]),
+        _mm512_unpackhi_ps(s[2], s[3]),
+        _mm512_unpacklo_ps(s[4], s[5]),
+        _mm512_unpackhi_ps(s[4], s[5]),
+        _mm512_unpacklo_ps(s[6], s[7]),
+        _mm512_unpackhi_ps(s[6], s[7]),
+    ];
+    let u = [
+        _mm512_shuffle_ps::<0x44>(t[0], t[2]),
+        _mm512_shuffle_ps::<0xee>(t[0], t[2]),
+        _mm512_shuffle_ps::<0x44>(t[1], t[3]),
+        _mm512_shuffle_ps::<0xee>(t[1], t[3]),
+        _mm512_shuffle_ps::<0x44>(t[4], t[6]),
+        _mm512_shuffle_ps::<0xee>(t[4], t[6]),
+        _mm512_shuffle_ps::<0x44>(t[5], t[7]),
+        _mm512_shuffle_ps::<0xee>(t[5], t[7]),
+    ];
+    // Levels 0..4 and 4..8 of sum 4k + j side by side: v[j][k / 2], half k % 2.
+    let (front, back) = (_mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23), _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31));
+    let v: [[__m512; 2]; 4] = std::array::from_fn(|j| [_mm512_permutex2var_ps(u[j], front, u[4 + j]), _mm512_permutex2var_ps(u[j], back, u[4 + j])]);
+    let start: f32 = std::iter::empty::<&f32>().sum(); // what a sum starts from
+    let mut acc = _mm256_set1_ps(start);
+    for k in 0..4 {
+        for v in &v {
+            let half = if k % 2 == 0 { _mm512_castps512_ps256(v[k / 2]) } else { _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v[k / 2]))) };
+            acc = _mm256_add_ps(acc, half);
+        }
+    }
+    _mm256_storeu_ps(out.as_mut_ptr(), acc);
+}
+
+/// `level_sums_avx512` with each level's running sums in two 256-bit registers, added up a level
+/// at a time as `dot_codes` adds them.
+#[target_feature(enable = "avx2")]
+unsafe fn level_sums_avx2(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) {
+    for (l, o) in levels.iter().zip(out.iter_mut()) {
+        let width = l.hi - l.lo;
+        let (codes, w) = (&l.codes[r * width..][..width], &w[l.lo..l.hi]);
+        let (mut lo, mut hi) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        // SAFETY: as in `level_sums_avx512`, eight at a time.
+        for i in (0..width).step_by(16) {
+            lo = fma8(lo, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(codes.as_ptr().add(i).cast()))), _mm256_loadu_ps(w.as_ptr().add(i)));
+            hi = fma8(hi, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(codes.as_ptr().add(i + 8).cast()))), _mm256_loadu_ps(w.as_ptr().add(i + 8)));
+        }
+        let mut lanes = [0f32; 16];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), lo);
+        _mm256_storeu_ps(lanes.as_mut_ptr().add(8), hi);
+        *o = lanes.iter().sum();
+    }
+}
+
+/// `super::level_sums` on the kernel `isa` picks; false if it has none (or a level's width is not
+/// a multiple of 16, which no segment's is).
+pub(super) fn level_sums(isa: Isa, levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) -> bool {
+    assert!(isa <= self::isa() && levels.len() <= crate::MAX_LEVELS);
+    if levels.iter().any(|l| (l.hi - l.lo) % 16 != 0 || l.hi > w.len()) {
+        return false;
+    }
+    // SAFETY: the machine has what the kernel is compiled for (asserted); widths checked above.
+    unsafe {
+        match isa {
+            Isa::Vnni => level_sums_avx512(levels, r, w, out),
+            Isa::Avx2 => level_sums_avx2(levels, r, w, out),
+            _ => return false,
+        }
+    }
+    true
+}

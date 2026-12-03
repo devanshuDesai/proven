@@ -81,6 +81,8 @@ pub fn touched() -> Vec<(usize, usize)> {
 
 /// Rows swept in one go once the pruning bar is set: several lists, when lists are short.
 const BATCH: usize = 512;
+/// Rows that go on a level at a time to their end: how many rows ahead their deeper levels are asked for.
+const ROW_AHEAD: usize = 16;
 /// Under a sparse filter, how many of the rows it keeps are asked for ahead of the one scored.
 const SPARSE_AHEAD: usize = 16;
 /// First-level bytes past which a partial search asks for its next lists ahead of reading them.
@@ -476,6 +478,32 @@ fn rotation_error(d: usize, dp: usize, kappa: f64) -> (f64, f64) {
     ((dp as f64).sqrt() * sum_error(d / 16 + 17) * (1.0 + kappa).sqrt() * 1.01, (dp as f64).sqrt() * d as f64 * 1.5e-45)
 }
 
+/// `dot` for a single row, where the scan goes a row at a time: on x86 the machine's own
+/// instructions, chosen when the program runs (exact, so the same number).
+#[inline(always)]
+fn dot_row(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(x) = x86::dot(x86::isa(), a, b) {
+        return x;
+    }
+    dot(a, b)
+}
+
+/// `dot_codes` of one row on each of `levels`, with the weights of every coordinate (`w`): what
+/// `bounds` adds up. On x86 one kernel does every level of the row, the levels' sums in flight
+/// together; each level's number is `dot_codes`', bit for bit.
+#[inline(always)]
+fn level_sums(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86::level_sums(x86::isa(), levels, r, w, out) {
+        return;
+    }
+    for (l, o) in levels.iter().zip(out.iter_mut()) {
+        let width = l.hi - l.lo;
+        *o = dot_codes(&l.codes[r * width..][..width], &w[l.lo..l.hi]);
+    }
+}
+
 /// <codes, w> for unrounded weights, in f32 in sixteen running sums (off by `sum_error`).
 fn dot_codes(codes: &[i8], w: &[f32]) -> f32 {
     let mut s = [0f32; 16];
@@ -733,7 +761,7 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
         }
         pick!(1 2 3 4 5 6 7 8 10 12 16 24 32);
     }
-    next_level_with(l, q, cut, alive, |r| dot(&l.codes[r * w..][..w], &q.w));
+    next_level_with(l, q, cut, alive, |r| dot_row(&l.codes[r * w..][..w], &q.w));
 }
 
 /// Asks for the cache lines of a level's row before they are needed.
@@ -1098,9 +1126,11 @@ impl Segment<'_> {
         // A row's bounds from every level, with unrounded weights: (lower, upper) on its squared distance.
         let bounds = |levels: &[Level], r: usize| -> (f64, f64) {
             let (mut est, mut slack) = (0f64, guard);
-            for (l, q) in levels.iter().zip(&ql) {
-                let (w, err) = (l.hi - l.lo, l.meta[r][1] as f64);
-                est += dot_codes(&l.codes[r * w..][..w], &weights32[l.lo..l.hi]) as f64;
+            let mut sums = [0f32; crate::MAX_LEVELS];
+            level_sums(levels, r, &weights32, &mut sums);
+            for ((l, q), sum) in levels.iter().zip(&ql).zip(sums) {
+                let err = l.meta[r][1] as f64;
+                est += sum as f64;
                 // the code's error, and the f32 sum's: a share of sum |c w| <= |A_level| |decoded| <= |A_level| (bmax + err)
                 slack += q.norm as f64 * (err + q.precise * (bmax + err));
             }
@@ -1193,15 +1223,15 @@ impl Segment<'_> {
                             });
                         }
                         *passed += past.len() as u64;
-                        for &r in past.iter() {
+                        // (four rows at a time where written by hand, each as `first_of` gives it)
+                        first_rows(first, past, q0, &mut |r, ub, known| {
                             touch_row(first, r);
-                            let (ub, known) = first_of(first, q0, r, q0.rest);
                             if ub >= cut {
                                 alive.push((ub, r, known));
                             } else if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
                                 beyond = Some((s, r)); // ruled out with proof: a row to close the result with
                             }
-                        }
+                        });
                     } else {
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
                         first_level(first, &runs, q0, cut, &mut |r, ub, known| {
@@ -1228,11 +1258,14 @@ impl Segment<'_> {
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
                     next_level(&levels[1], &ql[1], cut, alive);
                     from = 2;
-                    if let Some(l) = levels.get(2) {
-                        alive.iter().for_each(|&(_, r, _)| prefetch(l, r));
-                    }
                 }
-                'row: for &(ub, r, mut known) in alive.iter() {
+                // The rows go on a level at a time from here, each to its end: ask for every level
+                // a row has left a few rows ahead of it.
+                alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| levels[from..].iter().for_each(|l| prefetch(l, r)));
+                'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
+                    if let Some(&(_, ahead, _)) = alive.get(i + ROW_AHEAD) {
+                        levels[from..].iter().for_each(|l| prefetch(l, ahead));
+                    }
                     if ub < cut {
                         // (a list read before the bar existed has no other way to offer a closing row)
                         if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
@@ -1244,7 +1277,7 @@ impl Segment<'_> {
                         touch_row(l, r);
                         let w = l.hi - l.lo;
                         let [l1, err, rho, half] = l.meta[r];
-                        known += q.scale * dot(&l.codes[r * w..][..w], &q.w) as f32 + q.half * l1 + q.norm * err;
+                        known += q.scale * dot_row(&l.codes[r * w..][..w], &q.w) as f32 + q.half * l1 + q.norm * err;
                         if known + q.rest * rho - half < cut {
                             if beyond.is_none() && known + q.proof * rho - half < cut {
                                 beyond = Some((s, r));
@@ -1533,6 +1566,54 @@ mod tests {
         each!(first_rows_match: 1 2 3 4 5 6 7 8 10 12 16 24);
         each!(next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32);
         each!(rank_matches: 1 2 3 4 5 6 7 8);
+    }
+
+    /// The row-at-a-time kernels give the plain loops' numbers: the same integer, and the same f32s
+    /// bit for bit (weights of every size, so that rounding once or twice would show).
+    #[test]
+    fn the_row_kernels_match_the_plain_ones() {
+        let mut next = rng(0x6a09_e667_f3bc_c908);
+        for w in [16, 32, 48, 128, 144, 256, 400, 640, 656, 768] {
+            for _ in 0..50 {
+                let a: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
+                let b: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
+                let want = dot(&a, &b);
+                assert_eq!(want, a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>());
+                assert_eq!(dot_row(&a, &b), want, "{w} coordinates");
+                #[cfg(target_arch = "x86_64")]
+                for isa in kernels() {
+                    assert_eq!(x86::dot(isa, &a, &b), Some(want), "{w} coordinates, {isa:?}");
+                }
+            }
+        }
+        // every level of a row at once, for levels of several shapes
+        for widths in [vec![16], vec![128, 128, 256, 144], vec![16, 32, 48, 64, 80, 96, 112, 128], vec![384, 384]] {
+            let (n, dp) = (5, widths.iter().sum::<usize>());
+            let mut lo = 0;
+            let parts: Vec<(usize, usize, Vec<i8>, Vec<[f32; 4]>)> = widths
+                .iter()
+                .map(|&w| {
+                    lo += w;
+                    (lo - w, lo, (0..n * w).map(|_| code(&mut next)).collect(), vec![[0f32; 4]; n])
+                })
+                .collect();
+            let levels: Vec<Level> = parts.iter().map(|(lo, hi, codes, meta)| Level { lo: *lo, hi: *hi, codes, meta }).collect();
+            for _ in 0..20 {
+                let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
+                for r in 0..n {
+                    let want: Vec<u32> = levels.iter().map(|l| dot_codes(&l.codes[r * (l.hi - l.lo)..][..l.hi - l.lo], &weights[l.lo..l.hi]).to_bits()).collect();
+                    let mut got = [f32::NAN; crate::MAX_LEVELS];
+                    level_sums(&levels, r, &weights, &mut got);
+                    assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {widths:?}");
+                    #[cfg(target_arch = "x86_64")]
+                    for isa in kernels() {
+                        let mut got = [f32::NAN; crate::MAX_LEVELS];
+                        assert!(x86::level_sums(isa, &levels, r, &weights, &mut got));
+                        assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {widths:?}, {isa:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// The hand-written rotation gives the plain one's bits: the same sums in the same order.
