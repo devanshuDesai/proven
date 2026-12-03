@@ -538,3 +538,23 @@ fn a_dominant_component_leaves_the_deeper_levels_work() {
         assert!(finished * 3 < outlasted, "{finished} of the {outlasted} rows that outlasted the first level went through every level ({metric:?})");
     }
 }
+
+#[test]
+fn a_nan_tail_proves_and_does_not_drop_every_row() {
+    let (n, d) = (4000, 48);
+    let rows = data(n, d, 33, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    // SAFETY: the words' bytes, 8-aligned.
+    let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+    let mut scratch = Scratch::default();
+    for q in rows.chunks_exact(d).step_by(211) {
+        let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let proving = seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch);
+        let nan = seg.search_with(q, 10, 0, Tolerance::default(), None, f64::NAN, &mut scratch);
+        let above = seg.search_with(q, 10, 0, Tolerance::default(), None, 7.0, &mut scratch);
+        assert!(!proving.is_empty());
+        assert_eq!(key(&nan), key(&proving), "a NaN tail is searched as a proof");
+        assert_eq!(key(&above), key(&proving), "a tail above 1 is searched as 1");
+    }
+}

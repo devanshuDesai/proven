@@ -37,8 +37,9 @@ about 17 rows are returned for k = 10. The nearest lists are visited first so th
 tightens early; the rest are read in the order they are stored. Searching every list makes the
 returned set contain the true top k. Searching only the nearest lists is the approximate mode: it
 has already given up the rows in the other lists, so within the lists it reads it drops a row once
-the unread part, weighed at half its worst case (`proven.tail`), cannot bring the row into the
-result. The rows it returns still carry true bounds; what the shortcut costs in rows found is part
+the unread part, weighed at less than its worst case, cannot bring the row into the result. The
+sketch weighs it at `tail` (`proven.tail`, default 0.5) and the levels at halfway from `tail` to 1
+(0.75 at the default); `tail = 1` proves. The rows it returns still carry true bounds; what the shortcut costs in rows found is part
 of what `proven.recall` was measured with.
 
 The approximate mode also reads less per row. Beside its codes every row keeps a sketch: one sign

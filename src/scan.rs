@@ -11,8 +11,10 @@
 //! at most |A_rest| * rho (rho is stored). Finally |<a, b> - <A, B>| <= kappa |a| |b|, where
 //! kappa = |I - basis' basis| was measured at build.
 //! Every stored number is rounded the safe way, and `guard` covers the arithmetic of the scan:
-//! - Each level adds four f32 products and sums of terms no larger than M = |a| bmax + bmax^2, each
-//!   off by at most 2^-24 M, and the int8 weights' scale is an f64 rounded to f32 (another 2^-24 M
+//! - Each level adds four f32 products and sums of terms of about M = |a| bmax + bmax^2, each
+//!   off by at most 2^-24 M (the rounding slack `half` * sum|code| can be larger than M when the
+//!   steps differ widely between coordinates; its own f32 error is then a tiny share of the slack
+//!   it adds, so the bound only loosens), and the int8 weights' scale is an f64 rounded to f32 (another 2^-24 M
 //!   a level), so eight levels stay under 8 * 6 * 2^-24 M = 2.9e-6 M; the guard has 1e-5 M for it.
 //!   A level read with two sets of weights has one product and one sum more (and its leftover is
 //!   measured against the f32 scales, so no scale error): 8 * 8 * 2^-24 M = 3.8e-6 M at most.
@@ -276,6 +278,12 @@ const TWO_TERMS_FROM: f64 = 32.0;
 /// lists, at 2-4% more rows read to the end.
 fn levels_tail(tail: f64) -> f64 {
     if tail < 1.0 { (1.0 + tail) / 2.0 } else { tail }
+}
+
+/// The `tail` a search uses: NaN proves (1), and anything else is held to 0..=1. A NaN would make
+/// every bound NaN and every row dismissed, a wrong answer with no error; above 1 only wastes reads.
+fn sane_tail(tail: f64) -> f64 {
+    if tail.is_nan() { 1.0 } else { tail.clamp(0.0, 1.0) }
 }
 
 /// A level's weights (A_l times the steps) as int8: (w, scale, fine, fine scale, half), so that
@@ -967,7 +975,7 @@ impl Segment<'_> {
     /// returned are still true bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail, None, &[], scratch)
+        self.scan(query, k, probes, tol, include, sane_tail(tail), None, &[], scratch)
     }
 
     /// `search_with` over the segment's rows and rows added since (`also`: the rows, and optionally a
@@ -975,7 +983,7 @@ impl Segment<'_> {
     /// any other: it is filed under one of the segment's lists and bounded by the same proof.
     #[allow(clippy::too_many_arguments)]
     pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail, None, also, scratch)
+        self.scan(query, k, probes, tol, include, sane_tail(tail), None, also, scratch)
     }
 
     /// `within` over the segment's rows and rows added since.
