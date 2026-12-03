@@ -81,6 +81,8 @@ pub fn touched() -> Vec<(usize, usize)> {
 
 /// Rows swept in one go once the pruning bar is set: several lists, when lists are short.
 const BATCH: usize = 512;
+/// Under a sparse filter, how many of the rows it keeps are asked for ahead of the one scored.
+const SPARSE_AHEAD: usize = 16;
 /// First-level bytes past which a partial search asks for its next lists ahead of reading them.
 // ponytail: one number for every machine (twice an M4's second-level cache); read the cache size if it matters.
 const READ_AHEAD_FROM: usize = 32 << 20;
@@ -231,7 +233,8 @@ pub struct Scratch {
     alive: Vec<(f32, usize, f32)>, // (bound, row, certain part)
     reach: Vec<f32>,                // per list, how near its centre is
     keys: Vec<i32>,
-    rows: Vec<usize>,
+    rows: Vec<usize>,  // under a sparse filter, the rows it keeps of each list read, list after list
+    picked: Vec<usize>, // ... the i-th list's being rows[picked[i]..picked[i + 1]]
 }
 
 /// What a query needs per level: int8 weights and the multipliers of the row's numbers.
@@ -561,6 +564,28 @@ fn first_of(l: &Level, q: &QLevel, r: usize, rest: f32) -> (f32, f32) {
     let (w, [l1, err, rho, half]) = (l.hi - l.lo, l.meta[r]);
     let known = fma(fma(q.scale * dot(&l.codes[r * w..][..w], &q.w) as f32, q.half, l1), q.norm, err);
     (fma(known, rest, rho) - half, known)
+}
+
+/// The first level of some rows, wherever they are, in the order given: `each(row, ub, known)`
+/// for every one, (ub, known) as `first_of` gives them for `q.rest`. Where written by hand, four
+/// rows go at a time, as `first_level` takes them, bit for bit the same.
+fn first_rows(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! pick {
+            ($($pieces:literal)*) => {
+                match q.w.len() / 16 {
+                    $($pieces => if x86::first_rows::<$pieces>(x86::isa(), l, rows, q, each) { return },)*
+                    _ => {}
+                }
+            };
+        }
+        pick!(1 2 3 4 5 6 7 8 10 12 16 24);
+    }
+    for &r in rows {
+        let (ub, known) = first_of(l, q, r, q.rest);
+        each(r, ub, known);
+    }
 }
 
 /// The first level of runs of rows, for a width (16 P) known at compile time so the query's
@@ -937,7 +962,7 @@ impl Segment<'_> {
         }
 
         let lists = self.lists();
-        let Scratch { alive, rows: included, swept, outlasted, finished, passed, past, reach, keys } = scratch;
+        let Scratch { alive, rows: included, picked, swept, outlasted, finished, passed, past, reach, keys } = scratch;
         // Rank the lists. Their centres are kept as rows keep their first level, so this is the same
         // sweep: the weights of the leading coordinates as int8, one dot product a centre, and
         // |centre|^2 / 2 - <A, centre> orders them by distance. (Rounding only reorders near-ties.)
@@ -1018,6 +1043,35 @@ impl Segment<'_> {
             order.splice(0..0, first);
         }
 
+        // Under a sparse filter, the rows it keeps of every list to be read, found before any is
+        // read, so that each row can be asked for well before it is scored, lists ahead: a list
+        // holds a handful of them at one row in ten and mostly none at one in a hundred, so asking
+        // within a list asks too late or not at all. (Only the segment's own rows: see below.)
+        included.clear();
+        picked.clear();
+        if sparse {
+            let bits = include.unwrap();
+            picked.push(0);
+            for &(_, list) in &order {
+                let rows = self.off[list] as usize..self.off[list + 1] as usize;
+                let mut r = rows.start;
+                while r < rows.end {
+                    // the next included row at or after r
+                    let word = bits[r / 64] >> (r % 64);
+                    if word == 0 {
+                        r = (r / 64 + 1) * 64;
+                        continue;
+                    }
+                    r += word.trailing_zeros() as usize;
+                    if r < rows.end {
+                        included.push(r);
+                    }
+                    r += 1;
+                }
+                picked.push(included.len());
+            }
+            included.iter().take(SPARSE_AHEAD).for_each(|&r| prefetch(&self.levels[0], r));
+        }
         let mut heap: BinaryHeap<Kept> = BinaryHeap::with_capacity(if radius.is_some() { 0 } else { k + 1 });
         let mut found: Vec<Hit> = Vec::new();
         // Where rows are read from: the segment's arrays, then the added rows' (same lists, same layout).
@@ -1074,7 +1128,8 @@ impl Segment<'_> {
                 // cache, and nothing tells the machine where the scan goes next: ask now for the
                 // rows of the batch after this one. (1M rows, 512 lists: 0.31 ms without, 0.26 with.
                 // Not under a sparse filter, which reads a row or two of a list and asks for those
-                // itself: asking for whole lists made 4,096 lists at one row in 100 take 6.2 ms.)
+                // itself, lists ahead: asking for whole lists made 4,096 lists at one row in 100
+                // take 6.2 ms.)
                 for &(_, list) in order.iter().skip(next).take(next - start) {
                     for (i, (levels, off, ..)) in stores.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i, s))) {
                         match &sketch {
@@ -1097,34 +1152,21 @@ impl Segment<'_> {
                 }
                 alive.clear();
                 if sparse && s == 0 {
-                    let (rows, bits) = (runs.first().cloned().unwrap_or(0..0), include.unwrap());
-                    included.clear();
-                    let mut r = rows.start;
-                    while r < rows.end {
-                        // the next included row at or after r
-                        let word = bits[r / 64] >> (r % 64);
-                        if word == 0 {
-                            r = (r / 64 + 1) * 64;
-                            continue;
-                        }
-                        r += word.trailing_zeros() as usize;
-                        if r < rows.end {
-                            included.push(r);
-                        }
-                        r += 1;
-                    }
-                    for (i, &r) in included.iter().enumerate() {
-                        if let Some(&ahead) = included.get(i + 8) {
-                            prefetch(first, ahead);
-                        }
+                    // (one list a batch: `start` is the list's place in `order`)
+                    let (from, to) = (picked[start], picked[start + 1]);
+                    included.get(from + SPARSE_AHEAD..(to + SPARSE_AHEAD).min(included.len())).unwrap_or(&[]).iter().for_each(|&r| prefetch(first, r));
+                    let deeper = levels.get(1);
+                    first_rows(first, &included[from..to], q0, &mut |r, ub, known| {
                         touch_row(first, r);
-                        let (ub, known) = first_of(first, q0, r, q0.rest);
                         if ub >= cut {
                             alive.push((ub, r, known));
+                            if let Some(l) = deeper {
+                                prefetch(l, r);
+                            }
                         } else if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
                             beyond = Some((s, r));
                         }
-                    }
+                    });
                 } else {
                     let included = |r: usize| include.is_none_or(|b| {
                         let at = via.map_or(r, |src| src[r] as usize);
@@ -1409,6 +1451,28 @@ mod tests {
         }
     }
 
+    /// Each kernel for rows taken here and there gives exactly what `first_of` gives, row by row.
+    fn first_rows_match<const P: usize>(seed: u64) {
+        let mut next = rng(seed);
+        let n = 100;
+        let (codes, meta) = rows_of(&mut next, n, 16 * P);
+        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let q = query_level(&mut next, 16 * P);
+        for len in LENGTHS {
+            let rows: Vec<usize> = (0..len).map(|_| (next() % n as u64) as usize).collect();
+            let want: Vec<(usize, u32, u32)> = rows.iter().map(|&r| first_of(&l, &q, r, q.rest)).zip(&rows).map(|((ub, known), &r)| (r, ub.to_bits(), known.to_bits())).collect();
+            let mut got = Vec::new();
+            first_rows(&l, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+            assert_eq!(want, got, "P = {P}, {len} rows");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                got.clear();
+                assert!(x86::first_rows::<P>(isa, &l, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+                assert_eq!(want, got, "P = {P}, {len} rows, {isa:?}");
+            }
+        }
+    }
+
     /// Each kernel for the next level leaves exactly what the plain loop leaves, with the same bits.
     fn next_level_matches<const P: usize>(seed: u64) {
         let mut next = rng(seed);
@@ -1466,6 +1530,7 @@ mod tests {
         }
         const _: () = assert!(FIRST_PIECES.len() == 12 && FIRST_PIECES[11] == 24);
         each!(first_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24);
+        each!(first_rows_match: 1 2 3 4 5 6 7 8 10 12 16 24);
         each!(next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32);
         each!(rank_matches: 1 2 3 4 5 6 7 8);
     }

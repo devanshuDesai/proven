@@ -179,7 +179,16 @@ impl<const P: usize> Dots<P> for Avx2<P> {
 /// `meta` points at four rows' numbers.
 #[inline(always)]
 unsafe fn numbers4(meta: *const [f32; 4]) -> [__m128; 4] {
-    let r: [__m128; 4] = std::array::from_fn(|i| _mm_loadu_ps(meta.add(i).cast()));
+    numbers_of(std::array::from_fn(|i| meta.add(i)))
+}
+
+/// `numbers4` of four rows wherever they are.
+///
+/// # Safety
+/// Each pointer is to a row's numbers.
+#[inline(always)]
+unsafe fn numbers_of(meta: [*const [f32; 4]; 4]) -> [__m128; 4] {
+    let r: [__m128; 4] = meta.map(|m| _mm_loadu_ps(m.cast()));
     let (t0, t1, t2, t3) = (_mm_unpacklo_ps(r[0], r[1]), _mm_unpacklo_ps(r[2], r[3]), _mm_unpackhi_ps(r[0], r[1]), _mm_unpackhi_ps(r[2], r[3]));
     [_mm_movelh_ps(t0, t1), _mm_movehl_ps(t1, t0), _mm_movelh_ps(t2, t3), _mm_movehl_ps(t3, t2)]
 }
@@ -240,6 +249,54 @@ pub(super) fn first_level<const P: usize>(isa: Isa, l: &Level, runs: &[Range<usi
         match isa {
             Isa::Vnni => first_level_vnni::<P>(l, runs, q, cut, keep),
             Isa::Avx2 => first_level_avx2::<P>(l, runs, q, cut, keep),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `super::first_rows` four rows at a time (the last group padded with its own last row), each
+/// group's numbers gathered and transposed, the arithmetic `first_level_with`'s.
+#[inline(always)]
+unsafe fn first_rows_with<const P: usize, K: Dots<P>>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
+    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && rows.iter().all(|&r| r < l.meta.len()));
+    let k = K::new(&q.w);
+    let (scale, half, norm, rest) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest));
+    for group in rows.chunks(4) {
+        let m = group.len();
+        let g: [usize; 4] = std::array::from_fn(|j| group[j.min(m - 1)]);
+        // SAFETY (the caller's, and): each row is one of the level's (asserted): 16 P bytes of codes and four floats.
+        let dots = k.dots4(g.map(|r| l.codes.as_ptr().add(r * 16 * P)));
+        let [l1, err, rho, halves] = numbers_of(g.map(|r| l.meta.as_ptr().add(r)));
+        let known = fma4(fma4(_mm_mul_ps(scale, _mm_cvtepi32_ps(dots)), half, l1), norm, err);
+        let ub = _mm_sub_ps(fma4(known, rest, rho), halves);
+        let (mut u, mut kn) = ([0f32; 4], [0f32; 4]);
+        _mm_storeu_ps(u.as_mut_ptr(), ub);
+        _mm_storeu_ps(kn.as_mut_ptr(), known);
+        for j in 0..m {
+            each(g[j], u[j], kn[j]);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn first_rows_avx2<const P: usize>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
+    first_rows_with::<P, Avx2<P>>(l, rows, q, each)
+}
+
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn first_rows_vnni<const P: usize>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
+    first_rows_with::<P, Vnni<P>>(l, rows, q, each)
+}
+
+/// `super::first_rows` on the kernel `isa` picks; false if it has none.
+pub(super) fn first_rows<const P: usize>(isa: Isa, l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) -> bool {
+    assert!(isa <= self::isa());
+    // SAFETY: the machine has what the kernel is compiled for (asserted).
+    unsafe {
+        match isa {
+            Isa::Vnni => first_rows_vnni::<P>(l, rows, q, each),
+            Isa::Avx2 => first_rows_avx2::<P>(l, rows, q, each),
             _ => return false,
         }
     }
