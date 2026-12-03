@@ -333,10 +333,17 @@ fn partition(x: &Lead, lists: usize, cancel: Option<&AtomicBool>) -> (Vec<f32>, 
     } else {
         let mut group = vec![0u32; n];
         x.assign(&group_cent, &mut group, cancel);
+        if stopped(cancel) {
+            // (the rows not yet assigned are all in group 0, whose rows would be gathered next)
+            return (Vec::new(), Vec::new());
+        }
         group.iter().enumerate().for_each(|(r, &g)| members[g as usize].push(r as u32));
     }
     // Each group into its share of the lists (at least one, none for an empty group).
-    let parts: Vec<Vec<f32>> = members.par_iter().map(|rows| if rows.is_empty() { Vec::new() } else { kmeans(&gather(rows), cd, ((lists * rows.len()) as f64 / n as f64).round().max(1.0) as usize, cancel) }).collect();
+    let parts: Vec<Vec<f32>> = members.par_iter().map(|rows| if rows.is_empty() || stopped(cancel) { Vec::new() } else { kmeans(&gather(rows), cd, ((lists * rows.len()) as f64 / n as f64).round().max(1.0) as usize, cancel) }).collect();
+    if stopped(cancel) {
+        return (Vec::new(), Vec::new());
+    }
     let count: Vec<usize> = parts.iter().map(|p| p.len() / cd).collect();
     let first: Vec<usize> = count.iter().scan(0, |at, c| { *at += c; Some(*at - c) }).collect();
     let mut cent: Vec<f32> = parts.concat();
