@@ -491,7 +491,6 @@ fn dot_f32(b: &[f32], a: &[f32]) -> f32 {
 
 /// The end of `dot_f32`: its sixteen running sums added up in order, plus the products past the
 /// last sixteen (`b` and `a` are those).
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn finish_dot(s: &[f32; 16], b: &[f32], a: &[f32]) -> f32 {
     let tail: f32 = b.iter().zip(a).map(|(&b, &a)| b * a).sum();
@@ -501,7 +500,8 @@ fn finish_dot(s: &[f32; 16], b: &[f32], a: &[f32]) -> f32 {
 /// A = basis a in f32, each coordinate in sixteen running sums; the rounding this leaves in A is
 /// `rotation_error`. Where written by hand, four rows go at a time so each piece of `a` is loaded
 /// once for the four: loads, not multiplications, are what a matrix-vector product waits for.
-/// (On x86 with AVX2 or AVX-512, the same sums in the same order: the same A, bit for bit.)
+/// (NEON, and x86 with AVX2 or AVX-512, do the same sums in the same order: the same A, bit for
+/// bit, and on x86 built with FMA the same A as on ARM.)
 fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
     let d = a.len();
     #[cfg(target_arch = "x86_64")]
@@ -514,7 +514,8 @@ fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
         debug_assert!(basis.len() % (4 * d) == 0, "the padded dimension is a multiple of 16");
         let mut out = Vec::with_capacity(basis.len() / d);
         for block in basis.chunks_exact(4 * d) {
-            // SAFETY: every load is of 4 floats starting below d - 3 in `a` or in a d-long row of the block.
+            // SAFETY: every load is of 4 floats starting below d - 3 in `a` or in a d-long row of the block;
+            // every store is of 4 floats at 4 v < 16 in `sums`.
             unsafe {
                 let (p, q) = (block.as_ptr(), a.as_ptr());
                 let mut s = [[vdupq_n_f32(0.0); 4]; 4];
@@ -529,8 +530,10 @@ fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
                     j += 16;
                 }
                 for (r, s) in s.iter().enumerate() {
-                    let tail: f32 = (j..d).map(|j| block[r * d + j] * a[j]).sum();
-                    out.push((vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3]))) + tail) as f64);
+                    // the sixteen sums added up in `dot_f32`'s order (lane i of s[v] is its s[4 v + i])
+                    let mut sums = [0f32; 16];
+                    s.iter().enumerate().for_each(|(v, &x)| vst1q_f32(sums.as_mut_ptr().add(4 * v), x));
+                    out.push(finish_dot(&sums, &block[r * d + j..(r + 1) * d], &a[j..]) as f64);
                 }
             }
         }
@@ -886,12 +889,13 @@ fn prefetch_rows(l: &Level, rows: Range<usize>) {
 #[inline(always)]
 fn prefetch_span<T>(span: &[T]) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: prfm only hints; the addresses are inside the slice.
+    // SAFETY: prfm only hints; the addresses are inside the slice. (The step past the last one
+    // wraps rather than `add`s: it can land beyond the end of the allocation.)
     unsafe {
         let (mut at, end) = (span.as_ptr().cast::<u8>(), span.as_ptr().add(span.len()).cast::<u8>());
         while at < end {
             std::arch::asm!("prfm pldl2keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
-            at = at.add(64);
+            at = at.wrapping_add(64);
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -1740,7 +1744,6 @@ mod tests {
     }
 
     /// The hand-written rotation gives the plain one's bits: the same sums in the same order.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_rotation_kernel_matches_the_plain_one() {
         let mut next = rng(0x853c_49e6_748f_ea9b);
@@ -1749,6 +1752,7 @@ mod tests {
             let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
             let want: Vec<u64> = basis.chunks_exact(d).map(|row| (dot_f32(row, &a) as f64).to_bits()).collect();
             assert_eq!(want, rotate(&basis, &a).iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}");
+            #[cfg(target_arch = "x86_64")]
             for isa in kernels() {
                 assert_eq!(want, x86::rotate(isa, &basis, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
             }
