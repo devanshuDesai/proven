@@ -15,6 +15,14 @@ impl Rng {
 }
 
 /// Clustered rows with a decaying spectrum, like embeddings; `scale` moves them off unit size.
+/// Whether the scan has a kernel for sketches here: NEON, or pshufb, which x86 finds at run time.
+fn sketch_kernel() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("ssse3");
+    #[cfg(not(target_arch = "x86_64"))]
+    return cfg!(target_arch = "aarch64");
+}
+
 fn data(n: usize, d: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut r = Rng(seed);
     let centres: Vec<f32> = (0..20 * d).map(|_| r.next()).collect();
@@ -198,8 +206,8 @@ fn a_search_that_guesses_still_returns_true_bounds() {
             *kept += best[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
             *asked += 10;
         }
-        // (in a build with a kernel for the sketches, the guessing searches of a segment that has them went through them)
-        assert_eq!(scratch.passed > 0, sketch > 0 && cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))));
+        // (on a machine with a kernel for the sketches, the guessing searches of a segment that has them went through them)
+        assert_eq!(scratch.passed > 0, sketch > 0 && sketch_kernel());
     }
     let [(found, plain, asked), (_, sketched, _)] = tally;
     assert!(found * 10 >= asked * 6, "a third of the lists found only {found} of {asked} neighbours");
@@ -401,6 +409,6 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
             asked += 10;
         }
         assert!(found * 10 >= asked * 6, "a third of the folded lists found {found} of {asked}");
-        assert_eq!(scratch.passed > 0, cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))), "the guessing searches read sketches");
+        assert_eq!(scratch.passed > 0, sketch_kernel(), "the guessing searches read sketches");
     }
 }
