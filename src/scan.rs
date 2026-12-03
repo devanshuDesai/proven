@@ -4,13 +4,18 @@
 //! stored. In the rotated space (A = basis a, B = basis b) the inner product splits by level:
 //!     <A, B>  =  sum over levels of  <A_l, step * code_l>  +  <A_l, B_l - step * code_l>
 //! The first term is an integer dot product once A_l * step is rounded to int8 weights w with scale
-//! t, off by at most t/2 * sum|code|. The second is at most |A_l| * err (Cauchy-Schwarz; err is
-//! stored). Levels not read yet contribute at most |A_rest| * rho (rho is stored). Finally
-//! |<a, b> - <A, B>| <= kappa |a| |b|, where kappa = |I - basis' basis| was measured at build.
+//! t, off by at most t/2 * sum|code|. (Where one coordinate dominates the weights, what that
+//! rounding left is rounded again on its own grid: two integer dot products, off by at most the
+//! largest of what is left after both, measured, times sum|code|; see `int8_weights`.) The
+//! second is at most |A_l| * err (Cauchy-Schwarz; err is stored). Levels not read yet contribute
+//! at most |A_rest| * rho (rho is stored). Finally |<a, b> - <A, B>| <= kappa |a| |b|, where
+//! kappa = |I - basis' basis| was measured at build.
 //! Every stored number is rounded the safe way, and `guard` covers the arithmetic of the scan:
 //! - Each level adds four f32 products and sums of terms no larger than M = |a| bmax + bmax^2, each
 //!   off by at most 2^-24 M, and the int8 weights' scale is an f64 rounded to f32 (another 2^-24 M
 //!   a level), so eight levels stay under 8 * 6 * 2^-24 M = 2.9e-6 M; the guard has 1e-5 M for it.
+//!   A level read with two sets of weights has one product and one sum more (and its leftover is
+//!   measured against the f32 scales, so no scale error): 8 * 8 * 2^-24 M = 3.8e-6 M at most.
 //! - The query is rotated in f32 (`rotate`); `rotation_error` bounds what that does to A, and the
 //!   guard has that times bmax.
 //! - The last pass sums in f32 too (`dot_codes`); its bound (`sum_error`) is added row by row.
@@ -102,9 +107,10 @@ const SEED_SHARE: usize = 8;
 /// SKETCH_MEAN T + SKETCH_DEVIATIONS sqrt(sd^2 + (SKETCH_SPREAD T)^2) reaches the bar: at the
 /// default tail of 0.5 that is two standard deviations of the two together. (With nothing past the
 /// sketch it is two of the sketch's; with an exact sketch, 0.45 T, about the half of T the levels'
-/// own rule allows. Measured on 100k rows at 64 / 256 / 512 lists: 2.5 deviations lose nothing and
-/// pass 871 / 1,391 / 1,620 rows a query; 2 lose 2 neighbours in 10,000 and pass 596 / 848 / 939;
-/// 1.5 lose 8 to 14 in 10,000 and pass 457 / 604 / 650.)
+/// own rule allowed when this was measured; `levels_tail` has since raised theirs to 0.75.
+/// Measured on 100k rows at 64 / 256 / 512 lists: 2.5 deviations lose nothing and pass 871 /
+/// 1,391 / 1,620 rows a query; 2 lose 2 neighbours in 10,000 and pass 596 / 848 / 939; 1.5 lose
+/// 8 to 14 in 10,000 and pass 457 / 604 / 650.)
 const SKETCH_DEVIATIONS: f64 = 4.0;
 /// Whether this machine sweeps sketches of `dims` coordinates sixteen rows at a time: NEON, or
 /// pshufb (SSSE3, x86-64-v2 and up; found when the program runs, so a baseline build has it too).
@@ -243,11 +249,67 @@ pub struct Scratch {
 struct QLevel {
     w: Vec<i8>,
     scale: f32, // times the integer dot product
+    /// A second set of int8 weights for what rounding `w` left over, or none: a level whose weights
+    /// one coordinate dominates rounds all the others coarsely on its grid (`int8_weights`).
+    fine: Vec<i8>,
+    fine_scale: f32, // times the integer dot product with `fine`
     half: f32,  // times the row's l1: what rounding the weights can add
     norm: f32,  // |A[lo..hi]|, times the row's err
-    rest: f32,  // |A[hi..]| (times `tail`), times the row's rho
+    rest: f32,  // |A[hi..]| (times `levels_tail`), times the row's rho
     proof: f32, // |A[hi..]| itself: what the row's rho is weighed at when a dismissal has to be a proof
     precise: f64, // what `dot_codes` can be off by on this level, as a share of sum |c w|
+}
+
+/// A level whose largest weight is more than this many times the mean size of its others is read
+/// with two sets of int8 weights (`int8_weights`): one set would leave the others fewer than four
+/// of its 127 steps on average. Measured, the first level of Cohere's embeddings at 10M rows is at
+/// 168 to 575 (300 queries) and its other levels at 9 at most; at 1M rows every level is at 27 at
+/// most, so those are read as before.
+const TWO_TERMS_FROM: f64 = 32.0;
+
+/// What the levels weigh a row's unread part at, in a search that weighs it at `tail` (and its
+/// sketch at `tail` too): halfway from there to the proof's 1, so 0.75 at the default 0.5. Once a
+/// level's rounding is small (two sets of weights), the unread part is most of what a row's bound
+/// leaves open, and it needs the larger share: measured on Cohere's 10M rows (300 queries), 0.5
+/// loses 0.23% of the neighbours at 512 and 2,048 lists (recall 0.9773 to 0.9750, 0.9870 to
+/// 0.9847) and 0.75 none; on its 1M rows 0.75 finds the same neighbours as 0.5 at 16 to 1,024
+/// lists, at 2-4% more rows read to the end.
+fn levels_tail(tail: f64) -> f64 {
+    if tail < 1.0 { (1.0 + tail) / 2.0 } else { tail }
+}
+
+/// A level's weights (A_l times the steps) as int8: (w, scale, fine, fine scale, half), so that
+/// <weights, code> is scale <w, code> + fine scale <fine, code>, give or take half sum |code|.
+///
+/// One set of weights is rounded on a grid of (largest weight) / 127, which is off by half a step
+/// of that grid at most. When one coordinate dominates (Cohere's first principal component at
+/// 10M rows: seven times the second), that grid is coarse for all the others and the rounding is
+/// most of what the level leaves unknown. Then what the first rounding left is rounded again, on
+/// its own grid, and `half` is the largest of what is left after both, measured: about 1/254 of
+/// the first grid's half step at most, for a second dot product a row.
+fn int8_weights(w: &[f64]) -> (Vec<i8>, f32, Vec<i8>, f32, f32) {
+    let up = |x: f64| (x as f32).next_up();
+    let big = w.iter().fold(0f64, |m, x| m.max(x.abs()));
+    let t = (big / 127.0).max(1e-300);
+    let coarse: Vec<i8> = w.iter().map(|x| (x / t).round() as i8).collect();
+    let one = |coarse| (coarse, t as f32, Vec::new(), 0.0, up(t / 2.0));
+    // the mean size of the others
+    let others = (w.iter().map(|x| x.abs()).sum::<f64>() - big) / (w.len().max(2) - 1) as f64;
+    if big <= TWO_TERMS_FROM * others {
+        return one(coarse);
+    }
+    // What the first weights leave, against the scale the scan multiplies by (an f32), exactly
+    // but for the f64 rounding of each difference (2^-53 of at most `big`).
+    let scale = t as f32;
+    let left: Vec<f64> = w.iter().zip(&coarse).map(|(x, &c)| x - scale as f64 * c as f64).collect();
+    let fine_scale = (left.iter().fold(0f64, |m, x| m.max(x.abs())) / 127.0) as f32;
+    if !fine_scale.is_normal() {
+        return one(coarse); // nothing left to round (or too little for an f32 scale)
+    }
+    // (|x| / fine_scale stays below 127.5, so no fine weight is -128)
+    let fine: Vec<i8> = left.iter().map(|x| (x / fine_scale as f64).round() as i8).collect();
+    let rest = left.iter().zip(&fine).fold(0f64, |m, (x, &f)| m.max((x - fine_scale as f64 * f as f64).abs()));
+    (coarse, scale, fine, fine_scale, up(rest + 4.0 * f64::EPSILON * big))
 }
 
 /// What a query needs to read rows' sketches (`build::sketch`): kappa <A, s> + base, plus the
@@ -590,7 +652,10 @@ fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
 #[inline(always)]
 fn first_of(l: &Level, q: &QLevel, r: usize, rest: f32) -> (f32, f32) {
     let (w, [l1, err, rho, half]) = (l.hi - l.lo, l.meta[r]);
-    let known = fma(fma(q.scale * dot(&l.codes[r * w..][..w], &q.w) as f32, q.half, l1), q.norm, err);
+    let codes = &l.codes[r * w..][..w];
+    let known = q.scale * dot(codes, &q.w) as f32;
+    let known = if q.fine.is_empty() { known } else { fma(known, q.fine_scale, dot(codes, &q.fine) as f32) };
+    let known = fma(fma(known, q.half, l1), q.norm, err);
     (fma(known, rest, rho) - half, known)
 }
 
@@ -645,7 +710,7 @@ fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, c
         #[allow(unused_mut)]
         let mut r = run.start; // rows below r are done
         #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-        while r < run.end && run.len() >= 4 {
+        while r < run.end && run.len() >= 4 && q.fine.is_empty() {
             let g = r.min(run.end - 4); // the four rows g..g + 4 are in the run
             // SAFETY: rows g..g + 4 exist: 16 P bytes of codes and four floats each.
             unsafe {
@@ -692,22 +757,26 @@ fn first_level(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mu
 /// loop over the survivors of a list, instead of each survivor walking the levels on its own, is
 /// what makes a survivor cheap.
 #[inline(always)]
-fn next_level_with(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>, dot_of: impl Fn(usize) -> i32) {
+fn next_level_with(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>, dots_of: impl Fn(usize) -> (i32, i32)) {
     let mut kept = 0;
     for i in 0..alive.len() {
         let (_, r, known) = alive[i];
-        let (ub, known) = grow(l, q, r, known, dot_of(r));
+        let (dot, fine) = dots_of(r);
+        let (ub, known) = grow(l, q, r, known, dot, fine);
         alive[kept] = (ub, r, known);
         kept += (ub >= cut) as usize; // no branch to mispredict
     }
     alive.truncate(kept);
 }
 
-/// A row's (ub, known) once this level is read, from what was known before and its dot product.
+/// A row's (ub, known) once this level is read, from what was known before and its dot products
+/// with the weights and with the fine weights (not read if the level has none).
 #[inline(always)]
-fn grow(l: &Level, q: &QLevel, r: usize, known: f32, dot: i32) -> (f32, f32) {
+fn grow(l: &Level, q: &QLevel, r: usize, known: f32, dot: i32, fine: i32) -> (f32, f32) {
     let [l1, err, rho, half] = l.meta[r];
-    let known = fma(fma(fma(known, q.scale, dot as f32), q.half, l1), q.norm, err);
+    let known = fma(known, q.scale, dot as f32);
+    let known = if q.fine.is_empty() { known } else { fma(known, q.fine_scale, fine as f32) };
+    let known = fma(fma(known, q.half, l1), q.norm, err);
     (fma(known, q.rest, rho) - half, known)
 }
 
@@ -720,6 +789,7 @@ fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec
     let w: [int8x16_t; P] = std::array::from_fn(|p| unsafe { vld1q_s8(q.w.as_ptr().add(16 * p)) });
     next_level_with(l, q, cut, alive, |r| {
         assert!(r < l.meta.len());
+        // (one dot product: `next_level` sends a level with fine weights elsewhere)
         // SAFETY: the codes hold 16 P bytes for each of the level's rows, and r is one of them.
         unsafe {
             let row = l.codes.as_ptr().add(r * 16 * P);
@@ -730,7 +800,7 @@ fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec
                     s1 = vdotq_s32(s1, vld1q_s8(row.add(16 * p + 16)), w[p + 1]);
                 }
             }
-            vaddvq_s32(vaddq_s32(s0, s1))
+            (vaddvq_s32(vaddq_s32(s0, s1)), 0)
         }
     });
 }
@@ -738,7 +808,7 @@ fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec
 fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
     let w = l.hi - l.lo;
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    {
+    if q.fine.is_empty() {
         macro_rules! pick {
             ($($pieces:literal)*) => {
                 match w / 16 {
@@ -761,7 +831,10 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
         }
         pick!(1 2 3 4 5 6 7 8 10 12 16 24 32);
     }
-    next_level_with(l, q, cut, alive, |r| dot_row(&l.codes[r * w..][..w], &q.w));
+    next_level_with(l, q, cut, alive, |r| {
+        let codes = &l.codes[r * w..][..w];
+        (dot_row(codes, &q.w), if q.fine.is_empty() { 0 } else { dot_row(codes, &q.fine) })
+    });
 }
 
 /// Asks for the cache lines of a level's row before they are needed.
@@ -887,10 +960,11 @@ impl Segment<'_> {
         self.search_with(query, k, probes, tol, include, 1.0, scratch)
     }
 
-    /// `search`, weighing the part of each row not yet read at `tail` times its worst case. 1.0
-    /// proves. Less is a calibrated estimate for approximate search: a row can be dismissed that a
-    /// proof would keep (when its unread part is more aligned with the query's than `tail`), and
-    /// the bounds of the rows returned are still true bounds.
+    /// `search`, weighing the part of each row not yet read at `tail` times its worst case (on
+    /// the levels, halfway from `tail` to 1: `levels_tail`). 1.0 proves. Less is a calibrated
+    /// estimate for approximate search: a row can be dismissed that a proof would keep (when its
+    /// unread part is more aligned with the query's than that), and the bounds of the rows
+    /// returned are still true bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, scratch: &mut Scratch) -> Vec<Hit> {
         self.scan(query, k, probes, tol, include, tail, None, &[], scratch)
@@ -960,9 +1034,8 @@ impl Segment<'_> {
             .levels
             .iter()
             .map(|l| {
-                let w = &weights[l.lo..l.hi];
-                let t = (w.iter().fold(0f64, |m, x| m.max(x.abs())) / 127.0).max(1e-300);
-                QLevel { w: w.iter().map(|x| (x / t).round() as i8).collect(), scale: t as f32, half: up(t / 2.0), norm: up(norm(&rot[l.lo..l.hi])), rest: up(tail * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
+                let (w, scale, fine, fine_scale, half) = int8_weights(&weights[l.lo..l.hi]);
+                QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
             })
             .collect();
         // The rows' sketches are read first by a search that is allowed to guess, in builds with
@@ -1277,7 +1350,12 @@ impl Segment<'_> {
                         touch_row(l, r);
                         let w = l.hi - l.lo;
                         let [l1, err, rho, half] = l.meta[r];
-                        known += q.scale * dot_row(&l.codes[r * w..][..w], &q.w) as f32 + q.half * l1 + q.norm * err;
+                        let codes = &l.codes[r * w..][..w];
+                        known += if q.fine.is_empty() {
+                            q.scale * dot_row(codes, &q.w) as f32 + q.half * l1 + q.norm * err
+                        } else {
+                            q.scale * dot_row(codes, &q.w) as f32 + q.fine_scale * dot_row(codes, &q.fine) as f32 + q.half * l1 + q.norm * err
+                        };
                         if known + q.rest * rho - half < cut {
                             if beyond.is_none() && known + q.proof * rho - half < cut {
                                 beyond = Some((s, r));
@@ -1437,9 +1515,13 @@ mod tests {
         (codes, meta)
     }
 
-    fn query_level(next: &mut impl FnMut() -> u64, w: usize) -> QLevel {
+    /// A level's query: one set of weights, or two (`fine`, on a grid a few hundred times finer).
+    fn query_level(next: &mut impl FnMut() -> u64, w: usize, two: bool) -> QLevel {
         let scale = 1e-4 + unit(next) * 1e-3;
-        QLevel { w: (0..w).map(|_| weight(next)).collect(), scale, half: (scale / 2.0).next_up(), norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
+        let fine_scale = if two { scale * (1.0 + unit(next)) / 300.0 } else { 0.0 };
+        let fine = if two { (0..w).map(|_| weight(next)).collect() } else { Vec::new() };
+        let half = if two { fine_scale / 2.0 } else { scale / 2.0 }.next_up();
+        QLevel { w: (0..w).map(|_| weight(next)).collect(), scale, fine, fine_scale, half, norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
     }
 
     /// The machine's hand-written kernels, each on its own.
@@ -1451,12 +1533,12 @@ mod tests {
     const LENGTHS: [usize; 7] = [0, 1, 3, 4, 5, 17, 64];
 
     /// Each kernel for the first level keeps exactly the rows `first_of` keeps, with the same bits.
-    fn first_level_matches<const P: usize>(seed: u64) {
+    fn first_level_matches<const P: usize>(seed: u64, two: bool) {
         let mut next = rng(seed);
         let n = LENGTHS.iter().map(|l| l + 2).sum::<usize>();
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
         let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
-        let q = query_level(&mut next, 16 * P);
+        let q = query_level(&mut next, 16 * P, two);
         let mut runs = Vec::new();
         LENGTHS.iter().fold(1, |at, &len| {
             runs.push(at..at + len);
@@ -1475,66 +1557,67 @@ mod tests {
         assert!(want.len() > 10 && want.len() < 100, "the cut should split the rows: {}", want.len());
         let mut got = Vec::new();
         first_level_c::<P>(&l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
-        assert_eq!(want, got, "P = {P}");
+        assert_eq!(want, got, "P = {P}, two terms: {two}");
         #[cfg(target_arch = "x86_64")]
         for isa in kernels() {
             got.clear();
             assert!(x86::first_level::<P>(isa, &l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
-            assert_eq!(want, got, "P = {P}, {isa:?}");
+            assert_eq!(want, got, "P = {P}, {isa:?}, two terms: {two}");
         }
     }
 
     /// Each kernel for rows taken here and there gives exactly what `first_of` gives, row by row.
-    fn first_rows_match<const P: usize>(seed: u64) {
+    fn first_rows_match<const P: usize>(seed: u64, two: bool) {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
         let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
-        let q = query_level(&mut next, 16 * P);
+        let q = query_level(&mut next, 16 * P, two);
         for len in LENGTHS {
             let rows: Vec<usize> = (0..len).map(|_| (next() % n as u64) as usize).collect();
             let want: Vec<(usize, u32, u32)> = rows.iter().map(|&r| first_of(&l, &q, r, q.rest)).zip(&rows).map(|((ub, known), &r)| (r, ub.to_bits(), known.to_bits())).collect();
             let mut got = Vec::new();
             first_rows(&l, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
-            assert_eq!(want, got, "P = {P}, {len} rows");
+            assert_eq!(want, got, "P = {P}, {len} rows, two terms: {two}");
             #[cfg(target_arch = "x86_64")]
             for isa in kernels() {
                 got.clear();
                 assert!(x86::first_rows::<P>(isa, &l, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
-                assert_eq!(want, got, "P = {P}, {len} rows, {isa:?}");
+                assert_eq!(want, got, "P = {P}, {len} rows, {isa:?}, two terms: {two}");
             }
         }
     }
 
     /// Each kernel for the next level leaves exactly what the plain loop leaves, with the same bits.
-    fn next_level_matches<const P: usize>(seed: u64) {
+    fn next_level_matches<const P: usize>(seed: u64, two: bool) {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
         let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
-        let q = query_level(&mut next, 16 * P);
+        let q = query_level(&mut next, 16 * P, two);
         for len in LENGTHS {
             let alive: Vec<(f32, usize, f32)> = (0..len).map(|_| (0.0, (next() % n as u64) as usize, unit(&mut next) * 4.0 - 2.0)).collect();
-            let mut ubs: Vec<f32> = alive.iter().map(|&(_, r, known)| grow(&l, &q, r, known, dot(&codes[r * 16 * P..][..16 * P], &q.w)).0).collect();
+            let dots = |r: usize| (dot(&codes[r * 16 * P..][..16 * P], &q.w), if two { dot(&codes[r * 16 * P..][..16 * P], &q.fine) } else { 0 });
+            let mut ubs: Vec<f32> = alive.iter().map(|&(_, r, known)| grow(&l, &q, r, known, dots(r).0, dots(r).1).0).collect();
             ubs.sort_by(f32::total_cmp);
             let cut = ubs.get(len / 2).copied().unwrap_or(0.0);
             let bits = |a: &[(f32, usize, f32)]| a.iter().map(|&(u, r, k)| (u.to_bits(), r, k.to_bits())).collect::<Vec<_>>();
             let mut want = alive.clone();
-            next_level_with(&l, &q, cut, &mut want, |r| dot(&codes[r * 16 * P..][..16 * P], &q.w));
+            next_level_with(&l, &q, cut, &mut want, dots);
             let mut got = alive.clone();
             next_level(&l, &q, cut, &mut got);
-            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows");
+            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, two terms: {two}");
             #[cfg(target_arch = "x86_64")]
             for isa in kernels() {
                 let mut got = alive.clone();
                 assert!(x86::next_level::<P>(isa, &l, &q, cut, &mut got));
-                assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}");
+                assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}");
             }
         }
     }
 
     /// Each kernel ranks centres to the same bits as the plain formula, any number of centres.
-    fn rank_matches<const P: usize>(seed: u64) {
+    fn rank_matches<const P: usize>(seed: u64, _two: bool) {
         let mut next = rng(seed);
         for len in LENGTHS {
             let (codes, meta) = rows_of(&mut next, len, 16 * P);
@@ -1559,7 +1642,7 @@ mod tests {
     #[test]
     fn the_level_kernels_match_the_plain_loops() {
         macro_rules! each {
-            ($f:ident: $($p:literal)*) => { $($f::<$p>(0x2545_f491_4f6c_dd1d ^ $p);)* };
+            ($f:ident: $($p:literal)*) => { $($f::<$p>(0x2545_f491_4f6c_dd1d ^ $p, false); $f::<$p>(0x2545_f491_4f6c_dd1d ^ $p ^ 0x100, true);)* };
         }
         const _: () = assert!(FIRST_PIECES.len() == 12 && FIRST_PIECES[11] == 24);
         each!(first_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24);
@@ -1612,6 +1695,38 @@ mod tests {
                         assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {widths:?}, {isa:?}");
                     }
                 }
+            }
+        }
+    }
+
+    /// What `int8_weights` claims: every weight is within `half` of scale w + fine scale fine, so
+    /// for any codes <weights, code> is within half sum |code| of the two dot products; a level one
+    /// weight dominates gets the second set, and its rounding shrinks some 250-fold.
+    #[test]
+    fn int8_weights_bound_what_they_leave() {
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..400 {
+            let (n, dominated) = ([16, 32, 128, 144][case % 4], case % 3 == 0);
+            let size = f64::powi(2.0, (next() % 60) as i32 - 40);
+            let mut w: Vec<f64> = (0..n).map(|_| (unit(&mut next) as f64 * 2.0 - 1.0) * size).collect();
+            if dominated {
+                w[(next() % n as u64) as usize] = 500.0 * size * if next() % 2 == 0 { 1.0 } else { -1.0 };
+            }
+            let (coarse, scale, fine, fine_scale, half) = int8_weights(&w);
+            assert_eq!(fine.is_empty(), !dominated, "case {case}");
+            assert!(!coarse.contains(&i8::MIN) && !fine.contains(&i8::MIN));
+            let fine_of = |j: usize| fine.get(j).map_or(0.0, |&f| fine_scale as f64 * f as f64);
+            for (j, &x) in w.iter().enumerate() {
+                assert!((x - scale as f64 * coarse[j] as f64 - fine_of(j)).abs() <= half as f64, "case {case}, weight {j}");
+            }
+            if dominated {
+                assert!((half as f64) < scale as f64 / 2.0 / 200.0, "case {case}: {half} against a first grid of {scale}");
+            }
+            for _ in 0..20 {
+                let codes: Vec<i8> = (0..n).map(|_| code(&mut next)).collect();
+                let off: f64 = w.iter().zip(&codes).enumerate().map(|(j, (&x, &c))| (x - scale as f64 * coarse[j] as f64 - fine_of(j)) * c as f64).sum();
+                let l1: f64 = codes.iter().map(|&c| (c as f64).abs()).sum();
+                assert!(off.abs() <= half as f64 * l1, "case {case}");
             }
         }
     }

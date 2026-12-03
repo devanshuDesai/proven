@@ -196,19 +196,21 @@ unsafe fn numbers_of(meta: [*const [f32; 4]; 4]) -> [__m128; 4] {
 /// `first_level_c` four rows at a time, as the NEON kernel does it: a run's last few rows are done
 /// as its last four, the ones already reported left out; runs shorter than four go a row at a time.
 #[inline(always)]
-unsafe fn first_level_with<const P: usize, K: Dots<P>>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P);
-    let k = K::new(&q.w);
-    let (scale, half, norm, rest, cuts) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest), _mm_set1_ps(cut));
+unsafe fn first_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
+    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && TWO == !q.fine.is_empty());
+    let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
+    let (scale, fine_scale, half, norm, rest, cuts) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.fine_scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest), _mm_set1_ps(cut));
     for run in runs {
         assert!(run.start <= run.end && run.end <= l.meta.len());
         let mut r = run.start; // rows below r are done
         while r < run.end && run.len() >= 4 {
             let g = r.min(run.end - 4); // the four rows g..g + 4 are in the run
             // SAFETY (the caller's, and): rows g..g + 4 exist, 16 P bytes of codes and four floats each.
-            let dots = k.dots4(std::array::from_fn(|i| l.codes.as_ptr().add((g + i) * 16 * P)));
+            let rows: [*const i8; 4] = std::array::from_fn(|i| l.codes.as_ptr().add((g + i) * 16 * P));
+            let known = _mm_mul_ps(scale, _mm_cvtepi32_ps(k.dots4(rows)));
+            let known = if TWO { fma4(known, fine_scale, _mm_cvtepi32_ps(fine.dots4(rows))) } else { known };
             let [l1, err, rho, halves] = numbers4(l.meta.as_ptr().add(g));
-            let known = fma4(fma4(_mm_mul_ps(scale, _mm_cvtepi32_ps(dots)), half, l1), norm, err);
+            let known = fma4(fma4(known, half, l1), norm, err);
             let ub = _mm_sub_ps(fma4(known, rest, rho), halves);
             let pass = _mm_movemask_ps(_mm_cmpge_ps(ub, cuts));
             if pass != 0 {
@@ -232,12 +234,12 @@ unsafe fn first_level_with<const P: usize, K: Dots<P>>(l: &Level, runs: &[Range<
 
 #[target_feature(enable = "avx2")]
 unsafe fn first_level_avx2<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    first_level_with::<P, Avx2<P>>(l, runs, q, cut, keep)
+    if q.fine.is_empty() { first_level_with::<P, Avx2<P>, false>(l, runs, q, cut, keep) } else { first_level_with::<P, Avx2<P>, true>(l, runs, q, cut, keep) }
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
 unsafe fn first_level_vnni<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    first_level_with::<P, Vnni<P>>(l, runs, q, cut, keep)
+    if q.fine.is_empty() { first_level_with::<P, Vnni<P>, false>(l, runs, q, cut, keep) } else { first_level_with::<P, Vnni<P>, true>(l, runs, q, cut, keep) }
 }
 
 /// `first_level_c` on the kernel `isa` picks; false if it has none (the plain loop is left to do it).
@@ -258,17 +260,19 @@ pub(super) fn first_level<const P: usize>(isa: Isa, l: &Level, runs: &[Range<usi
 /// `super::first_rows` four rows at a time (the last group padded with its own last row), each
 /// group's numbers gathered and transposed, the arithmetic `first_level_with`'s.
 #[inline(always)]
-unsafe fn first_rows_with<const P: usize, K: Dots<P>>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && rows.iter().all(|&r| r < l.meta.len()));
-    let k = K::new(&q.w);
-    let (scale, half, norm, rest) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest));
+unsafe fn first_rows_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
+    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && rows.iter().all(|&r| r < l.meta.len()) && TWO == !q.fine.is_empty());
+    let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
+    let (scale, fine_scale, half, norm, rest) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.fine_scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest));
     for group in rows.chunks(4) {
         let m = group.len();
         let g: [usize; 4] = std::array::from_fn(|j| group[j.min(m - 1)]);
         // SAFETY (the caller's, and): each row is one of the level's (asserted): 16 P bytes of codes and four floats.
-        let dots = k.dots4(g.map(|r| l.codes.as_ptr().add(r * 16 * P)));
+        let codes = g.map(|r| l.codes.as_ptr().add(r * 16 * P));
+        let known = _mm_mul_ps(scale, _mm_cvtepi32_ps(k.dots4(codes)));
+        let known = if TWO { fma4(known, fine_scale, _mm_cvtepi32_ps(fine.dots4(codes))) } else { known };
         let [l1, err, rho, halves] = numbers_of(g.map(|r| l.meta.as_ptr().add(r)));
-        let known = fma4(fma4(_mm_mul_ps(scale, _mm_cvtepi32_ps(dots)), half, l1), norm, err);
+        let known = fma4(fma4(known, half, l1), norm, err);
         let ub = _mm_sub_ps(fma4(known, rest, rho), halves);
         let (mut u, mut kn) = ([0f32; 4], [0f32; 4]);
         _mm_storeu_ps(u.as_mut_ptr(), ub);
@@ -281,12 +285,12 @@ unsafe fn first_rows_with<const P: usize, K: Dots<P>>(l: &Level, rows: &[usize],
 
 #[target_feature(enable = "avx2")]
 unsafe fn first_rows_avx2<const P: usize>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
-    first_rows_with::<P, Avx2<P>>(l, rows, q, each)
+    if q.fine.is_empty() { first_rows_with::<P, Avx2<P>, false>(l, rows, q, each) } else { first_rows_with::<P, Avx2<P>, true>(l, rows, q, each) }
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
 unsafe fn first_rows_vnni<const P: usize>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
-    first_rows_with::<P, Vnni<P>>(l, rows, q, each)
+    if q.fine.is_empty() { first_rows_with::<P, Vnni<P>, false>(l, rows, q, each) } else { first_rows_with::<P, Vnni<P>, true>(l, rows, q, each) }
 }
 
 /// `super::first_rows` on the kernel `isa` picks; false if it has none.
@@ -350,20 +354,24 @@ pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32,
 /// `next_level_with`, the survivors' dot products four at a time (the last group padded with
 /// its own last row) and each survivor then grown by `grow` as the plain loop grows it.
 #[inline(always)]
-unsafe fn next_level_with<const P: usize, K: Dots<P>>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P);
-    let k = K::new(&q.w);
+unsafe fn next_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
+    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && TWO == !q.fine.is_empty());
+    let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
     let (n, mut kept, mut i) = (alive.len(), 0, 0);
     while i < n {
         let m = (n - i).min(4);
         let group: [(f32, usize, f32); 4] = std::array::from_fn(|j| alive[i + j.min(m - 1)]);
         assert!(group.iter().all(|a| a.1 < l.meta.len()));
         // SAFETY: each row is one of the level's (asserted): 16 P bytes of codes.
-        let mut dots = [0i32; 4];
-        _mm_storeu_si128(dots.as_mut_ptr().cast(), k.dots4(group.map(|a| l.codes.as_ptr().add(a.1 * 16 * P))));
+        let codes = group.map(|a| l.codes.as_ptr().add(a.1 * 16 * P));
+        let (mut dots, mut fines) = ([0i32; 4], [0i32; 4]);
+        _mm_storeu_si128(dots.as_mut_ptr().cast(), k.dots4(codes));
+        if TWO {
+            _mm_storeu_si128(fines.as_mut_ptr().cast(), fine.dots4(codes));
+        }
         for j in 0..m {
             let (_, r, known) = group[j];
-            let (ub, known) = grow(l, q, r, known, dots[j]);
+            let (ub, known) = grow(l, q, r, known, dots[j], fines[j]);
             alive[kept] = (ub, r, known); // (kept <= i + j: no survivor not yet read is written over)
             kept += (ub >= cut) as usize;
         }
@@ -374,12 +382,12 @@ unsafe fn next_level_with<const P: usize, K: Dots<P>>(l: &Level, q: &QLevel, cut
 
 #[target_feature(enable = "avx2")]
 unsafe fn next_level_avx2<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    next_level_with::<P, Avx2<P>>(l, q, cut, alive)
+    if q.fine.is_empty() { next_level_with::<P, Avx2<P>, false>(l, q, cut, alive) } else { next_level_with::<P, Avx2<P>, true>(l, q, cut, alive) }
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
 unsafe fn next_level_vnni<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    next_level_with::<P, Vnni<P>>(l, q, cut, alive)
+    if q.fine.is_empty() { next_level_with::<P, Vnni<P>, false>(l, q, cut, alive) } else { next_level_with::<P, Vnni<P>, true>(l, q, cut, alive) }
 }
 
 /// `next_level` for a level of 16 P coordinates on the kernel `isa` picks; false if it has none.

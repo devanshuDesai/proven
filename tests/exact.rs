@@ -483,3 +483,58 @@ fn rows_read_through_rows_build_the_same_segment() {
     // Rows that are not the ones named.
     assert!(proven::build_rows(&wide, &ids[1..], &BuildOptions::default(), |len| Ok(vec![0u8; len])).is_err());
 }
+
+/// Rows whose first principal component dominates, as Cohere's embeddings do at 10M rows: its
+/// spread is seven times the next one's, around a common centre (so cosine sees it too).
+fn dominated(n: usize, d: usize, seed: u64) -> Vec<f32> {
+    let mut r = Rng(seed);
+    let lead: Vec<f32> = (0..d).map(|_| r.next()).collect();
+    let size = lead.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let centre: Vec<f32> = (0..d).map(|_| 3.0 + r.next()).collect();
+    let mut rows = Vec::with_capacity(n * d);
+    for _ in 0..n {
+        let g = 7.0 * r.next() / size;
+        rows.extend((0..d).map(|j| centre[j] + g * lead[j] + r.next() / (1.0 + j as f32 * 0.1)));
+    }
+    rows
+}
+
+/// On such rows one set of int8 weights spends its grid on the leading coordinate and rounds the
+/// others coarsely, so the first level's rounding outweighs most of what the deeper levels can
+/// settle (read so, 71% of the rows the first level kept here went through every level). Read
+/// with two sets, the search is as exact as before and the deeper levels dismiss most of those
+/// rows (22% go through).
+#[test]
+fn a_dominant_component_leaves_the_deeper_levels_work() {
+    for metric in [Metric::Cosine, Metric::L2] {
+        let (n, d) = (8000, 128);
+        let all = dominated(n + 30, d, 5);
+        let (rows, queries) = all.split_at(n * d);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        (o.metric, o.levels, o.sketch) = (metric, vec![32, 32, 64], Some(0));
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        let seg = segment(&words);
+        let mut scratch = Scratch::default();
+        for q in queries.chunks_exact(d) {
+            let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, metric), id)).collect();
+            truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for (probes, tail) in [(0, 1.0), (seg.lists() / 4, 1.0), (seg.lists() / 4, 0.5)] {
+                let hits = seg.search_with(q, 10, probes, Tolerance::default(), None, tail, &mut scratch);
+                let mut scored: Vec<(f64, u64)> = Vec::new();
+                for h in &hits {
+                    let true_d = dist2(q, &rows[h.id as usize * d..][..d], metric);
+                    assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} ({metric:?}, probes {probes}, tail {tail})", h.lower, h.upper);
+                    scored.push((true_d, h.id));
+                }
+                if probes == 0 {
+                    scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    scored.truncate(10);
+                    assert_eq!(scored, truth[..10], "top 10 after scoring ({metric:?})");
+                }
+            }
+        }
+        let (outlasted, finished) = (scratch.outlasted, scratch.finished);
+        assert!(finished * 3 < outlasted, "{finished} of the {outlasted} rows that outlasted the first level went through every level ({metric:?})");
+    }
+}
