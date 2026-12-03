@@ -412,3 +412,34 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
         assert_eq!(scratch.passed > 0, sketch_kernel(), "the guessing searches read sketches");
     }
 }
+
+/// A build whose host sets its cancel flag stops with an `Interrupted` error, before or after it
+/// has asked for its buffer; one whose flag stays clear builds as usual.
+#[test]
+fn a_cancelled_build_stops() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (n, d) = (5000, 32);
+    let rows = data(n, d, 7, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let mut o = BuildOptions::default();
+    let flag = Arc::new(AtomicBool::new(true));
+    o.cancel = Some(flag.clone());
+    let err = build(&rows, d, &ids, &o).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    // Set while the buffer is made: the build stops after it, and drops it.
+    let made = std::cell::Cell::new(false);
+    let err = proven::build_to(&rows, d, &ids, &o, |len| {
+        made.set(true);
+        Ok(vec![0u8; len])
+    });
+    assert!(!made.get() && err.is_err());
+    flag.store(false, Ordering::Relaxed);
+    let err = proven::build_to(&rows, d, &ids, &o, |len| {
+        flag.store(true, Ordering::Relaxed);
+        Ok(vec![0u8; len])
+    });
+    assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    flag.store(false, Ordering::Relaxed);
+    assert!(build(&rows, d, &ids, &o).is_ok());
+}
