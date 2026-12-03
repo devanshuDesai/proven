@@ -712,7 +712,14 @@ fn prefetch(l: &Level, r: usize) {
         }
         std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) m, options(nostack, preserves_flags, readonly));
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let w = l.hi - l.lo;
+        let (c, m) = (l.codes[r * w..][..w].as_ptr(), &l.meta[r]);
+        (0..w).step_by(64).for_each(|o| x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(c.wrapping_add(o).cast()));
+        x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>((m as *const [f32; 4]).cast());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = (l, r);
 }
 
@@ -739,7 +746,12 @@ fn prefetch_span<T>(span: &[T]) {
             at = at.add(64);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let at = span.as_ptr().cast::<u8>();
+        (0..size_of_val(span)).step_by(64).for_each(|o| x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T1 }>(at.wrapping_add(o)));
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = span;
 }
 

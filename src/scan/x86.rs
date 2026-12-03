@@ -429,3 +429,10 @@ pub(super) fn sketch_sweep(isa: Isa, s: &Sketch, list: usize, rows: Range<usize>
     }
     true
 }
+
+/// Asks for a cache line into the first-level cache (`T0`) or the second (`T1`).
+#[inline(always)]
+pub(super) fn prefetch<const HINT: i32>(at: *const u8) {
+    // SAFETY: a prefetch only hints; it reads nothing and cannot fault.
+    unsafe { _mm_prefetch::<HINT>(at.cast()) }
+}
