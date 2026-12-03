@@ -4,7 +4,7 @@
 //! With the `pages` feature, `--pages FILE` writes the segment's 8 KiB pages each query of the
 //! first pass read, a line a query: probes, query number, pages.
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1]
+//! Usage: provenlab <dataset dir> [--k 10] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--save FILE]
 
 use memmap2::Mmap;
 use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
@@ -68,6 +68,9 @@ fn main() {
     assert!(bytes.as_ptr() as usize % 8 == 0, "the segment's bytes are not 8-aligned");
     let seg = Segment::from_bytes(&bytes).unwrap();
     println!("built n={n} d={d} lists={} bytes_per_row={:.0} build_s={build_s:.1}", seg.lists(), bytes.len() as f64 / n as f64);
+    if let Some(i) = args.iter().position(|a| a == "--save") {
+        std::fs::write(&args[i + 1], &bytes).unwrap(); // for seglab (with --trailer 0)
+    }
 
     let mut scratch = Scratch::default();
     {
