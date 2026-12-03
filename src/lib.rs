@@ -16,7 +16,7 @@ mod build;
 mod fold;
 mod scan;
 
-pub use build::{build, build_to, BuildOptions};
+pub use build::{build, build_rows, build_to, BuildOptions, Rows};
 pub use fold::{Fold, Source};
 pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tolerance};
 #[cfg(feature = "pages")]

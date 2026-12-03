@@ -107,11 +107,51 @@ fn default_levels(dp: usize) -> Vec<usize> {
     levels
 }
 
-/// Rows `rows` of `vectors` as f64, scaled to unit length for cosine, minus `mean` if given.
-fn block(vectors: &[f32], d: usize, rows: std::ops::Range<usize>, metric: Metric, mean: Option<&[f32]>, out: &mut Vec<f64>) {
+/// The rows a build reads, one at a time: a slice of floats (`build`), or the host's own storage
+/// (16-bit floats in a file, say, or rows extended by a coordinate as they are read), so it need
+/// not hold every row as f32 at once. A build reads each row several times, from several threads
+/// (one at a time each), and must be given the same floats each time.
+pub trait Rows: Sync {
+    /// The number of rows.
+    fn len(&self) -> usize;
+    /// Whether there are none.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The floats in a row.
+    fn dim(&self) -> usize;
+    /// Row `r` (below `len()`) into `out`, which holds `dim()` floats.
+    fn row(&self, r: usize, out: &mut [f32]);
+}
+
+/// Rows of `d` floats, row-major, in a slice.
+struct Slice<'a> {
+    vectors: &'a [f32],
+    d: usize,
+}
+
+impl Rows for Slice<'_> {
+    fn len(&self) -> usize {
+        self.vectors.len() / self.d
+    }
+    fn dim(&self) -> usize {
+        self.d
+    }
+    fn row(&self, r: usize, out: &mut [f32]) {
+        out.copy_from_slice(&self.vectors[r * self.d..][..self.d]);
+    }
+}
+
+/// `rows` of `x` as f64, scaled to unit length for cosine, minus `mean` if given; an error if one
+/// is not finite. `v` holds a row as it is read.
+fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut Vec<f64>) -> io::Result<()> {
     out.clear();
     for r in rows {
-        let v = &vectors[r * d..][..d];
+        x.row(r, v);
+        if v.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("vectors must be finite".into()));
+        }
+        let v = &*v;
         let scale = match metric {
             Metric::L2 => 1.0,
             Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
@@ -121,6 +161,7 @@ fn block(vectors: &[f32], d: usize, rows: std::ops::Range<usize>, metric: Metric
             None => out.extend(v.iter().map(|&x| x as f64 * scale)),
         }
     }
+    Ok(())
 }
 
 /// `x` (rows x d, row-major) times the transpose of `b` (k x d, row-major), into `out` (rows x k).
@@ -477,8 +518,16 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     if d == 0 || n == 0 || vectors.len() != n * d {
         return Err(invalid(format!("{} floats are not {n} rows of {d}", vectors.len())));
     }
-    if vectors.iter().any(|v| !v.is_finite()) {
-        return Err(invalid("vectors must be finite".into()));
+    build_rows(&Slice { vectors, d }, ids, o, make)
+}
+
+/// `build_to`, over rows read through `Rows` (row i is named `ids[i]`): the same segment, byte for
+/// byte, as `build_to` makes of the same floats in a slice. Rows that are not all finite are
+/// refused (as soon as one is read, before `make` is called).
+pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &BuildOptions, make: impl FnOnce(usize) -> io::Result<B>) -> io::Result<B> {
+    let (n, d) = (ids.len(), input.dim());
+    if d == 0 || n == 0 || input.len() != n {
+        return Err(invalid(format!("{} rows of {d} floats are not the {n} rows named", input.len())));
     }
     let full = d.div_ceil(16) * 16;
     let mut levels = if o.levels.is_empty() { default_levels(full) } else { o.levels.clone() };
@@ -490,10 +539,11 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
 
     // The mean, then the covariance of a strided sample, in f64.
     let mut buf = Vec::with_capacity(BLOCK * d);
+    let mut v = vec![0f32; d];
     let mut mean64 = vec![0f64; d];
     for s in (0..n).step_by(BLOCK) {
         check(cancel)?;
-        block(vectors, d, s..(s + BLOCK).min(n), o.metric, None, &mut buf);
+        block(input, s..(s + BLOCK).min(n), o.metric, None, &mut v, &mut buf)?;
         for row in buf.chunks_exact(d) {
             mean64.iter_mut().zip(row).for_each(|(m, v)| *m += v);
         }
@@ -504,12 +554,7 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     let mut cov = Mat::<f64>::zeros(d, d);
     for chunk in sampled.chunks(BLOCK) {
         check(cancel)?;
-        buf.clear();
-        let mut one = Vec::new();
-        for &r in chunk {
-            block(vectors, d, r..r + 1, o.metric, Some(&mean), &mut one);
-            buf.extend_from_slice(&one);
-        }
+        block(input, chunk.iter().copied(), o.metric, Some(&mean), &mut v, &mut buf)?;
         let a = MatRef::from_row_major_slice(&buf, chunk.len(), d);
         matmul(cov.as_mut(), Accum::Add, a.transpose(), a, 1.0 / sampled.len() as f64, Par::rayon(0));
     }
@@ -567,7 +612,7 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     for s in (0..n).step_by(BLOCK) {
         check(cancel)?;
         let rows = s..(s + BLOCK).min(n);
-        block(vectors, d, rows.clone(), o.metric, Some(&mean), &mut buf);
+        block(input, rows.clone(), o.metric, Some(&mean), &mut v, &mut buf)?;
         let y = &mut rot[..rows.len() * dp];
         times_transposed_f64(&buf, &basis64, d, y);
         for (r, row) in rows.zip(y.chunks_exact(dp)) {
@@ -638,7 +683,7 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     for s in (0..n).step_by(BLOCK) {
         check(cancel)?;
         let rows = s..(s + BLOCK).min(n);
-        block(vectors, d, rows.clone(), o.metric, Some(&mean), &mut buf);
+        block(input, rows.clone(), o.metric, Some(&mean), &mut v, &mut buf)?;
         let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
         bmax = norms.iter().fold(bmax, |m, n2| m.max(n2.sqrt()));
         let y = &mut rot[..rows.len() * dp];

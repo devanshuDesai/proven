@@ -443,3 +443,43 @@ fn a_cancelled_build_stops() {
     flag.store(false, Ordering::Relaxed);
     assert!(build(&rows, d, &ids, &o).is_ok());
 }
+
+/// Rows kept some other way (here as f64, which holds each float exactly), read through `Rows`.
+struct Wide {
+    rows: Vec<f64>,
+    d: usize,
+}
+
+impl proven::Rows for Wide {
+    fn len(&self) -> usize {
+        self.rows.len() / self.d
+    }
+    fn dim(&self) -> usize {
+        self.d
+    }
+    fn row(&self, r: usize, out: &mut [f32]) {
+        out.iter_mut().zip(&self.rows[r * self.d..][..self.d]).for_each(|(o, &v)| *o = v as f32);
+    }
+}
+
+#[test]
+fn rows_read_through_rows_build_the_same_segment() {
+    let (n, d) = (9000, 40);
+    let rows = data(n, d, 11, 3.0);
+    let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 1).collect();
+    let wide = Wide { rows: rows.iter().map(|&v| v as f64).collect(), d };
+    for metric in [Metric::L2, Metric::Cosine] {
+        let mut o = BuildOptions::default();
+        o.metric = metric;
+        let slice = build(&rows, d, &ids, &o).unwrap();
+        let read = proven::build_rows(&wide, &ids, &o, |len| Ok(vec![0u8; len])).unwrap();
+        assert!(slice == read, "{metric:?}: the segments differ");
+    }
+    // A row that is not finite is refused, and the buffer never made.
+    let mut bad = Wide { rows: wide.rows.clone(), d };
+    bad.rows[5 * d + 3] = f64::NAN;
+    let err = proven::build_rows(&bad, &ids, &BuildOptions::default(), |_| -> std::io::Result<Vec<u8>> { panic!("made a buffer") }).unwrap_err();
+    assert!(err.to_string().contains("finite"), "{err}");
+    // Rows that are not the ones named.
+    assert!(proven::build_rows(&wide, &ids[1..], &BuildOptions::default(), |len| Ok(vec![0u8; len])).is_err());
+}
