@@ -405,20 +405,34 @@ fn sum_error(depth: usize) -> f64 {
 fn dot_f32(b: &[f32], a: &[f32]) -> f32 {
     let mut s = [0f32; 16];
     let (cb, ca) = (b.chunks_exact(16), a.chunks_exact(16));
-    let tail: f32 = cb.remainder().iter().zip(ca.remainder()).map(|(&b, &a)| b * a).sum();
+    let (rb, ra) = (cb.remainder(), ca.remainder());
     for (b, a) in cb.zip(ca) {
         for i in 0..16 {
             s[i] = fma(s[i], b[i], a[i]);
         }
     }
+    finish_dot(&s, rb, ra)
+}
+
+/// The end of `dot_f32`: its sixteen running sums added up in order, plus the products past the
+/// last sixteen (`b` and `a` are those).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline(always)]
+fn finish_dot(s: &[f32; 16], b: &[f32], a: &[f32]) -> f32 {
+    let tail: f32 = b.iter().zip(a).map(|(&b, &a)| b * a).sum();
     s.iter().sum::<f32>() + tail
 }
 
 /// A = basis a in f32, each coordinate in sixteen running sums; the rounding this leaves in A is
 /// `rotation_error`. Where written by hand, four rows go at a time so each piece of `a` is loaded
 /// once for the four: loads, not multiplications, are what a matrix-vector product waits for.
+/// (On x86 with AVX2 or AVX-512, the same sums in the same order: the same A, bit for bit.)
 fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
     let d = a.len();
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = x86::rotate(x86::isa(), basis, a) {
+        return out;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::*;
@@ -1456,4 +1470,19 @@ mod tests {
         each!(rank_matches: 1 2 3 4 5 6 7 8);
     }
 
+    /// The hand-written rotation gives the plain one's bits: the same sums in the same order.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_rotation_kernel_matches_the_plain_one() {
+        let mut next = rng(0x853c_49e6_748f_ea9b);
+        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (768, 768)] {
+            let basis: Vec<f32> = (0..dp * d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
+            let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
+            let want: Vec<u64> = basis.chunks_exact(d).map(|row| (dot_f32(row, &a) as f64).to_bits()).collect();
+            assert_eq!(want, rotate(&basis, &a).iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}");
+            for isa in kernels() {
+                assert_eq!(want, x86::rotate(isa, &basis, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
+            }
+        }
+    }
 }

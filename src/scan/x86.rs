@@ -59,6 +59,15 @@ unsafe fn fma8(a: __m256, b: __m256, c: __m256) -> __m256 {
     return _mm256_add_ps(a, _mm256_mul_ps(b, c));
 }
 
+/// a + b c on sixteen lanes, rounded as `fma` rounds it in this build.
+#[inline(always)]
+unsafe fn fma16(a: __m512, b: __m512, c: __m512) -> __m512 {
+    #[cfg(target_feature = "fma")]
+    return _mm512_fmadd_ps(b, c, a);
+    #[cfg(not(target_feature = "fma"))]
+    return _mm512_add_ps(a, _mm512_mul_ps(b, c));
+}
+
 /// A query's int8 weights (16 P of them, none -128) made ready for one kind of kernel, and
 /// <w, row> for four rows of 16 P bytes at once.
 trait Dots<const P: usize> {
@@ -435,4 +444,75 @@ pub(super) fn sketch_sweep(isa: Isa, s: &Sketch, list: usize, rows: Range<usize>
 pub(super) fn prefetch<const HINT: i32>(at: *const u8) {
     // SAFETY: a prefetch only hints; it reads nothing and cannot fault.
     unsafe { _mm_prefetch::<HINT>(at.cast()) }
+}
+
+/// A = basis a as `rotate` defines it (each coordinate the f32 sum of its sixteen running sums, in
+/// order), four rows at a time so each piece of `a` is loaded once for the four and four sums are
+/// in flight: each row's sixteen running sums are one 512-bit register, lane for lane the plain
+/// loop's, and are added up as it adds them.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn rotate_avx512(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    for block in basis.chunks_exact(4 * d) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [_mm512_setzero_ps(); 4];
+        let mut j = 0;
+        // SAFETY: every load is of 16 floats starting at most d - 16 in `a` or a d-long row of the block.
+        while j + 16 <= d {
+            let av = _mm512_loadu_ps(q.add(j));
+            for (r, s) in s.iter_mut().enumerate() {
+                *s = fma16(*s, _mm512_loadu_ps(p.add(r * d + j)), av);
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm512_storeu_ps(lanes.as_mut_ptr(), *s);
+            out.push(super::finish_dot(&lanes, &block[r * d + j..(r + 1) * d], &a[j..]) as f64);
+        }
+    }
+}
+
+/// `rotate_avx512` with a row's sixteen running sums in two 256-bit registers.
+#[target_feature(enable = "avx2")]
+unsafe fn rotate_avx2(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    for block in basis.chunks_exact(4 * d) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [[_mm256_setzero_ps(); 2]; 4];
+        let mut j = 0;
+        // SAFETY: every load is of 8 floats starting at most d - 8 in `a` or a d-long row of the block.
+        while j + 16 <= d {
+            let av = [_mm256_loadu_ps(q.add(j)), _mm256_loadu_ps(q.add(j + 8))];
+            for (r, s) in s.iter_mut().enumerate() {
+                for h in 0..2 {
+                    s[h] = fma8(s[h], _mm256_loadu_ps(p.add(r * d + j + 8 * h)), av[h]);
+                }
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), s[0]);
+            _mm256_storeu_ps(lanes.as_mut_ptr().add(8), s[1]);
+            out.push(super::finish_dot(&lanes, &block[r * d + j..(r + 1) * d], &a[j..]) as f64);
+        }
+    }
+}
+
+/// `rotate` on the kernel `isa` picks, if it has one; `None` otherwise.
+pub(super) fn rotate(isa: Isa, basis: &[f32], a: &[f32]) -> Option<Vec<f64>> {
+    assert!(isa <= self::isa());
+    if isa < Isa::Avx2 || a.is_empty() || basis.len() % (4 * a.len()) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(basis.len() / a.len());
+    // SAFETY: the machine has what the kernel is compiled for (asserted; `Vnni` implies AVX-512F).
+    unsafe {
+        match isa {
+            Isa::Vnni => rotate_avx512(basis, a, &mut out),
+            _ => rotate_avx2(basis, a, &mut out),
+        }
+    }
+    Some(out)
 }
