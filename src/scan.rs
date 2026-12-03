@@ -26,6 +26,9 @@ use crate::{Sketch, Level, Metric, Segment};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 /// A row the search could not rule out, with bounds on its true squared distance (for `Cosine`,
 /// between the unit-length vectors: 2 - 2 cos).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -554,6 +557,10 @@ fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if x86::rank::<P>(x86::isa(), cent, w, scale, out) {
+        return;
+    }
     for (i, o) in out.iter_mut().enumerate().skip(done) {
         *o = scale * dot(&cent.codes[i * 16 * P..][..16 * P], w) as f32 - cent.meta[i][3];
     }
@@ -591,6 +598,10 @@ fn first_of(l: &Level, q: &QLevel, r: usize, rest: f32) -> (f32, f32) {
 #[inline(always)]
 fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
     assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P);
+    #[cfg(target_arch = "x86_64")]
+    if x86::first_level::<P>(x86::isa(), l, runs, q, cut, keep) {
+        return;
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
     // SAFETY: the weights hold 16 P bytes.
     let (w, scale, half, norm, rest, cuts) = unsafe {
@@ -655,13 +666,19 @@ fn next_level_with(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize,
     let mut kept = 0;
     for i in 0..alive.len() {
         let (_, r, known) = alive[i];
-        let [l1, err, rho, half] = l.meta[r];
-        let known = fma(fma(fma(known, q.scale, dot_of(r) as f32), q.half, l1), q.norm, err);
-        let ub = fma(known, q.rest, rho) - half;
+        let (ub, known) = grow(l, q, r, known, dot_of(r));
         alive[kept] = (ub, r, known);
         kept += (ub >= cut) as usize; // no branch to mispredict
     }
     alive.truncate(kept);
+}
+
+/// A row's (ub, known) once this level is read, from what was known before and its dot product.
+#[inline(always)]
+fn grow(l: &Level, q: &QLevel, r: usize, known: f32, dot: i32) -> (f32, f32) {
+    let [l1, err, rho, half] = l.meta[r];
+    let known = fma(fma(fma(known, q.scale, dot as f32), q.half, l1), q.norm, err);
+    (fma(known, q.rest, rho) - half, known)
 }
 
 /// `next_level_with` for a width (16 P) known at compile time, the query's weights in registers.
@@ -696,6 +713,18 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
             ($($pieces:literal)*) => {
                 match w / 16 {
                     $($pieces => return next_level_c::<$pieces>(l, q, cut, alive),)*
+                    _ => {}
+                }
+            };
+        }
+        pick!(1 2 3 4 5 6 7 8 10 12 16 24 32);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! pick {
+            ($($pieces:literal)*) => {
+                match w / 16 {
+                    $($pieces => if x86::next_level::<$pieces>(x86::isa(), l, q, cut, alive) { return },)*
                     _ => {}
                 }
             };
@@ -1293,4 +1322,157 @@ mod tests {
         }
         assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen}");
     }
+
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut x = seed;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        }
+    }
+
+    /// A code: often one of the extremes or zero (and now and then -128, which no build makes but
+    /// which the kernels still multiply exactly).
+    fn code(next: &mut impl FnMut() -> u64) -> i8 {
+        match next() % 9 {
+            0 => 127,
+            1 => -127,
+            2 => 0,
+            3 if next() % 4 == 0 => -128,
+            _ => (next() % 255) as i8 as i16 as i8,
+        }
+    }
+
+    /// A weight: as a code, but never -128 (a query's are rounded from at most 127 in size).
+    fn weight(next: &mut impl FnMut() -> u64) -> i8 {
+        match next() % 8 {
+            0 => 127,
+            1 => -127,
+            2 => 0,
+            _ => ((next() % 255) as i32 - 127) as i8,
+        }
+    }
+
+    /// A float in [0, 1) with a full mantissa, so that rounding twice and once differ.
+    fn unit(next: &mut impl FnMut() -> u64) -> f32 {
+        (next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Rows of 16 P random codes, and numbers that make their bounds land near each other.
+    fn rows_of(next: &mut impl FnMut() -> u64, n: usize, w: usize) -> (Vec<i8>, Vec<[f32; 4]>) {
+        let codes: Vec<i8> = (0..n * w).map(|_| code(next)).collect();
+        let meta = codes.chunks_exact(w).map(|c| [c.iter().map(|&x| (x as i32).abs()).sum::<i32>() as f32, unit(next), unit(next) * 3.0, unit(next) * 0.1]).collect();
+        (codes, meta)
+    }
+
+    fn query_level(next: &mut impl FnMut() -> u64, w: usize) -> QLevel {
+        let scale = 1e-4 + unit(next) * 1e-3;
+        QLevel { w: (0..w).map(|_| weight(next)).collect(), scale, half: (scale / 2.0).next_up(), norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
+    }
+
+    /// The machine's hand-written kernels, each on its own.
+    #[cfg(target_arch = "x86_64")]
+    fn kernels() -> Vec<x86::Isa> {
+        [x86::Isa::Avx2, x86::Isa::Vnni].into_iter().filter(|&i| i <= x86::isa()).collect()
+    }
+
+    const LENGTHS: [usize; 7] = [0, 1, 3, 4, 5, 17, 64];
+
+    /// Each kernel for the first level keeps exactly the rows `first_of` keeps, with the same bits.
+    fn first_level_matches<const P: usize>(seed: u64) {
+        let mut next = rng(seed);
+        let n = LENGTHS.iter().map(|l| l + 2).sum::<usize>();
+        let (codes, meta) = rows_of(&mut next, n, 16 * P);
+        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let q = query_level(&mut next, 16 * P);
+        let mut runs = Vec::new();
+        LENGTHS.iter().fold(1, |at, &len| {
+            runs.push(at..at + len);
+            at + len + 2
+        });
+        let mut ubs: Vec<f32> = (0..n).map(|r| first_of(&l, &q, r, q.rest).0).collect();
+        ubs.sort_by(f32::total_cmp);
+        let cut = ubs[n / 2];
+        let mut want = Vec::new();
+        for r in runs.iter().flat_map(|run| run.clone()) {
+            let (ub, known) = first_of(&l, &q, r, q.rest);
+            if ub >= cut {
+                want.push((r, ub.to_bits(), known.to_bits()));
+            }
+        }
+        assert!(want.len() > 10 && want.len() < 100, "the cut should split the rows: {}", want.len());
+        let mut got = Vec::new();
+        first_level_c::<P>(&l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+        assert_eq!(want, got, "P = {P}");
+        #[cfg(target_arch = "x86_64")]
+        for isa in kernels() {
+            got.clear();
+            assert!(x86::first_level::<P>(isa, &l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+            assert_eq!(want, got, "P = {P}, {isa:?}");
+        }
+    }
+
+    /// Each kernel for the next level leaves exactly what the plain loop leaves, with the same bits.
+    fn next_level_matches<const P: usize>(seed: u64) {
+        let mut next = rng(seed);
+        let n = 100;
+        let (codes, meta) = rows_of(&mut next, n, 16 * P);
+        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let q = query_level(&mut next, 16 * P);
+        for len in LENGTHS {
+            let alive: Vec<(f32, usize, f32)> = (0..len).map(|_| (0.0, (next() % n as u64) as usize, unit(&mut next) * 4.0 - 2.0)).collect();
+            let mut ubs: Vec<f32> = alive.iter().map(|&(_, r, known)| grow(&l, &q, r, known, dot(&codes[r * 16 * P..][..16 * P], &q.w)).0).collect();
+            ubs.sort_by(f32::total_cmp);
+            let cut = ubs.get(len / 2).copied().unwrap_or(0.0);
+            let bits = |a: &[(f32, usize, f32)]| a.iter().map(|&(u, r, k)| (u.to_bits(), r, k.to_bits())).collect::<Vec<_>>();
+            let mut want = alive.clone();
+            next_level_with(&l, &q, cut, &mut want, |r| dot(&codes[r * 16 * P..][..16 * P], &q.w));
+            let mut got = alive.clone();
+            next_level(&l, &q, cut, &mut got);
+            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                let mut got = alive.clone();
+                assert!(x86::next_level::<P>(isa, &l, &q, cut, &mut got));
+                assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}");
+            }
+        }
+    }
+
+    /// Each kernel ranks centres to the same bits as the plain formula, any number of centres.
+    fn rank_matches<const P: usize>(seed: u64) {
+        let mut next = rng(seed);
+        for len in LENGTHS {
+            let (codes, meta) = rows_of(&mut next, len, 16 * P);
+            let cent = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+            let (w, scale): (Vec<i8>, f32) = ((0..16 * P).map(|_| weight(&mut next)).collect(), unit(&mut next) * 1e-2);
+            let want: Vec<u32> = (0..len).map(|i| (scale * dot(&codes[i * 16 * P..][..16 * P], &w) as f32 - meta[i][3]).to_bits()).collect();
+            let mut out = vec![0f32; len];
+            rank_c::<P>(&cent, &w, scale, &mut out);
+            assert_eq!(want, out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "P = {P}, {len} centres");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                let mut out = vec![f32::NAN; len];
+                if x86::rank::<P>(isa, &cent, &w, scale, &mut out) {
+                    assert_eq!(want, out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "P = {P}, {len} centres, {isa:?}");
+                } else {
+                    assert!(len < 4, "a kernel for {len} centres");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_level_kernels_match_the_plain_loops() {
+        macro_rules! each {
+            ($f:ident: $($p:literal)*) => { $($f::<$p>(0x2545_f491_4f6c_dd1d ^ $p);)* };
+        }
+        const _: () = assert!(FIRST_PIECES.len() == 12 && FIRST_PIECES[11] == 24);
+        each!(first_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24);
+        each!(next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32);
+        each!(rank_matches: 1 2 3 4 5 6 7 8);
+    }
+
 }
