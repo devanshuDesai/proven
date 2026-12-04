@@ -200,10 +200,19 @@ const PAST_LEAST: f64 = 50.0;
 /// t with 1.5 degrees of freedom in 32 dimensions, recall at k = 10 fell from 0.995 to 0.950 at
 /// 128 lists (and from 0.96 to 0.82 at k = 1 for queries three times as far out, falling as
 /// lists were added); on 200,000 rows in clusters of very different sizes, from 0.933 to 0.903 at
-/// 512 lists. So once `PAST_LEAST` rows have been read past their sketches and more than
-/// `PAST_FINISHED` of them went past every level, a search reads every row its sketches let
-/// through. On Cohere's 1M rows no search comes near it: at 16 to 1,024 lists the median share
-/// that went that far is 6% to 12%, and the most a third.
+/// 512 lists. So once more than `PAST_FINISHED` of the rows read past their sketches went past
+/// every level, a search reads every row its sketches let through (`past_unranked`). That is
+/// judged on no fewer rows than a round may let through whatever its share (`PAST_LEAST` per row
+/// asked for): before then nothing is left out anyway, and the first rows, met while the bar is
+/// still loose, go past every level far more often than the rest. On Cohere's 10M rows (1,000
+/// queries, 16 to 2,048 lists) the most that ever went that far, judged from 50 rows on, is 45%
+/// at k = 10, 46% at k = 40 and 65% at k = 100, where 29 queries in 1,000 gave up the share
+/// though their levels set apart most of the rows, and together read up to 39% more rows past
+/// their sketches (the same results but for one query at 64 lists); judged from `PAST_LEAST` per
+/// row asked for on, it is 10%, 28%, 28% and 29% at k = 1, 10, 40 and 100. On Cohere's 1M rows
+/// no search comes near it: at 16 to 1,024 lists the median share that went that far is 6% to
+/// 12%, and the most a third. On the sets it guards the share stays above half well past that
+/// many rows, and they find the same neighbours as when it was judged from 50.
 const PAST_FINISHED: f64 = 0.5;
 /// The share is per row asked for, but a search asked for fewer than `PAST_ASKED` rows reads as
 /// many as one asked for that many: the sketch ranks a search's nearest row no better than its
@@ -211,6 +220,13 @@ const PAST_FINISHED: f64 = 0.5;
 /// 200,000 rows in 40 tight clusters, where `PAST_FINISHED` does not come into it.)
 const PAST_ASKED: usize = 10;
 const SKETCH_SPREAD: f64 = 0.25;
+
+/// Whether the levels set apart too few of the rows read past their sketches (`read`, of which
+/// `finished` went past every level) for what the sketch allows them to choose which are read:
+/// more than `PAST_FINISHED` went that far, of at least `least` (see there).
+fn past_unranked(read: usize, finished: usize, least: f64) -> bool {
+    read as f64 >= least && finished as f64 > PAST_FINISHED * read as f64
+}
 
 /// Rows added to a segment after it was built: encoded with the segment's own basis and steps
 /// (`Segment::encode`), filed under its lists, and laid out as the segment lays out its own, so
@@ -1428,8 +1444,9 @@ impl Segment<'_> {
         // Until a round's sketches have let through more than its share, nothing is kept beside
         // what they let through; from then on, what they allow each row (`seen`), and only the
         // rows above a bar of the round's own on that (`most`) are read. (Per row asked for, at
-        // least `PAST_ASKED`; and not once the levels show that the sketch does not rank the rows
-        // it lets through: `PAST_FINISHED`.)
+        // least `PAST_ASKED`; and not once the levels show, on at least the rows a round may let
+        // through whatever its share, that the sketch does not rank the rows it lets through:
+        // `PAST_FINISHED`.)
         let asked = k.max(PAST_ASKED) as f64;
         let toward_all = |share: f64| if read >= 1.0 { f64::INFINITY } else { share * asked / (1.0 - read.powi(3)) };
         let (seed_share, most_share, least) = (toward_all(SEED_PAST_SHARE), toward_all(PAST_SHARE), PAST_LEAST * asked);
@@ -1692,7 +1709,7 @@ impl Segment<'_> {
                         cut = bar(&tops);
                     }
                 }
-                if sketched && past_read as f64 >= PAST_LEAST && past_finished as f64 > PAST_FINISHED * past_read as f64 {
+                if sketched && past_unranked(past_read, past_finished, least) {
                     // The levels set apart few of the rows the sketches let through: they do not
                     // rank them (see `PAST_FINISHED`). Every row they let through is read.
                     (unranked, keeping, most, guard) = (true, false, f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -1791,6 +1808,26 @@ mod tests {
                 }
                 assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen} ({dims} coordinates, largest tables: {largest})");
             }
+        }
+    }
+
+    /// The share is given up only where the levels set apart too few of at least the rows a round
+    /// may let through whatever its share (`past_unranked`): not on the first rows, read while the
+    /// bar is loose, where Cohere's 10M rows at k = 100 had up to 65% of the first few hundred go
+    /// past every level and no more than 29% of the first 5,000; and from there on, as soon as
+    /// more than half have, as on rows with heavy tails, where nearly all do.
+    #[test]
+    fn the_share_is_given_up_on_no_fewer_rows_than_it_lets_through() {
+        for k in [1, 10, 40, 100] {
+            let least = PAST_LEAST * k.max(PAST_ASKED) as f64;
+            let floor = least as usize;
+            // a loose bar's first rows: most of them went past every level, but too few were read
+            assert!(!past_unranked(50, 45, least) && !past_unranked(floor - 1, floor - 1, least), "k = {k}");
+            assert!(!past_unranked(400, 260, least), "k = {k}: Cohere 10M's first rows at k = 100");
+            // from the floor on: more than half, and only that
+            assert!(past_unranked(floor, floor / 2 + 1, least) && !past_unranked(floor, floor / 2, least), "k = {k}");
+            assert!(!past_unranked(4 * floor, (0.29 * (4 * floor) as f64) as usize, least), "k = {k}: Cohere 10M past the floor");
+            assert!(past_unranked(4 * floor, 4 * floor - 3, least), "k = {k}: heavy tails");
         }
     }
 

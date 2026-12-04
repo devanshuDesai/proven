@@ -72,9 +72,12 @@ only the rows their sketches allow most. On Cohere's 10M and 1M rows it finds ev
 found without the share, at 32 to 2,048 lists, and on 10M rows the slowest twentieth of queries
 takes 40-50% less time. That ranking only means something where the levels set apart most of the
 rows the sketches let through; where the bounds are wide for every row (heavy tails, clusters of
-very different sizes), most of them go past every level, and once more than half of 50 or more
-have, a search reads all the rows its sketches let through. Without that, 200,000 rows of
-Student's t in 32 dimensions found 0.950 of the neighbours at 128 lists instead of 0.995.
+very different sizes), most of them go past every level, and once more than half have, a search
+reads all the rows its sketches let through. Without that, 200,000 rows of Student's t in 32
+dimensions found 0.950 of the neighbours at 128 lists instead of 0.995. It is judged on at least
+the 50 rows per row asked for that a round may read whatever its share, not on the first few,
+which the loose bar of a search's start lets past every level far more often: on Cohere's 10M rows
+up to 65% of them at k = 100, against at most 29% of the 5,000 that are judged.
 
 Stored norms are rounded up or down as their use needs. The build rotates in float64 against the
 basis as stored; a query is rotated in float32, and what that rounding can do is bounded and
