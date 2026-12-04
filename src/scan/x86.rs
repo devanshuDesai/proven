@@ -406,7 +406,7 @@ pub(super) fn next_level<const P: usize>(isa: Isa, l: &Level, q: &QLevel, cut: f
 
 /// `sketch_sweep_plain` on SSSE3's pshufb, a block of sixteen rows at a time.
 #[target_feature(enable = "ssse3")]
-unsafe fn sketch_sweep_ssse3(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) {
+unsafe fn sketch_sweep_ssse3(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) {
     let (vecs, bytes) = (s.dims / 8, s.block_bytes());
     let blocks = s.off[list] as usize..s.off[list + 1] as usize;
     assert!(q.tables.len() == 2 * vecs && blocks.end * bytes <= s.blocks.len() && rows.len() <= 16 * blocks.len());
@@ -436,8 +436,12 @@ unsafe fn sketch_sweep_ssse3(s: &Sketch, list: usize, rows: Range<usize>, q: &QS
             let known = fma4(fma4(_mm_mul_ps(number(0), fma4(drop, _mm_cvtepi32_ps(four(if g < 2 { lo } else { hi })), lift)), signed, base), rho, mid);
             let ub = _mm_add_ps(known, _mm_sqrt_ps(fma4(_mm_mul_ps(x, x), y, y)));
             let pass = _mm_movemask_ps(_mm_cmpge_ps(ub, cuts));
-            for r in (0..4).filter(|&j| pass >> j & 1 == 1).map(|j| rows.start + 16 * i + 4 * g + j).filter(|&r| r < rows.end) {
-                keep(r);
+            if pass != 0 {
+                let mut u = [0f32; 4];
+                _mm_storeu_ps(u.as_mut_ptr(), ub);
+                for j in (0..4).filter(|&j| pass >> j & 1 == 1 && rows.start + 16 * i + 4 * g + j < rows.end) {
+                    keep(rows.start + 16 * i + 4 * g + j, u[j]);
+                }
             }
         }
     }
@@ -448,7 +452,7 @@ unsafe fn sketch_sweep_ssse3(s: &Sketch, list: usize, rows: Range<usize>, q: &QS
 /// byte's lookups (a vec's two tables lie side by side); the halves are added up at the end. The
 /// rows' numbers and the comparison go eight rows at a time.
 #[target_feature(enable = "avx2")]
-unsafe fn sketch_sweep_avx2(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) {
+unsafe fn sketch_sweep_avx2(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) {
     let (vecs, bytes) = (s.dims / 8, s.block_bytes());
     let blocks = s.off[list] as usize..s.off[list + 1] as usize;
     assert!(q.tables.len() == 2 * vecs && blocks.end * bytes <= s.blocks.len() && rows.len() <= 16 * blocks.len());
@@ -479,16 +483,82 @@ unsafe fn sketch_sweep_avx2(s: &Sketch, list: usize, rows: Range<usize>, q: &QSk
             let ub = _mm256_add_ps(known, _mm256_sqrt_ps(fma8(_mm256_mul_ps(x, x), y, y)));
             let pass = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(ub, cuts));
             if pass != 0 {
-                for r in (0..8).filter(|&j| pass >> j & 1 == 1).map(|j| rows.start + 16 * i + 8 * g + j).filter(|&r| r < rows.end) {
-                    keep(r);
+                let mut u = [0f32; 8];
+                _mm256_storeu_ps(u.as_mut_ptr(), ub);
+                for j in (0..8).filter(|&j| pass >> j & 1 == 1 && rows.start + 16 * i + 8 * g + j < rows.end) {
+                    keep(rows.start + 16 * i + 8 * g + j, u[j]);
                 }
             }
         }
     }
 }
 
+/// `sketch_sweep_avx2` four vecs to a 512-bit register, a vec to a 128-bit lane, on sketches of
+/// at most 32 vecs: the low and high nibbles' lookups are added in 8 bits (each at most 127),
+/// and a block's sixteen rows have their numbers done in one register. The same operations on
+/// each row as `sketch_sweep_plain`, so the same bits.
+#[target_feature(enable = "avx2,avx512f,avx512bw")]
+unsafe fn sketch_sweep_avx512(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) {
+    const QUADS: usize = 8;
+    let (vecs, bytes) = (s.dims / 8, s.block_bytes());
+    let blocks = s.off[list] as usize..s.off[list + 1] as usize;
+    assert!(vecs <= 4 * QUADS && q.tables.len() == 2 * vecs && blocks.end * bytes <= s.blocks.len() && rows.len() <= 16 * blocks.len());
+    let quads = vecs.div_ceil(4);
+    let away = (q.head2 - 2.0 * reach).max(0.0).sqrt();
+    let (lift, drop, base, eps, mid, wide, cuts) = (_mm512_set1_ps(q.lift), _mm512_set1_ps(-q.drop), _mm512_set1_ps(q.base), _mm512_set1_ps(q.eps * away), _mm512_set1_ps(q.mid), _mm512_set1_ps(q.wide), _mm512_set1_ps(cut - reach));
+    let (low, zero, tables) = (_mm512_set1_epi8(15), _mm512_setzero_si512(), q.tables.as_ptr().cast::<u8>());
+    // Eight-byte pieces of the first n of four sixteen-byte runs.
+    let first = |n: usize| ((1u32 << (2 * n.min(4))) - 1) as __mmask8;
+    // Quad j's tables, vec 4 j + l's in lane l (zeros past the last vec), low nibbles' and high's.
+    let (mut lows, mut highs) = ([zero; QUADS], [zero; QUADS]);
+    for j in 0..quads {
+        // SAFETY: the masks keep the loads inside the 2 vecs tables (asserted).
+        let a = _mm512_maskz_loadu_epi64(first(2 * vecs - 8 * j), tables.add(128 * j).cast());
+        let b = _mm512_maskz_loadu_epi64(first((2 * vecs).saturating_sub(8 * j + 4)), tables.add(128 * j + 64).cast());
+        (lows[j], highs[j]) = (_mm512_shuffle_i64x2::<0b10_00_10_00>(a, b), _mm512_shuffle_i64x2::<0b11_01_11_01>(a, b));
+    }
+    // SAFETY: every block read is inside `s.blocks` (asserted), 16 vecs bytes of bits (the masks
+    // keep the last quad's load inside them) and 128 of numbers each.
+    for (i, b) in blocks.enumerate() {
+        let block = s.blocks.as_ptr().add(b * bytes);
+        let (mut lo, mut hi) = (zero, zero); // rows 0..8 and 8..16, a lane's vecs to each lane
+        for j in 0..quads {
+            let x = _mm512_maskz_loadu_epi64(first(vecs - 4 * j), block.add(64 * j).cast());
+            let t = _mm512_add_epi8(_mm512_shuffle_epi8(lows[j], _mm512_and_si512(x, low)), _mm512_shuffle_epi8(highs[j], _mm512_and_si512(_mm512_srli_epi16::<4>(x), low)));
+            lo = _mm512_add_epi16(lo, _mm512_unpacklo_epi8(t, zero));
+            hi = _mm512_add_epi16(hi, _mm512_unpackhi_epi8(t, zero));
+        }
+        let fold = |v: __m512i| {
+            let h = _mm256_add_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
+            _mm_add_epi16(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h))
+        };
+        let sums = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(_mm256_set_m128i(fold(hi), fold(lo))));
+        let numbers = block.add(16 * vecs); // kappa, base, eps, rho: sixteen 16-bit values each
+        let raw = |k: usize| _mm256_loadu_si256(numbers.add(32 * k).cast());
+        let number = |k: usize| _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(raw(k)));
+        let signed = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(raw(1)));
+        let (x, rho) = (_mm512_mul_ps(number(2), eps), number(3));
+        let y = _mm512_mul_ps(rho, wide);
+        let known = fma16(fma16(_mm512_mul_ps(number(0), fma16(drop, sums, lift)), signed, base), rho, mid);
+        let ub = _mm512_add_ps(known, _mm512_sqrt_ps(fma16(_mm512_mul_ps(x, x), y, y)));
+        let mut pass = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(ub, cuts) as u32;
+        if pass != 0 {
+            let mut u = [0f32; 16];
+            _mm512_storeu_ps(u.as_mut_ptr(), ub);
+            while pass != 0 {
+                let (j, r) = (pass.trailing_zeros() as usize, rows.start + 16 * i + pass.trailing_zeros() as usize);
+                if r >= rows.end {
+                    break;
+                }
+                keep(r, u[j]);
+                pass &= pass - 1;
+            }
+        }
+    }
+}
+
 /// `sketch_sweep` on the kernel `isa` picks; false if it has none.
-pub(super) fn sketch_sweep(isa: Isa, s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) -> bool {
+pub(super) fn sketch_sweep(isa: Isa, s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) -> bool {
     assert!(isa <= self::isa());
     if !super::sketch_kernel(s.dims) {
         return false;
@@ -496,6 +566,7 @@ pub(super) fn sketch_sweep(isa: Isa, s: &Sketch, list: usize, rows: Range<usize>
     // SAFETY: the machine has what the kernel is compiled for (asserted).
     unsafe {
         match isa {
+            Isa::Vnni if s.dims <= 256 => sketch_sweep_avx512(s, list, rows, q, reach, cut, keep),
             Isa::Vnni | Isa::Avx2 => sketch_sweep_avx2(s, list, rows, q, reach, cut, keep),
             Isa::Ssse3 => sketch_sweep_ssse3(s, list, rows, q, reach, cut, keep),
             Isa::Base => return false,

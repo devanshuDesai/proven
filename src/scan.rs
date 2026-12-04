@@ -176,6 +176,22 @@ fn sketch_kernel(dims: usize) -> bool {
     return fits && cfg!(target_arch = "aarch64");
 }
 const SKETCH_MEAN: f64 = 0.4;
+/// In a search that guesses, about the most rows it reads past their sketches, as a share of the
+/// rows it sweeps, per row asked for: of the nearest lists' (`SEED_PAST_SHARE`) and of the rest's. When
+/// more pass, only the rows the sketch allows most are read. On Cohere's 10M rows (300 queries,
+/// 256 lists) the median query passes 19% of the nearest lists' rows and 1.9% of the rest's, but a
+/// tenth of them, whose neighbours are far, pass 72% and 39% or more: they read 133,000 rows past
+/// their sketches against 8,600, and take four times as long. The rows a search found were among
+/// the first 3,800 by what the sketch allows in 99 cases in 100 (512 lists). At k = 10 these are
+/// 25% and 4.5%: at 64 to 2,048 lists they find every neighbour the search did without them, the
+/// slowest tenth read 19,000 rows instead of 133,000, and 15% and 3% lost one in 3,000. The share
+/// goes toward all of them as a search reads more of the lists, as `Tail` does (divided by 1 less
+/// the cube of the share read), so a search of every list reads what it always did. A round may
+/// let through `PAST_LEAST` rows per row asked for whatever its share: Cohere's 1M rows in lists
+/// of 64 lost up to one neighbour in 1,000 at 32 to 128 lists with none (one in 3,000 with 20).
+const SEED_PAST_SHARE: f64 = 0.025;
+const PAST_SHARE: f64 = 0.0045;
+const PAST_LEAST: f64 = 50.0;
 const SKETCH_SPREAD: f64 = 0.25;
 
 /// Rows added to a segment after it was built: encoded with the segment's own basis and steps
@@ -291,6 +307,7 @@ pub struct Scratch {
     /// Rows whose sketch did not dismiss them (they were then read as `swept` counts every row).
     pub passed: u64,
     past: Vec<usize>, // rows of a batch that passed their sketch
+    seen: Vec<i32>,   // past the nearest lists, the most the sketch allows each row it did not dismiss (as `key` makes it)
     alive: Vec<(f32, usize, f32)>, // (bound, row, certain part)
     reach: Vec<f32>,                // per list, how near its centre is
     keys: Vec<i32>,
@@ -384,12 +401,13 @@ struct QSketch {
     head2: f32, // |A|^2 over the sketch's coordinates
 }
 
-/// The sketches of one list, a row at a time: `keep(row)` for each row of `rows` (the list's, in
-/// blocks from `s.off[list]`) that its sketch does not put below `cut`. `reach` is the list's
+/// The sketches of one list, a row at a time: `keep(row, ub)` for each row of `rows` (the list's, in
+/// blocks from `s.off[list]`) that its sketch does not put below `cut`, where `ub + reach` is the
+/// most the sketch allows the row (what is compared with `cut`). `reach` is the list's
 /// <A, centre> - |centre|^2 / 2. What `sketch_sweep` must equal; it is the kernel on machines
 /// without one written by hand.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn sketch_sweep_plain(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) {
+fn sketch_sweep_plain(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) {
     let (vecs, away) = (s.dims / 8, (q.head2 - 2.0 * reach).max(0.0).sqrt());
     for (i, r) in rows.enumerate() {
         let block = &s.blocks[(s.off[list] as usize + i / 16) * s.block_bytes()..][..s.block_bytes()];
@@ -398,16 +416,44 @@ fn sketch_sweep_plain(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, 
         let (x, y) = (number(2) as f32 * (q.eps * away), number(3) as f32 * q.wide);
         let ub = fma(fma(number(0) as f32 * fma(-q.drop, sum as f32, q.lift), number(1) as i16 as f32, q.base), number(3) as f32, q.mid) + fma(x * x, y, y).sqrt();
         if ub >= cut - reach {
-            keep(r);
+            keep(r, ub);
         }
     }
+}
+
+/// An integer that sorts as the float does (`unkey` undoes it): selecting among bare integers is
+/// fast.
+fn key(x: f32) -> i32 {
+    (x.to_bits() as i32) ^ (((x.to_bits() as i32) >> 31) & 0x7fff_ffff)
+}
+
+fn unkey(k: i32) -> f32 {
+    f32::from_bits((k ^ ((k >> 31) & 0x7fff_ffff)) as u32)
+}
+
+/// The `rank`-th largest of `keys` (the largest is the first; `rank` is 1..=keys.len()), with
+/// the `rank` largest moved to the front.
+fn nth_largest(keys: &mut [i32], rank: usize) -> f32 {
+    unkey(*keys.select_nth_unstable_by(rank - 1, |a, b| b.cmp(a)).1)
+}
+
+/// The bar of a round of lists past the nearest (`scan`): `most` at the `rank`-th of what the
+/// sketches allow the rows seen, and `guard` at the 4 `rank`-th, below which no row is kept.
+/// (Rows dropped level with `guard` do not change either bar to come: as many as 4 `rank` are
+/// kept above it.)
+fn round_check(seen: &mut Vec<i32>, rank: usize, most: &mut f32, guard: &mut f32) {
+    if seen.len() > 4 * rank {
+        *guard = nth_largest(seen, 4 * rank);
+        seen.truncate(4 * rank);
+    }
+    *most = if seen.len() > rank { nth_largest(seen, rank) } else { *guard };
 }
 
 /// `sketch_sweep_plain`, sixteen rows at a time where written by hand: a block's bytes are looked
 /// up in the query's tables a register of sixteen rows at a time (a nibble indexes a table of
 /// sixteen), the sums are carried in 16 bits, and the rows' four numbers and one comparison are
 /// done four rows at a time. A row costs about twenty instructions and 32 bytes.
-fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) {
+fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) {
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::*;
@@ -453,10 +499,11 @@ fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach:
                     let ub = vaddq_f32(known, vsqrtq_f32(vfmaq_f32(vmulq_f32(x, x), y, y)));
                     let pass = vcgeq_f32(ub, cuts);
                     if vmaxvq_u32(pass) != 0 {
-                        let mut m = [0u32; 4];
+                        let (mut m, mut u) = ([0u32; 4], [0f32; 4]);
                         vst1q_u32(m.as_mut_ptr(), pass);
-                        for r in (0..4).filter(|&j| m[j] != 0).map(|j| rows.start + 16 * i + 4 * g + j).filter(|&r| r < rows.end) {
-                            keep(r);
+                        vst1q_f32(u.as_mut_ptr(), ub);
+                        for j in (0..4).filter(|&j| m[j] != 0 && rows.start + 16 * i + 4 * g + j < rows.end) {
+                            keep(rows.start + 16 * i + 4 * g + j, u[j]);
                         }
                     }
                 }
@@ -1086,8 +1133,8 @@ impl Segment<'_> {
         // coordinates the codes leave out, recall at tail 0.5 stalled at 0.37 even at hedge 1, and
         // now reaches 0.90 at 256 of 312 lists. (By the square, it cost Cohere's 1M rows in 3,903
         // lists 30% more rows past their sketches at 1,024 lists, for no recall; by the cube 7%.)
+        let read = self.read_share(probes, also);
         let (tail, hedge) = if tail < 1.0 && radius.is_none() {
-            let read = self.read_share(probes, also);
             let toward = |x: f64| if read >= 1.0 { 1.0 } else { x + (1.0 - x) * read.powi(3) };
             (toward(tail), toward(hedge))
         } else {
@@ -1169,7 +1216,7 @@ impl Segment<'_> {
         }
 
         let lists = self.lists();
-        let Scratch { alive, rows: included, picked, swept, outlasted, finished, passed, past, reach, keys } = scratch;
+        let Scratch { alive, rows: included, picked, swept, outlasted, finished, passed, past, seen, reach, keys } = scratch;
         // Rank the lists. Their centres are kept as rows keep their first level, so this is the same
         // sweep: the weights of the leading coordinates as int8, one dot product a centre, and
         // |centre|^2 / 2 - <A, centre> orders them by distance. (Rounding only reorders near-ties.)
@@ -1178,8 +1225,6 @@ impl Segment<'_> {
         let route: Vec<i8> = lead.iter().map(|x| (x / t).round() as i8).collect();
         let probes = if probes == 0 { lists } else { probes.min(lists) };
         let nearer = |a: &(f32, usize), b: &(f32, usize)| a.partial_cmp(b).unwrap();
-        // (a float as an integer that sorts the same way: selecting among bare integers is fast)
-        let key = |x: f32| (x.to_bits() as i32) ^ (((x.to_bits() as i32) >> 31) & 0x7fff_ffff);
         let mut order: Vec<(f32, usize)> = Vec::with_capacity(2 * probes + 8);
         if radius.is_some() {
             order.extend((0..lists).map(|list| (0.0, list))); // every list, as stored: there is nothing to rank for
@@ -1360,6 +1405,19 @@ impl Segment<'_> {
             if half > 0.0 { hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { hedge }
         };
         let (mut next, mut runs) = (0, Vec::<Range<usize>>::new());
+        // A search that guesses reads the first level of about a share of the rows it sweeps at
+        // most (`SEED_PAST_SHARE`, `PAST_SHARE`), in two rounds, the nearest lists and the rest.
+        // Until a round's sketches have let through more than its share, nothing is kept beside
+        // what they let through; from then on, what they allow each row (`seen`), and only the
+        // rows above a bar of the round's own on that (`most`) are read.
+        let toward_all = |share: f64| if read >= 1.0 { f64::INFINITY } else { share * k as f64 / (1.0 - read.powi(3)) };
+        let (seed_share, most_share, least) = (toward_all(SEED_PAST_SHARE), toward_all(PAST_SHARE), PAST_LEAST * k as f64);
+        // (the round being read: 0 the nearest lists, 1 the rest; where in `order` its sketches
+        // began to be read and the rows of its lists from there; the rows it let through while
+        // it did not keep what they were allowed, and the rows it swept; whether it keeps that
+        // now, and from how many rows swept the bar of the rest is set again)
+        let (mut round, mut round_from, mut round_rows, mut let_through, mut round_swept, mut keeping, mut check_at) = (usize::MAX, 0, 0usize, 0usize, 0usize, false, 0usize);
+        let (mut most, mut guard) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         while next < order.len() {
             // One list at a time until k rows are bounded (the bar comes from the nearest lists) and
             // when a sparse filter picks the rows; after that, lists by the batch, so that what a
@@ -1424,19 +1482,83 @@ impl Segment<'_> {
                         // read only for the rows their sketches do not dismiss (asked for as they
                         // are found, read once the batch's sketches are done).
                         past.clear();
+                        // (at most about a share of them: see above)
+                        let r = (start >= seeds) as usize;
+                        let end = if r == 0 { seeds } else { order.len() };
+                        if r != round {
+                            (round, round_from, let_through, round_swept, keeping, most, guard) = (r, start, 0, 0, false, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                            round_rows = order[start..end].iter().map(|&(_, list)| (off[list + 1] - off[list]) as usize).sum::<usize>().max(1);
+                            check_at = round_rows / 64;
+                            seen.clear();
+                        }
+                        // The nearest lists may let through `SEED_PAST_SHARE` of their rows, all told;
+                        // the rest, read in the order they are stored, `PAST_SHARE` of those swept so
+                        // far, looked at each time those double; either at least `PAST_LEAST`.
+                        let checked = r == 0 || round_swept >= check_at.max(1);
+                        let want = (if r == 0 { seed_share * round_rows as f64 } else { most_share * round_swept as f64 }).max(least);
+                        if checked && !keeping && let_through as f64 > want {
+                            // More than its share passed: from now on what the sketches allow each
+                            // row is kept, starting with the rows of the lists already read.
+                            keeping = true;
+                            for &(x, list) in &order[round_from..start] {
+                                sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, cut, &mut |r, ub| {
+                                    if included(r) {
+                                        seen.push(key(ub - x));
+                                    }
+                                });
+                            }
+                        }
+                        if checked && keeping {
+                            let rank = (want as usize).max(1);
+                            if r == 0 {
+                                // The nearest lists come nearest first, so what they let through
+                                // thins out as they are read: a row is read only if it is among the
+                                // `rank` the sketches allow most so far (so about `rank` times the
+                                // log of how many more pass are read, not `rank`), or nearly: the
+                                // bar is set again once a quarter of `rank` more are seen, so that
+                                // setting it costs a few steps a row read.
+                                if seen.len() > rank + rank / 4 {
+                                    most = nth_largest(seen, rank);
+                                    guard = most;
+                                    seen.truncate(rank);
+                                }
+                            } else {
+                                // The rest's bar is set at its share of the rows seen. Of the rows not
+                                // yet seen, only those above `guard` can matter to the bars to come
+                                // (each at most twice as deep as this one): the sweeps hand on no
+                                // others, and only those seen are kept.
+                                round_check(seen, rank, &mut most, &mut guard);
+                                check_at = 2 * round_swept;
+                            }
+                        } else if checked && r == 1 {
+                            check_at = 2 * round_swept;
+                        }
+                        round_swept += runs.iter().map(|r| r.len()).sum::<usize>();
+                        let floor = cut.max(guard);
                         for &(x, list) in &order[start..next] {
                             #[cfg(feature = "pages")]
                             touch(&sk.blocks[sk.off[list] as usize * sk.block_bytes()..sk.off[list + 1] as usize * sk.block_bytes()]);
-                            sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, cut, &mut |r| {
-                                if included(r) {
-                                    // (nine in ten of these outlast the first level too: ask for both)
-                                    prefetch(first, r);
-                                    if let Some(l) = deeper {
-                                        prefetch(l, r);
-                                    }
-                                    past.push(r);
+                            // (`ub - x` is the most the sketch allows the row: x is minus the list's reach)
+                            sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, floor, &mut |r, ub| {
+                                if !included(r) {
+                                    return;
                                 }
+                                if keeping {
+                                    seen.push(key(ub - x));
+                                    if ub - x < most {
+                                        return;
+                                    }
+                                }
+                                // (nine in ten of these outlast the first level too: ask for both)
+                                prefetch(first, r);
+                                if let Some(l) = deeper {
+                                    prefetch(l, r);
+                                }
+                                past.push(r);
                             });
+                        }
+                        if !keeping {
+                            let_through += past.len();
                         }
                         *passed += past.len() as u64;
                         // (four rows at a time where written by hand, each as `first_of` gives it)
@@ -1599,9 +1721,10 @@ mod tests {
     use super::*;
 
     /// The hand-written sweep keeps exactly the rows the plain one keeps: sketches of every width
-    /// its loops take apart differently (a multiple of four eight-coordinate pieces or not), up to
-    /// the widest whose sums `sketch_kernel` lets it carry in 16 bits, tables at random and all at
-    /// their largest, and lists of every length to 64 rows.
+    /// its loops take apart differently (a multiple of four eight-coordinate pieces or not, either
+    /// side of the 256 the 512-bit kernel takes), up to the widest whose sums `sketch_kernel` lets
+    /// it carry in 16 bits, tables at random and all at their largest, and lists of every length
+    /// to 64 rows, on each kernel the machine has.
     #[test]
     fn the_sketch_kernel_matches_the_plain_one() {
         let mut next = rng(0x9e37_79b9_7f4a_7c15);
@@ -1610,7 +1733,7 @@ mod tests {
         assert!(!sketch_kernel(WIDEST + 8), "sums past 16 bits");
         #[cfg(target_arch = "aarch64")]
         assert!(sketch_kernel(WIDEST));
-        for dims in [8, 16, 24, 32, 40, 48, 56, 64, 72, 128, 192, 384, WIDEST] {
+        for dims in [8, 16, 24, 32, 40, 48, 56, 64, 72, 128, 192, 248, 256, 264, 384, WIDEST] {
             let mut off = vec![0u64];
             lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
             let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
@@ -1623,18 +1746,50 @@ mod tests {
                 let (mut kept, mut seen) = (0, 0);
                 for (list, &len) in lens.iter().enumerate() {
                     let (mut plain, mut fast) = (Vec::new(), Vec::new());
-                    sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| plain.push(r));
-                    sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| fast.push(r));
+                    sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r, ub| plain.push((r, ub)));
+                    sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r, ub| fast.push((r, ub)));
                     assert_eq!(plain, fast, "{dims} coordinates, list of {len} rows, largest tables: {largest}");
                     #[cfg(target_arch = "x86_64")]
-                    for isa in [x86::Isa::Ssse3, x86::Isa::Avx2].into_iter().filter(|&i| i <= x86::isa()) {
+                    for isa in [x86::Isa::Ssse3, x86::Isa::Avx2, x86::Isa::Vnni].into_iter().filter(|&i| i <= x86::isa()) {
                         let mut each = Vec::new();
-                        assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| each.push(r)));
+                        assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r, ub| each.push((r, ub))));
                         assert_eq!(plain, each, "{dims} coordinates, list of {len} rows, largest tables: {largest}, {isa:?}");
                     }
                     (kept, seen) = (kept + plain.len(), seen + len);
                 }
                 assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen} ({dims} coordinates, largest tables: {largest})");
+            }
+        }
+    }
+
+    /// The bars of the rounds past the nearest lists (`round_check`) are those of every row seen:
+    /// what it drops (below the 4 `rank`-th, or level with it past 4 `rank`) never changes a bar
+    /// to come. Checked against keeping everything, with many ties and with none, and a bar that
+    /// rises and falls.
+    #[test]
+    fn the_bars_past_the_nearest_lists_are_those_of_every_row_seen() {
+        let mut next = rng(0x2545_f491_4f6c_dd1d);
+        for (spread, rank) in [(1 << 30, 1), (1 << 30, 7), (16, 3), (4, 5), (1 << 20, 40)] {
+            let (mut seen, mut all) = (Vec::new(), Vec::<f32>::new());
+            let (mut most, mut guard) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for round in 0..60 {
+                for _ in 0..(next() % (12 * rank as u64)) {
+                    let x = (next() % spread) as f32 * if round % 3 == 0 { -0.5 } else { 0.25 } - 7.0;
+                    all.push(x);
+                    if x >= guard {
+                        seen.push(key(x));
+                    }
+                }
+                let before = seen.len();
+                round_check(&mut seen, rank, &mut most, &mut guard);
+                let mut sorted = all.clone();
+                sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                if before > 4 * rank {
+                    assert_eq!(guard.to_bits(), sorted[4 * rank - 1].to_bits(), "spread {spread}, rank {rank}, round {round}");
+                }
+                let want = if all.len() > rank && seen.len() > rank { sorted[rank - 1] } else { guard };
+                assert_eq!(most.to_bits(), want.to_bits(), "spread {spread}, rank {rank}, round {round}");
+                assert!(seen.len() <= 4 * rank, "only the 4 rank largest are kept");
             }
         }
     }

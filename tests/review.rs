@@ -401,3 +401,48 @@ fn a_segment_with_every_list_empty_finds_rows_added_since() {
         }
     }
 }
+
+/// A query whose neighbours are all far lets many rows past their sketches. A search that guesses
+/// reads only about a share of them (`PAST_SHARE` in scan.rs), those the sketch allows most, and
+/// finds its nearest rows all the same; asked for more rows (k) it reads more, and asked for every
+/// list it proves. (Measured: the search before the share found the same 103 of 111 neighbours,
+/// reading 1,320 to 1,781 rows a query past their sketches where it now reads 1,242 to 1,650: on
+/// lists this short each round reads the 50 per row asked for that `PAST_LEAST` lets it. Without
+/// that, 894 to 1,212; on 200,000 rows in lists of 800, 3,391 to 4,511 against 3,516 to 5,711, and
+/// the same 90 of 109 neighbours.)
+#[test]
+fn a_query_with_far_neighbours_reads_a_bounded_share_past_its_sketches() {
+    // rows spread evenly over a cube: in 48 dimensions every row's nearest are far
+    let (n, d) = (40_000, 48);
+    let mut r = Rng(21);
+    let rows: Vec<f32> = (0..n * d).map(|_| r.next()).collect();
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let mut o = BuildOptions::default();
+    o.sketch = Some(48);
+    let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+    let seg = segment(&words);
+    let probes = seg.lists() / 3;
+    let (mut found, mut wanted) = (0, 0);
+    for i in 0..12 {
+        let q: Vec<f32> = rows[(i * 2711 % n) * d..][..d].iter().map(|&x| x + 0.1 * r.next()).collect();
+        let truth = |id: u64| dist2(&q, &rows[id as usize * d..][..d], Metric::L2);
+        let mut t: Vec<(f64, u64)> = (0..n as u64).map(|id| (truth(id), id)).collect();
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let search = |k: usize, probes: usize| {
+            let mut s = Scratch::default();
+            let hits = seg.search_with(&q, k, probes, Tolerance::default(), None, 0.5, &mut s);
+            check_hits(&hits, &truth, "far neighbours").unwrap();
+            let ids: HashSet<u64> = hits.iter().filter(|h| h.upper.is_finite()).map(|h| h.id).collect();
+            (ids, s.swept, s.passed)
+        };
+        let (got, swept, passed) = search(10, probes);
+        let (wide, _, more) = search(200, probes);
+        assert!(more * 3 > swept, "query {i}: at k = 200, {more} of {swept} rows pass their sketches (the data should make them many)");
+        assert!(passed * 7 < swept && passed * 2 < more, "query {i}: {passed} of {swept} rows read past their sketches at k = 10, {more} at k = 200");
+        assert!(t[..10].iter().all(|(_, id)| search(10, 0).0.contains(id)), "query {i}: a search of every list proves");
+        // the nearest rows that a search of the same lists with a far weaker bar finds
+        wanted += t[..10].iter().filter(|(_, id)| wide.contains(id)).count();
+        found += t[..10].iter().filter(|(_, id)| got.contains(id)).count();
+    }
+    assert!(wanted >= 100 && found * 10 >= wanted * 9, "{found} of {wanted} nearest rows found");
+}

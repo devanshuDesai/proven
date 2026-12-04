@@ -63,6 +63,14 @@ reach the result, and only the rest (about 2% of the rows) have their first leve
 answer never reads the sketches. On 1M rows, where the scan waits for memory, this takes a third
 to a half off the time at unchanged recall.
 
+A query whose neighbours are all far lets many more rows past their sketches: on Cohere's 10M rows
+at 256 lists a tenth of the queries let through 15 times as many as the median one and took four
+times as long. So a search that guesses reads the first level of at most about a share of the
+rows it sweeps, per row asked for (2.5% of the nearest lists' rows and 0.45% of the rest's, never
+fewer than 50 rows a round), and once more pass than that, only the rows their sketches allow
+most. On Cohere's 10M and 1M rows it finds every neighbour it found without the share, at 32 to
+2,048 lists, and on 10M rows the slowest twentieth of queries takes 40-50% less time.
+
 Stored norms are rounded up or down as their use needs. The build rotates in float64 against the
 basis as stored; a query is rotated in float32, and what that rounding can do is bounded and
 charged, as is the float32 arithmetic of the scan (1e-5 of the largest term, counted at 3e-6 to 4e-6). The bounds need ordinary magnitudes: a build refuses data whose spread is
@@ -110,9 +118,8 @@ target/release/provenlab <dataset dir> --cosine --probes 0,64,256 --tail 0.5 --n
 ## Not yet
 
 - Checksums on the segment.
-- On x86-64 the sketches are swept with pshufb (builds for x86-64-v2 and up) but the int8 levels
-  run plain loops, and nothing there has been timed: the tests pass under Rosetta, which says
-  nothing about speed.
+- On x86-64 the kernels (sketches with SSSE3, AVX2 or AVX-512; int8 levels with AVX2 or AVX-512
+  VNNI) are picked at run time and have been timed on one 4-core AVX-512 machine only.
 - Inner product, half-precision and sparse vectors.
 - A build keeps about 170 bytes a row of working data (the rows' leading coordinates as int8, their
   lists and places) and some 200 MB of buffers in memory; the vectors and the segment can be maps
