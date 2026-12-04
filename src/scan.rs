@@ -1128,6 +1128,15 @@ impl Segment<'_> {
             touch(self.cent.codes);
             touch(self.cent.meta);
             rank(&self.cent, &route, t as f32, reach);
+            // A list with no rows to read is ranked past every other: `probes` counts lists that
+            // hold rows. (Otherwise a query far from the data, nearest to centres no row chose,
+            // reads nothing: on 16k rows in 250 lists, 111 of them empty, up to 62 lists did.)
+            for &list in &self.empty {
+                let list = list as usize;
+                if also.iter().all(|(extra, _)| extra.off[list] == extra.off[list + 1]) {
+                    reach[list] = f32::NEG_INFINITY;
+                }
+            }
             // The lists to read are those that reach as far as the `probes`-th does: found by
             // selecting on the bare numbers, then one pass.
             let mut select = |every: usize, rank: usize| {

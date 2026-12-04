@@ -604,3 +604,40 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
     }
     assert!(tally[0].0 < tally[3].0, "the hedge changed nothing: {tally:?}");
 }
+
+/// A few points, each repeated, in many lists leave most lists empty (a centre no row chose
+/// keeps its place) and the others with hundreds of rows, and a query far from the data can rank
+/// the empty ones nearest. A search of a few lists still returns k rows: it does not spend its
+/// lists on empty ones. (Spent on them, every one of these searches came up short.)
+#[test]
+fn a_far_query_of_few_lists_still_finds_k_rows() {
+    for metric in [Metric::L2, Metric::Cosine] {
+        let (n, d, clusters) = (2000, 32, 6);
+        let mut r = Rng(71);
+        let centres: Vec<f32> = (0..clusters * d).map(|_| r.next()).collect();
+        let rows: Vec<f32> = (0..n).flat_map(|i| centres[(i % clusters) * d..][..d].iter().copied()).collect();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        (o.metric, o.lists) = (metric, 64);
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        let seg = segment(&words);
+        let mut scratch = Scratch::default();
+        let mut far: Vec<Vec<f32>> = (0..40).map(|_| (0..d).map(|_| 50.0 * r.next()).collect()).collect();
+        far.extend(centres.chunks_exact(d).map(|c| c.iter().map(|x| -3.0 * x).collect()));
+        let mut short = 0;
+        for q in &far {
+            for probes in [1, 2, 3, 5, 8] {
+                for tail in [1.0, 0.5] {
+                    let hits = seg.search_with(q, 10, probes, Tolerance::default(), None, tail, &mut scratch);
+                    let bounded = hits.iter().filter(|h| h.upper.is_finite()).count();
+                    short += (bounded < 10) as usize;
+                    for h in &hits {
+                        let true_d = dist2(q, &rows[h.id as usize * d..][..d], metric);
+                        assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d}", h.lower, h.upper);
+                    }
+                }
+            }
+        }
+        assert_eq!(short, 0, "{short} searches of a few lists found fewer than 10 rows ({metric:?})");
+    }
+}

@@ -60,6 +60,10 @@ pub struct Segment<'a> {
     pub(crate) copies: Copies<'a>,
     /// The rows' sketches, if the segment was built with any (see `BuildOptions::sketch`).
     pub(crate) sketch: Option<Sketch<'a>>,
+    /// The lists that hold no rows and no copies. A build can leave some (a centre no row chose
+    /// keeps its place), and a query far from the data can rank them nearest: a search does not
+    /// spend its lists on them, unless rows added since are filed there.
+    pub(crate) empty: Vec<u32>,
 }
 
 /// A sign bit for each of a row's leading coordinates and four 16-bit numbers, sixteen rows to a
@@ -191,7 +195,8 @@ impl<'a> Segment<'a> {
         if !fits || off[0] != 0 || off[lists] != n as u64 || off.windows(2).any(|w| w[0] > w[1]) {
             return Err(bad("arrays do not fit the header"));
         }
-        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s) })
+        let empty = (0..lists).filter(|&i| off[i] == off[i + 1] && copies.off[i] == copies.off[i + 1]).map(|i| i as u32).collect();
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty })
     }
 
     pub fn rows(&self) -> usize {
