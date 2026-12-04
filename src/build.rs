@@ -9,6 +9,8 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rayon::prelude::*;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// How to build a segment. `Default` suits most collections.
 #[derive(Clone, Debug)]
@@ -45,12 +47,27 @@ pub struct BuildOptions {
     /// and a third less rotation. 0 codes every coordinate. Ignored when `levels` is given: they
     /// then say how many coordinates are coded (fewer than the dimension is allowed).
     pub rest: f32,
+    /// A flag the host sets to stop the build: it is read between blocks of rows and between the
+    /// partition's steps (several times a second on embeddings of 768 dimensions), and once it is
+    /// set the build returns an error of kind `Interrupted`, whether it has called `make` or not.
+    /// The eigendecomposition of the covariance is the one step not divided.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, copies: 0.0, sketch: None, rest: 0.006 }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, copies: 0.0, sketch: None, rest: 0.006, cancel: None }
     }
+}
+
+/// Has the host asked the build to stop?
+fn stopped(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+/// The error a build returns once it has been asked to stop.
+fn check(cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if stopped(cancel) { Err(io::Error::new(io::ErrorKind::Interrupted, "the build was cancelled")) } else { Ok(()) }
 }
 
 const BLOCK: usize = 4096; // rows rotated at a time
@@ -90,11 +107,51 @@ fn default_levels(dp: usize) -> Vec<usize> {
     levels
 }
 
-/// Rows `rows` of `vectors` as f64, scaled to unit length for cosine, minus `mean` if given.
-fn block(vectors: &[f32], d: usize, rows: std::ops::Range<usize>, metric: Metric, mean: Option<&[f32]>, out: &mut Vec<f64>) {
+/// The rows a build reads, one at a time: a slice of floats (`build`), or the host's own storage
+/// (16-bit floats in a file, say, or rows extended by a coordinate as they are read), so it need
+/// not hold every row as f32 at once. A build reads each row several times, from several threads
+/// (one at a time each), and must be given the same floats each time.
+pub trait Rows: Sync {
+    /// The number of rows.
+    fn len(&self) -> usize;
+    /// Whether there are none.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The floats in a row.
+    fn dim(&self) -> usize;
+    /// Row `r` (below `len()`) into `out`, which holds `dim()` floats.
+    fn row(&self, r: usize, out: &mut [f32]);
+}
+
+/// Rows of `d` floats, row-major, in a slice.
+struct Slice<'a> {
+    vectors: &'a [f32],
+    d: usize,
+}
+
+impl Rows for Slice<'_> {
+    fn len(&self) -> usize {
+        self.vectors.len() / self.d
+    }
+    fn dim(&self) -> usize {
+        self.d
+    }
+    fn row(&self, r: usize, out: &mut [f32]) {
+        out.copy_from_slice(&self.vectors[r * self.d..][..self.d]);
+    }
+}
+
+/// `rows` of `x` as f64, scaled to unit length for cosine, minus `mean` if given; an error if one
+/// is not finite. `v` holds a row as it is read.
+fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut Vec<f64>) -> io::Result<()> {
     out.clear();
     for r in rows {
-        let v = &vectors[r * d..][..d];
+        x.row(r, v);
+        if v.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("vectors must be finite".into()));
+        }
+        let v = &*v;
         let scale = match metric {
             Metric::L2 => 1.0,
             Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
@@ -104,6 +161,7 @@ fn block(vectors: &[f32], d: usize, rows: std::ops::Range<usize>, metric: Metric
             None => out.extend(v.iter().map(|&x| x as f64 * scale)),
         }
     }
+    Ok(())
 }
 
 /// `x` (rows x d, row-major) times the transpose of `b` (k x d, row-major), into `out` (rows x k).
@@ -140,14 +198,18 @@ fn assign(x: &[f32], cent: &[f32], cd: usize, out: &mut [u32]) {
     }
 }
 
-/// Lloyd's k-means on a strided sample of `x` (n x cd); returns the centroids (lists x cd).
-fn kmeans(x: &[f32], cd: usize, lists: usize) -> Vec<f32> {
+/// Lloyd's k-means on a strided sample of `x` (n x cd); returns the centroids (lists x cd), of no
+/// use if the build is cancelled meanwhile.
+fn kmeans(x: &[f32], cd: usize, lists: usize, cancel: Option<&AtomicBool>) -> Vec<f32> {
     let n = x.len() / cd;
     let take = n.min(128 * lists);
     let sample: Vec<f32> = (0..take).flat_map(|i| x[(i * n / take) * cd..][..cd].iter().copied()).collect();
     let mut cent: Vec<f32> = (0..lists).flat_map(|i| sample[(i * take / lists) * cd..][..cd].iter().copied()).collect();
     let mut list = vec![0u32; take];
     for _ in 0..KM_ITERS {
+        if stopped(cancel) {
+            break;
+        }
         assign(&sample, &cent, cd, &mut list);
         let (mut sum, mut count) = (vec![0f64; lists * cd], vec![0usize; lists]);
         for (row, &l) in sample.chunks_exact(cd).zip(&list) {
@@ -184,9 +246,13 @@ impl Lead<'_> {
         let cd = self.step.len();
         rows.flat_map(|r| self.codes[r * cd..][..cd].iter().zip(self.step).map(|(&c, &s)| c as f32 * s)).collect()
     }
-    /// Each row's list for all rows, by `assign` a block of decoded rows at a time.
-    fn assign(&self, cent: &[f32], out: &mut [u32]) {
+    /// Each row's list for all rows, by `assign` a block of decoded rows at a time (until the build
+    /// is cancelled).
+    fn assign(&self, cent: &[f32], out: &mut [u32], cancel: Option<&AtomicBool>) {
         for (b, ob) in out.chunks_mut(BLOCK).enumerate() {
+            if stopped(cancel) {
+                return;
+            }
             assign(&self.gather(b * BLOCK..b * BLOCK + ob.len()), cent, self.step.len(), ob);
         }
     }
@@ -253,23 +319,31 @@ fn second_lists(x: &Lead, cent: &[f32], list: &[u32], share: f32) -> Vec<(u32, u
 /// centres that came from the few groups nearest its own (splitting alone leaves lists a quarter
 /// worse than flat k-means; the steps after it close that). Lists of a group are numbered together,
 /// so lists that are near each other are stored near each other.
-fn partition(x: &Lead, lists: usize) -> (Vec<f32>, Vec<u32>) {
+/// (Of no use if the build is cancelled meanwhile: it then stops sooner.)
+fn partition(x: &Lead, lists: usize, cancel: Option<&AtomicBool>) -> (Vec<f32>, Vec<u32>) {
     let (n, cd) = (x.rows(), x.step.len());
     let mut list = vec![0u32; n];
     let gather = |rows: &[u32]| -> Vec<f32> { x.gather(rows.iter().map(|&r| r as usize)) };
     // The groups (one, when the lists are few), the rows of each, and each group's lists.
     let groups = if lists <= FLAT_LISTS { 1 } else { (lists as f64).sqrt().round() as usize };
-    let group_cent = if groups == 1 { x.gather(0..1) } else { let take = n.min(128 * groups); kmeans(&x.gather((0..take).map(|i| i * n / take)), cd, groups) };
+    let group_cent = if groups == 1 { x.gather(0..1) } else { let take = n.min(128 * groups); kmeans(&x.gather((0..take).map(|i| i * n / take)), cd, groups, cancel) };
     let mut members: Vec<Vec<u32>> = vec![Vec::new(); groups];
     if groups == 1 {
         members[0] = (0..n as u32).collect();
     } else {
         let mut group = vec![0u32; n];
-        x.assign(&group_cent, &mut group);
+        x.assign(&group_cent, &mut group, cancel);
+        if stopped(cancel) {
+            // (the rows not yet assigned are all in group 0, whose rows would be gathered next)
+            return (Vec::new(), Vec::new());
+        }
         group.iter().enumerate().for_each(|(r, &g)| members[g as usize].push(r as u32));
     }
     // Each group into its share of the lists (at least one, none for an empty group).
-    let parts: Vec<Vec<f32>> = members.par_iter().map(|rows| if rows.is_empty() { Vec::new() } else { kmeans(&gather(rows), cd, ((lists * rows.len()) as f64 / n as f64).round().max(1.0) as usize) }).collect();
+    let parts: Vec<Vec<f32>> = members.par_iter().map(|rows| if rows.is_empty() || stopped(cancel) { Vec::new() } else { kmeans(&gather(rows), cd, ((lists * rows.len()) as f64 / n as f64).round().max(1.0) as usize, cancel) }).collect();
+    if stopped(cancel) {
+        return (Vec::new(), Vec::new());
+    }
     let count: Vec<usize> = parts.iter().map(|p| p.len() / cd).collect();
     let first: Vec<usize> = count.iter().scan(0, |at, c| { *at += c; Some(*at - c) }).collect();
     let mut cent: Vec<f32> = parts.concat();
@@ -289,7 +363,7 @@ fn partition(x: &Lead, lists: usize) -> (Vec<f32>, Vec<u32>) {
             .into_par_iter()
             .map(|g| {
                 let (rows, mut out) = (&members[g], vec![0u32; members[g].len()]);
-                if rows.is_empty() {
+                if rows.is_empty() || stopped(cancel) {
                     return out;
                 }
                 let candidates: Vec<f32> = near[g].iter().flat_map(|&h| cent[first[h] * cd..][..count[h] * cd].iter().copied()).collect();
@@ -323,6 +397,9 @@ fn partition(x: &Lead, lists: usize) -> (Vec<f32>, Vec<u32>) {
     };
     if groups > 1 {
         for _ in 0..ROUNDS {
+            if stopped(cancel) {
+                break;
+            }
             place(&cent, &mut list);
             settle(&list, &mut cent);
         }
@@ -448,8 +525,16 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     if d == 0 || n == 0 || vectors.len() != n * d {
         return Err(invalid(format!("{} floats are not {n} rows of {d}", vectors.len())));
     }
-    if vectors.iter().any(|v| !v.is_finite()) {
-        return Err(invalid("vectors must be finite".into()));
+    build_rows(&Slice { vectors, d }, ids, o, make)
+}
+
+/// `build_to`, over rows read through `Rows` (row i is named `ids[i]`): the same segment, byte for
+/// byte, as `build_to` makes of the same floats in a slice. Rows that are not all finite are
+/// refused (as soon as one is read, before `make` is called).
+pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &BuildOptions, make: impl FnOnce(usize) -> io::Result<B>) -> io::Result<B> {
+    let (n, d) = (ids.len(), input.dim());
+    if d == 0 || n == 0 || input.len() != n {
+        return Err(invalid(format!("{} rows of {d} floats are not the {n} rows named", input.len())));
     }
     let full = d.div_ceil(16) * 16;
     let mut levels = if o.levels.is_empty() { default_levels(full) } else { o.levels.clone() };
@@ -457,12 +542,15 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
         return Err(invalid(format!("levels {levels:?} are not multiples of 16 covering at most {full} coordinates (first level: one of {FIRST_PIECES:?} x 16)")));
     }
     let lists = if o.lists == 0 { (n / ROWS_PER_LIST).max(1) } else { o.lists }.min(n);
+    let cancel = o.cancel.as_deref();
 
     // The mean, then the covariance of a strided sample, in f64.
     let mut buf = Vec::with_capacity(BLOCK * d);
+    let mut v = vec![0f32; d];
     let mut mean64 = vec![0f64; d];
     for s in (0..n).step_by(BLOCK) {
-        block(vectors, d, s..(s + BLOCK).min(n), o.metric, None, &mut buf);
+        check(cancel)?;
+        block(input, s..(s + BLOCK).min(n), o.metric, None, &mut v, &mut buf)?;
         for row in buf.chunks_exact(d) {
             mean64.iter_mut().zip(row).for_each(|(m, v)| *m += v);
         }
@@ -472,16 +560,14 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     let sampled: Vec<usize> = (0..n).step_by(stride).collect();
     let mut cov = Mat::<f64>::zeros(d, d);
     for chunk in sampled.chunks(BLOCK) {
-        buf.clear();
-        let mut one = Vec::new();
-        for &r in chunk {
-            block(vectors, d, r..r + 1, o.metric, Some(&mean), &mut one);
-            buf.extend_from_slice(&one);
-        }
+        check(cancel)?;
+        block(input, chunk.iter().copied(), o.metric, Some(&mean), &mut v, &mut buf)?;
         let a = MatRef::from_row_major_slice(&buf, chunk.len(), d);
         matmul(cov.as_mut(), Accum::Add, a.transpose(), a, 1.0 / sampled.len() as f64, Par::rayon(0));
     }
+    check(cancel)?;
     let evd = cov.as_ref().self_adjoint_eigen(Side::Lower).map_err(|e| io::Error::other(format!("eigendecomposition failed: {e:?}")))?;
+    check(cancel)?;
     let (u, s) = (evd.U(), evd.S().column_vector());
     let mut order: Vec<usize> = (0..d).collect();
     order.sort_by(|&a, &b| s[b].partial_cmp(&s[a]).unwrap());
@@ -531,8 +617,9 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     let mut rot = vec![0f64; BLOCK * dp];
     let mut lead = vec![0i8; n * cd];
     for s in (0..n).step_by(BLOCK) {
+        check(cancel)?;
         let rows = s..(s + BLOCK).min(n);
-        block(vectors, d, rows.clone(), o.metric, Some(&mean), &mut buf);
+        block(input, rows.clone(), o.metric, Some(&mean), &mut v, &mut buf)?;
         let y = &mut rot[..rows.len() * dp];
         times_transposed_f64(&buf, &basis64, d, y);
         for (r, row) in rows.zip(y.chunks_exact(dp)) {
@@ -540,9 +627,11 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
         }
     }
     let x = Lead { codes: &lead, step: &step[..cd] };
-    let (cent, list) = partition(&x, lists);
+    let (cent, list) = partition(&x, lists, cancel);
+    check(cancel)?;
     let lists = cent.len() / cd; // what the partition made of the number asked for
     let second = second_lists(&x, &cent, &list, o.copies);
+    check(cancel)?;
     // The centres as the scan reads them: int8 on the rows' own steps, and |centre|^2 / 2.
     let cent_codes: Vec<i8> = cent.iter().enumerate().map(|(i, &c)| (c / step[i % cd]).round().clamp(-127.0, 127.0) as i8).collect();
     let cent_meta: Vec<[f32; 4]> = cent.chunks_exact(cd).map(|c| [0.0, 0.0, 0.0, c.iter().map(|v| v * v).sum::<f32>() / 2.0]).collect();
@@ -599,8 +688,9 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
     let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
     let mut sk_numbers = vec![[0f32; 4]; if sk > 0 { n } else { 0 }]; // by place, until their largest are known
     for s in (0..n).step_by(BLOCK) {
+        check(cancel)?;
         let rows = s..(s + BLOCK).min(n);
-        block(vectors, d, rows.clone(), o.metric, Some(&mean), &mut buf);
+        block(input, rows.clone(), o.metric, Some(&mean), &mut v, &mut buf)?;
         let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
         bmax = norms.iter().fold(bmax, |m, n2| m.max(n2.sqrt()));
         let y = &mut rot[..rows.len() * dp];

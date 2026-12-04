@@ -4,13 +4,20 @@
 //! stored. In the rotated space (A = basis a, B = basis b) the inner product splits by level:
 //!     <A, B>  =  sum over levels of  <A_l, step * code_l>  +  <A_l, B_l - step * code_l>
 //! The first term is an integer dot product once A_l * step is rounded to int8 weights w with scale
-//! t, off by at most t/2 * sum|code|. The second is at most |A_l| * err (Cauchy-Schwarz; err is
-//! stored). Levels not read yet contribute at most |A_rest| * rho (rho is stored). Finally
-//! |<a, b> - <A, B>| <= kappa |a| |b|, where kappa = |I - basis' basis| was measured at build.
+//! t, off by at most t/2 * sum|code|. (Where one coordinate dominates the weights, what that
+//! rounding left is rounded again on its own grid: two integer dot products, off by at most the
+//! largest of what is left after both, measured, times sum|code|; see `int8_weights`.) The
+//! second is at most |A_l| * err (Cauchy-Schwarz; err is stored). Levels not read yet contribute
+//! at most |A_rest| * rho (rho is stored). Finally |<a, b> - <A, B>| <= kappa |a| |b|, where
+//! kappa = |I - basis' basis| was measured at build.
 //! Every stored number is rounded the safe way, and `guard` covers the arithmetic of the scan:
-//! - Each level adds four f32 products and sums of terms no larger than M = |a| bmax + bmax^2, each
-//!   off by at most 2^-24 M, and the int8 weights' scale is an f64 rounded to f32 (another 2^-24 M
+//! - Each level adds four f32 products and sums of terms of about M = |a| bmax + bmax^2, each
+//!   off by at most 2^-24 M (the rounding slack `half` * sum|code| can be larger than M when the
+//!   steps differ widely between coordinates; its own f32 error is then a tiny share of the slack
+//!   it adds, so the bound only loosens), and the int8 weights' scale is an f64 rounded to f32 (another 2^-24 M
 //!   a level), so eight levels stay under 8 * 6 * 2^-24 M = 2.9e-6 M; the guard has 1e-5 M for it.
+//!   A level read with two sets of weights has one product and one sum more (and its leftover is
+//!   measured against the f32 scales, so no scale error): 8 * 8 * 2^-24 M = 3.8e-6 M at most.
 //! - The query is rotated in f32 (`rotate`); `rotation_error` bounds what that does to A, and the
 //!   guard has that times bmax.
 //! - The last pass sums in f32 too (`dot_codes`); its bound (`sum_error`) is added row by row.
@@ -25,6 +32,9 @@ use crate::build::FIRST_PIECES;
 use crate::{Sketch, Level, Metric, Segment};
 use std::collections::BinaryHeap;
 use std::ops::Range;
+
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 /// A row the search could not rule out, with bounds on its true squared distance (for `Cosine`,
 /// between the unit-length vectors: 2 - 2 cos).
@@ -44,6 +54,43 @@ pub struct Tolerance {
     pub relative: f64,
     /// ... and within this much, in squared-distance units.
     pub absolute: f64,
+}
+
+/// How a search that need not prove weighs what it cannot know (`search_with`). An `f64` is a
+/// `share` with the default `hedge`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tail {
+    /// The share of the worst case at which the part of a row not yet read is weighed: 1 proves,
+    /// less drops a row when it is that unlikely to be near enough (0.5 is the hosts' default).
+    pub share: f64,
+    /// Below a `share` of 1, the share of each final bound's half-width that counts at least: the
+    /// rows handed back are those whose bounds, narrowed around their centre, overlap the k-th
+    /// row's. More hands the host more rows to score and misses fewer neighbours (the default,
+    /// `HEDGE`, is 0.4; 1 keeps every overlap). A row keeps more of its bounds when what its
+    /// codes got wrong is likely to be a larger share of them (`SPREAD`). At a `share` of 1 it is
+    /// not used.
+    ///
+    /// Both go toward 1 as a search reads more of the lists: by the cube of the share of the
+    /// lists with rows it reads, of the way from what is asked to 1. A search of every list with
+    /// rows proves, whatever it was asked; one of a tenth of them is within 0.001 of what was
+    /// asked, one of half of them an eighth of the way to the proof.
+    pub hedge: f64,
+}
+
+impl From<f64> for Tail {
+    fn from(share: f64) -> Tail {
+        Tail { share, hedge: HEDGE }
+    }
+}
+
+impl Tail {
+    /// NaN proves (a share of 1, the widest hedge) and anything else is held to 0..=1. A NaN would
+    /// make every bound NaN and every row dismissed, a wrong answer with no error; above 1 only
+    /// wastes reads.
+    fn sane(self) -> Tail {
+        let sane = |x: f64| if x.is_nan() { 1.0 } else { x.clamp(0.0, 1.0) };
+        Tail { share: sane(self.share), hedge: sane(self.hedge) }
+    }
 }
 
 #[cfg(feature = "pages")]
@@ -78,13 +125,31 @@ pub fn touched() -> Vec<(usize, usize)> {
 
 /// Rows swept in one go once the pruning bar is set: several lists, when lists are short.
 const BATCH: usize = 512;
+/// Rows that go on a level at a time to their end: how many rows ahead their deeper levels are asked for.
+const ROW_AHEAD: usize = 16;
+/// Under a sparse filter, how many of the rows it keeps are asked for ahead of the one scored.
+const SPARSE_AHEAD: usize = 16;
 /// First-level bytes past which a partial search asks for its next lists ahead of reading them.
 // ponytail: one number for every machine (twice an M4's second-level cache); read the cache size if it matters.
 const READ_AHEAD_FROM: usize = 32 << 20;
 /// In a search that already drops rows without proof, the share of a row's final bounds' width
-/// that still counts as overlap with the k-th row's (measured: 0.2 loses nothing in 1,000 queries
-/// and hands the host 12 rows for 10 instead of 18; 0 loses 0.9% of neighbours).
-const HEDGE: f64 = 0.25;
+/// that still counts as overlap with the k-th row's, by default (`Tail::hedge`; a row can keep
+/// more: `SPREAD`). On Cohere's 10M rows (300 queries, `tail` 0.5) the hedge is all that such a
+/// search loses to a proof at the same lists. At 0.25 recall stalled short of the proof's 0.9890
+/// / 0.9973 / 0.9990 at 512 / 1,024 / 2,048 lists, at 0.9773 / 0.9853 / 0.9870 (likely because
+/// the more rows lie near the k-th, the more of them have bounds centred below their distance, and
+/// those set the k-th narrowed top below some true neighbours' narrowed bounds). At 0.4 it is 0.9883 / 0.9967 / 0.9983, for 21 rows for the host to
+/// score at 512 lists instead of 16 (25 at 0.5, which is the proof's recall) and no slower in
+/// median. On the 1M rows any hedge from 0.25 finds what a proof does; 0.4 hands the host 14.5
+/// rows for 10 instead of 13.0.
+const HEDGE: f64 = 0.4;
+/// In a search that already drops rows without proof, how many standard deviations of what a row's
+/// codes got wrong its narrowed bounds keep at least, whatever the hedge (`scan`'s `spread`).
+/// Measured on the rows a search finished, the truth lay within 1.9 of them of the bounds' centre
+/// for 999 in 1,000 on 6,000 rows of rank 3 in 16 dimensions, and within 1.7 on rows with one
+/// coordinate of 1,000 times the variance of the others (where nearly all of the error is in that
+/// coordinate, and most rows are near one deviation one way or the other).
+const SPREAD: f64 = 2.0;
 /// One list in this many of those a search reads goes first, nearest first, to set the bar.
 const SEED_SHARE: usize = 8;
 /// What a row is allowed for before it is dismissed on its sketch, per unit of `tail`. Two things
@@ -95,14 +160,73 @@ const SEED_SHARE: usize = 8;
 /// SKETCH_MEAN T + SKETCH_DEVIATIONS sqrt(sd^2 + (SKETCH_SPREAD T)^2) reaches the bar: at the
 /// default tail of 0.5 that is two standard deviations of the two together. (With nothing past the
 /// sketch it is two of the sketch's; with an exact sketch, 0.45 T, about the half of T the levels'
-/// own rule allows. Measured on 100k rows at 64 / 256 / 512 lists: 2.5 deviations lose nothing and
-/// pass 871 / 1,391 / 1,620 rows a query; 2 lose 2 neighbours in 10,000 and pass 596 / 848 / 939;
-/// 1.5 lose 8 to 14 in 10,000 and pass 457 / 604 / 650.)
+/// own rule allowed when this was measured; `levels_tail` has since raised the first level's to 0.75.
+/// Measured on 100k rows at 64 / 256 / 512 lists: 2.5 deviations lose nothing and pass 871 /
+/// 1,391 / 1,620 rows a query; 2 lose 2 neighbours in 10,000 and pass 596 / 848 / 939; 1.5 lose
+/// 8 to 14 in 10,000 and pass 457 / 604 / 650.)
 const SKETCH_DEVIATIONS: f64 = 4.0;
-/// Whether this build sweeps sketches sixteen rows at a time: NEON, or SSSE3's pshufb (x86-64-v2 and up).
-const SKETCH_KERNEL: bool = cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3")));
+/// Whether this machine sweeps sketches of `dims` coordinates sixteen rows at a time: NEON, or
+/// pshufb (SSSE3, x86-64-v2 and up; found when the program runs, so a baseline build has it too).
+/// The kernels add a row's lookups, at most 254 for eight coordinates, in 16 bits.
+fn sketch_kernel(dims: usize) -> bool {
+    let fits = dims / 8 * 254 <= u16::MAX as usize;
+    #[cfg(target_arch = "x86_64")]
+    return fits && x86::isa() >= x86::Isa::Ssse3;
+    #[cfg(not(target_arch = "x86_64"))]
+    return fits && cfg!(target_arch = "aarch64");
+}
 const SKETCH_MEAN: f64 = 0.4;
+/// In a search that guesses, about the most rows it reads past their sketches, as a share of the
+/// rows it sweeps, per row asked for: of the nearest lists' (`SEED_PAST_SHARE`) and of the rest's. When
+/// more pass, only the rows the sketch allows most are read. On Cohere's 10M rows (300 queries,
+/// 256 lists) the median query passes 19% of the nearest lists' rows and 1.9% of the rest's, but a
+/// tenth of them, whose neighbours are far, pass 72% and 39% or more: they read 133,000 rows past
+/// their sketches against 8,600, and take four times as long. The rows a search found were among
+/// the first 3,800 by what the sketch allows in 99 cases in 100 (512 lists). At k = 10 these are
+/// 25% and 4.5%: at 64 to 2,048 lists they find every neighbour the search did without them, the
+/// slowest tenth read 19,000 rows instead of 133,000, and 15% and 3% lost one in 3,000. The share
+/// goes toward all of them as a search reads more of the lists, as `Tail` does (divided by 1 less
+/// the cube of the share read), so a search of every list reads what it always did. A round may
+/// let through `PAST_LEAST` rows per row asked for whatever its share: Cohere's 1M rows in lists
+/// of 64 lost up to one neighbour in 1,000 at 32 to 128 lists with none (one in 3,000 with 20).
+const SEED_PAST_SHARE: f64 = 0.025;
+const PAST_SHARE: f64 = 0.0045;
+const PAST_LEAST: f64 = 50.0;
+/// The share holds only where the levels set apart most of the rows the sketches let through, so
+/// that what the sketch allows a row says which of them could be near. Where the bounds are wide
+/// for every row (heavy tails, rows of very different lengths, clusters of very different sizes
+/// and spreads), nearly all of them go past every level and the host's scoring picks among them:
+/// reading only those the sketch allows most then decides the result. On 200,000 rows of Student's
+/// t with 1.5 degrees of freedom in 32 dimensions, recall at k = 10 fell from 0.995 to 0.950 at
+/// 128 lists (and from 0.96 to 0.82 at k = 1 for queries three times as far out, falling as
+/// lists were added); on 200,000 rows in clusters of very different sizes, from 0.933 to 0.903 at
+/// 512 lists. So once more than `PAST_FINISHED` of the rows read past their sketches went past
+/// every level, a search reads every row its sketches let through (`past_unranked`). That is
+/// judged on no fewer rows than a round may let through whatever its share (`PAST_LEAST` per row
+/// asked for): before then nothing is left out anyway, and the first rows, met while the bar is
+/// still loose, go past every level far more often than the rest. On Cohere's 10M rows (1,000
+/// queries, 16 to 2,048 lists) the most that ever went that far, judged from 50 rows on, is 45%
+/// at k = 10, 46% at k = 40 and 65% at k = 100, where 29 queries in 1,000 gave up the share
+/// though their levels set apart most of the rows, and together read up to 39% more rows past
+/// their sketches (the same results but for one query at 64 lists); judged from `PAST_LEAST` per
+/// row asked for on, it is 10%, 28%, 28% and 29% at k = 1, 10, 40 and 100. On Cohere's 1M rows
+/// no search comes near it: at 16 to 1,024 lists the median share that went that far is 6% to
+/// 12%, and the most a third. On the sets it guards the share stays above half well past that
+/// many rows, and they find the same neighbours as when it was judged from 50.
+const PAST_FINISHED: f64 = 0.5;
+/// The share is per row asked for, but a search asked for fewer than `PAST_ASKED` rows reads as
+/// many as one asked for that many: the sketch ranks a search's nearest row no better than its
+/// tenth. (Per row, k = 1 found one in 100 fewer nearest rows at each of 32, 64 and 128 lists on
+/// 200,000 rows in 40 tight clusters, where `PAST_FINISHED` does not come into it.)
+const PAST_ASKED: usize = 10;
 const SKETCH_SPREAD: f64 = 0.25;
+
+/// Whether the levels set apart too few of the rows read past their sketches (`read`, of which
+/// `finished` went past every level) for what the sketch allows them to choose which are read:
+/// more than `PAST_FINISHED` went that far, of at least `least` (see there).
+fn past_unranked(read: usize, finished: usize, least: f64) -> bool {
+    read as f64 >= least && finished as f64 > PAST_FINISHED * read as f64
+}
 
 /// Rows added to a segment after it was built: encoded with the segment's own basis and steps
 /// (`Segment::encode`), filed under its lists, and laid out as the segment lays out its own, so
@@ -217,21 +341,82 @@ pub struct Scratch {
     /// Rows whose sketch did not dismiss them (they were then read as `swept` counts every row).
     pub passed: u64,
     past: Vec<usize>, // rows of a batch that passed their sketch
+    seen: Vec<i32>,   // past the nearest lists, the most the sketch allows each row it did not dismiss (as `key` makes it)
     alive: Vec<(f32, usize, f32)>, // (bound, row, certain part)
     reach: Vec<f32>,                // per list, how near its centre is
     keys: Vec<i32>,
-    rows: Vec<usize>,
+    rows: Vec<usize>,  // under a sparse filter, the rows it keeps of each list read, list after list
+    picked: Vec<usize>, // ... the i-th list's being rows[picked[i]..picked[i + 1]]
 }
 
 /// What a query needs per level: int8 weights and the multipliers of the row's numbers.
 struct QLevel {
     w: Vec<i8>,
     scale: f32, // times the integer dot product
+    /// A second set of int8 weights for what rounding `w` left over, or none: a level whose weights
+    /// one coordinate dominates rounds all the others coarsely on its grid (`int8_weights`).
+    fine: Vec<i8>,
+    fine_scale: f32, // times the integer dot product with `fine`
     half: f32,  // times the row's l1: what rounding the weights can add
     norm: f32,  // |A[lo..hi]|, times the row's err
-    rest: f32,  // |A[hi..]| (times `tail`), times the row's rho
+    rest: f32,  // |A[hi..]| (times `levels_tail`), times the row's rho
     proof: f32, // |A[hi..]| itself: what the row's rho is weighed at when a dismissal has to be a proof
     precise: f64, // what `dot_codes` can be off by on this level, as a share of sum |c w|
+}
+
+/// A level whose largest weight is more than this many times the mean size of its others is read
+/// with two sets of int8 weights (`int8_weights`): one set would leave the others fewer than four
+/// of its 127 steps on average. Measured, the first level of Cohere's embeddings at 10M rows is at
+/// 168 to 575 (300 queries) and its other levels at 9 at most; at 1M rows every level is at 27 at
+/// most, so those are read as before.
+const TWO_TERMS_FROM: f64 = 32.0;
+
+/// What a level weighs a row's unread part at, in a search that weighs it at `tail` (and its
+/// sketch at `tail` too). The first level: halfway from there to the proof's 1, so 0.75 at the
+/// default 0.5. Once its rounding is small (two sets of weights), the unread part is most of what
+/// a row's bound leaves open after one level, and it needs the larger share: measured on Cohere's
+/// 10M rows (300 queries), 0.5 loses 0.23% of the neighbours at 512 and 2,048 lists (recall 0.9773
+/// to 0.9750, 0.9870 to 0.9847) and 0.75 none (0.6 loses one in 3,000). The levels after it read
+/// what the first left open and need no more than `tail`: there the same neighbours are found with
+/// 0.5 as with 0.75, at 16 to 2,048 lists on the 10M rows and 16 to 1,024 on the 1M (both list
+/// counts), and the rows read past the second level fall from 21,937 to 4,868 a query at 512
+/// lists on the 10M rows (0.4 loses one neighbour in 3,000).
+fn levels_tail(tail: f64, level: usize) -> f64 {
+    if tail < 1.0 && level == 0 { (1.0 + tail) / 2.0 } else { tail }
+}
+
+/// A level's weights (A_l times the steps) as int8: (w, scale, fine, fine scale, half), so that
+/// <weights, code> is scale <w, code> + fine scale <fine, code>, give or take half sum |code|.
+///
+/// One set of weights is rounded on a grid of (largest weight) / 127, which is off by half a step
+/// of that grid at most. When one coordinate dominates (Cohere's first principal component at
+/// 10M rows: seven times the second), that grid is coarse for all the others and the rounding is
+/// most of what the level leaves unknown. Then what the first rounding left is rounded again, on
+/// its own grid, and `half` is the largest of what is left after both, measured: about 1/254 of
+/// the first grid's half step at most, for a second dot product a row.
+fn int8_weights(w: &[f64]) -> (Vec<i8>, f32, Vec<i8>, f32, f32) {
+    let up = |x: f64| (x as f32).next_up();
+    let big = w.iter().fold(0f64, |m, x| m.max(x.abs()));
+    let t = (big / 127.0).max(1e-300);
+    let coarse: Vec<i8> = w.iter().map(|x| (x / t).round() as i8).collect();
+    let one = |coarse| (coarse, t as f32, Vec::new(), 0.0, up(t / 2.0));
+    // the mean size of the others
+    let others = (w.iter().map(|x| x.abs()).sum::<f64>() - big) / (w.len().max(2) - 1) as f64;
+    if big <= TWO_TERMS_FROM * others {
+        return one(coarse);
+    }
+    // What the first weights leave, against the scale the scan multiplies by (an f32), exactly
+    // but for the f64 rounding of each difference (2^-53 of at most `big`).
+    let scale = t as f32;
+    let left: Vec<f64> = w.iter().zip(&coarse).map(|(x, &c)| x - scale as f64 * c as f64).collect();
+    let fine_scale = (left.iter().fold(0f64, |m, x| m.max(x.abs())) / 127.0) as f32;
+    if !fine_scale.is_normal() {
+        return one(coarse); // nothing left to round (or too little for an f32 scale)
+    }
+    // (|x| / fine_scale stays below 127.5, so no fine weight is -128)
+    let fine: Vec<i8> = left.iter().map(|x| (x / fine_scale as f64).round() as i8).collect();
+    let rest = left.iter().zip(&fine).fold(0f64, |m, (x, &f)| m.max((x - fine_scale as f64 * f as f64).abs()));
+    (coarse, scale, fine, fine_scale, up(rest + 4.0 * f64::EPSILON * big))
 }
 
 /// What a query needs to read rows' sketches (`build::sketch`): kappa <A, s> + base, plus the
@@ -250,12 +435,13 @@ struct QSketch {
     head2: f32, // |A|^2 over the sketch's coordinates
 }
 
-/// The sketches of one list, a row at a time: `keep(row)` for each row of `rows` (the list's, in
-/// blocks from `s.off[list]`) that its sketch does not put below `cut`. `reach` is the list's
+/// The sketches of one list, a row at a time: `keep(row, ub)` for each row of `rows` (the list's, in
+/// blocks from `s.off[list]`) that its sketch does not put below `cut`, where `ub + reach` is the
+/// most the sketch allows the row (what is compared with `cut`). `reach` is the list's
 /// <A, centre> - |centre|^2 / 2. What `sketch_sweep` must equal; it is the kernel on machines
 /// without one written by hand.
-#[cfg_attr(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3")), allow(dead_code))]
-fn sketch_sweep_plain(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) {
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn sketch_sweep_plain(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) {
     let (vecs, away) = (s.dims / 8, (q.head2 - 2.0 * reach).max(0.0).sqrt());
     for (i, r) in rows.enumerate() {
         let block = &s.blocks[(s.off[list] as usize + i / 16) * s.block_bytes()..][..s.block_bytes()];
@@ -264,16 +450,44 @@ fn sketch_sweep_plain(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, 
         let (x, y) = (number(2) as f32 * (q.eps * away), number(3) as f32 * q.wide);
         let ub = fma(fma(number(0) as f32 * fma(-q.drop, sum as f32, q.lift), number(1) as i16 as f32, q.base), number(3) as f32, q.mid) + fma(x * x, y, y).sqrt();
         if ub >= cut - reach {
-            keep(r);
+            keep(r, ub);
         }
     }
+}
+
+/// An integer that sorts as the float does (`unkey` undoes it): selecting among bare integers is
+/// fast.
+fn key(x: f32) -> i32 {
+    (x.to_bits() as i32) ^ (((x.to_bits() as i32) >> 31) & 0x7fff_ffff)
+}
+
+fn unkey(k: i32) -> f32 {
+    f32::from_bits((k ^ ((k >> 31) & 0x7fff_ffff)) as u32)
+}
+
+/// The `rank`-th largest of `keys` (the largest is the first; `rank` is 1..=keys.len()), with
+/// the `rank` largest moved to the front.
+fn nth_largest(keys: &mut [i32], rank: usize) -> f32 {
+    unkey(*keys.select_nth_unstable_by(rank - 1, |a, b| b.cmp(a)).1)
+}
+
+/// The bar of a round of lists past the nearest (`scan`): `most` at the `rank`-th of what the
+/// sketches allow the rows seen, and `guard` at the 4 `rank`-th, below which no row is kept.
+/// (Rows dropped level with `guard` do not change either bar to come: as many as 4 `rank` are
+/// kept above it.)
+fn round_check(seen: &mut Vec<i32>, rank: usize, most: &mut f32, guard: &mut f32) {
+    if seen.len() > 4 * rank {
+        *guard = nth_largest(seen, 4 * rank);
+        seen.truncate(4 * rank);
+    }
+    *most = if seen.len() > rank { nth_largest(seen, rank) } else { *guard };
 }
 
 /// `sketch_sweep_plain`, sixteen rows at a time where written by hand: a block's bytes are looked
 /// up in the query's tables a register of sixteen rows at a time (a nibble indexes a table of
 /// sixteen), the sums are carried in 16 bits, and the rows' four numbers and one comparison are
 /// done four rows at a time. A row costs about twenty instructions and 32 bytes.
-fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize)) {
+fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach: f32, cut: f32, keep: &mut impl FnMut(usize, f32)) {
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::*;
@@ -319,67 +533,23 @@ fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach:
                     let ub = vaddq_f32(known, vsqrtq_f32(vfmaq_f32(vmulq_f32(x, x), y, y)));
                     let pass = vcgeq_f32(ub, cuts);
                     if vmaxvq_u32(pass) != 0 {
-                        let mut m = [0u32; 4];
+                        let (mut m, mut u) = ([0u32; 4], [0f32; 4]);
                         vst1q_u32(m.as_mut_ptr(), pass);
-                        for r in (0..4).filter(|&j| m[j] != 0).map(|j| rows.start + 16 * i + 4 * g + j).filter(|&r| r < rows.end) {
-                            keep(r);
+                        vst1q_f32(u.as_mut_ptr(), ub);
+                        for j in (0..4).filter(|&j| m[j] != 0 && rows.start + 16 * i + 4 * g + j < rows.end) {
+                            keep(rows.start + 16 * i + 4 * g + j, u[j]);
                         }
                     }
                 }
             }
         }
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
-    {
-        // The same sweep on pshufb, which is the same table lookup. (ponytail: 128 bits at a time;
-        // on AVX2 one shuffle can do a byte's two lookups, low nibbles in one half of the
-        // register and high in the other. Worth writing once there is an x86 machine to time it on.)
-        use std::arch::x86_64::*;
-        let (vecs, bytes) = (s.dims / 8, s.block_bytes());
-        let blocks = s.off[list] as usize..s.off[list + 1] as usize;
-        assert!(q.tables.len() == 2 * vecs && blocks.end * bytes <= s.blocks.len() && rows.len() <= 16 * blocks.len());
-        let away = (q.head2 - 2.0 * reach).max(0.0).sqrt();
-        // SAFETY: every block read is inside `s.blocks` (asserted), 16 vecs bytes of bits and 128 of numbers each.
-        unsafe {
-            let (lift, drop, base, eps, mid, wide, cuts) = (_mm_set1_ps(q.lift), _mm_set1_ps(-q.drop), _mm_set1_ps(q.base), _mm_set1_ps(q.eps * away), _mm_set1_ps(q.mid), _mm_set1_ps(q.wide), _mm_set1_ps(cut - reach));
-            let (low, zero, tables) = (_mm_set1_epi8(15), _mm_setzero_si128(), q.tables.as_ptr().cast::<__m128i>());
-            // a + b c, rounded as `fma` rounds it in this build
-            let fma = |a: __m128, b: __m128, c: __m128| -> __m128 {
-                #[cfg(target_feature = "fma")]
-                return _mm_fmadd_ps(b, c, a);
-                #[cfg(not(target_feature = "fma"))]
-                return _mm_add_ps(a, _mm_mul_ps(b, c));
-            };
-            for (i, b) in blocks.enumerate() {
-                let block = s.blocks.as_ptr().add(b * bytes);
-                let (mut lo, mut hi) = (zero, zero);
-                for v in 0..vecs {
-                    let x = _mm_loadu_si128(block.add(16 * v).cast());
-                    // (there is no shift of bytes: shift 16-bit lanes and mask what crossed over)
-                    let t = _mm_add_epi8(_mm_shuffle_epi8(_mm_loadu_si128(tables.add(2 * v)), _mm_and_si128(x, low)), _mm_shuffle_epi8(_mm_loadu_si128(tables.add(2 * v + 1)), _mm_and_si128(_mm_srli_epi16(x, 4), low)));
-                    lo = _mm_add_epi16(lo, _mm_unpacklo_epi8(t, zero));
-                    hi = _mm_add_epi16(hi, _mm_unpackhi_epi8(t, zero));
-                }
-                let numbers = block.add(16 * vecs).cast::<__m128i>(); // kappa, base, eps, rho: two registers of eight rows each
-                for g in 0..4 {
-                    // rows 4g..4g + 4 of a register of eight 16-bit values, as four 32-bit ones
-                    let four = |v: __m128i| if g % 2 == 0 { _mm_unpacklo_epi16(v, zero) } else { _mm_unpackhi_epi16(v, zero) };
-                    let number = |k: usize| _mm_cvtepi32_ps(four(_mm_loadu_si128(numbers.add(2 * k + g / 2))));
-                    let b16 = _mm_loadu_si128(numbers.add(2 + g / 2));
-                    let signed = _mm_cvtepi32_ps(_mm_srai_epi32(if g % 2 == 0 { _mm_unpacklo_epi16(b16, b16) } else { _mm_unpackhi_epi16(b16, b16) }, 16));
-                    let (x, rho) = (_mm_mul_ps(number(2), eps), number(3));
-                    let y = _mm_mul_ps(rho, wide);
-                    let known = fma(fma(_mm_mul_ps(number(0), fma(drop, _mm_cvtepi32_ps(four(if g < 2 { lo } else { hi })), lift)), signed, base), rho, mid);
-                    let ub = _mm_add_ps(known, _mm_sqrt_ps(fma(_mm_mul_ps(x, x), y, y)));
-                    let pass = _mm_movemask_ps(_mm_cmpge_ps(ub, cuts));
-                    for r in (0..4).filter(|&j| pass >> j & 1 == 1).map(|j| rows.start + 16 * i + 4 * g + j).filter(|&r| r < rows.end) {
-                        keep(r);
-                    }
-                }
-            }
-        }
+    // x86: pshufb, 128 or 256 bits at a time, as the machine has it (`x86::sketch_sweep`)
+    #[cfg(target_arch = "x86_64")]
+    if !x86::sketch_sweep(x86::isa(), s, list, rows.clone(), q, reach, cut, keep) {
+        sketch_sweep_plain(s, list, rows, q, reach, cut, keep)
     }
-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     sketch_sweep_plain(s, list, rows, q, reach, cut, keep)
 }
 
@@ -439,27 +609,42 @@ fn sum_error(depth: usize) -> f64 {
 fn dot_f32(b: &[f32], a: &[f32]) -> f32 {
     let mut s = [0f32; 16];
     let (cb, ca) = (b.chunks_exact(16), a.chunks_exact(16));
-    let tail: f32 = cb.remainder().iter().zip(ca.remainder()).map(|(&b, &a)| b * a).sum();
+    let (rb, ra) = (cb.remainder(), ca.remainder());
     for (b, a) in cb.zip(ca) {
         for i in 0..16 {
             s[i] = fma(s[i], b[i], a[i]);
         }
     }
+    finish_dot(&s, rb, ra)
+}
+
+/// The end of `dot_f32`: its sixteen running sums added up in order, plus the products past the
+/// last sixteen (`b` and `a` are those).
+#[inline(always)]
+fn finish_dot(s: &[f32; 16], b: &[f32], a: &[f32]) -> f32 {
+    let tail: f32 = b.iter().zip(a).map(|(&b, &a)| b * a).sum();
     s.iter().sum::<f32>() + tail
 }
 
 /// A = basis a in f32, each coordinate in sixteen running sums; the rounding this leaves in A is
 /// `rotation_error`. Where written by hand, four rows go at a time so each piece of `a` is loaded
 /// once for the four: loads, not multiplications, are what a matrix-vector product waits for.
+/// (NEON, and x86 with AVX2 or AVX-512, do the same sums in the same order: the same A, bit for
+/// bit, and on x86 built with FMA the same A as on ARM.)
 fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
     let d = a.len();
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = x86::rotate(x86::isa(), basis, a) {
+        return out;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::*;
         debug_assert!(basis.len() % (4 * d) == 0, "the padded dimension is a multiple of 16");
         let mut out = Vec::with_capacity(basis.len() / d);
         for block in basis.chunks_exact(4 * d) {
-            // SAFETY: every load is of 4 floats starting below d - 3 in `a` or in a d-long row of the block.
+            // SAFETY: every load is of 4 floats starting below d - 3 in `a` or in a d-long row of the block;
+            // every store is of 4 floats at 4 v < 16 in `sums`.
             unsafe {
                 let (p, q) = (block.as_ptr(), a.as_ptr());
                 let mut s = [[vdupq_n_f32(0.0); 4]; 4];
@@ -474,8 +659,10 @@ fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
                     j += 16;
                 }
                 for (r, s) in s.iter().enumerate() {
-                    let tail: f32 = (j..d).map(|j| block[r * d + j] * a[j]).sum();
-                    out.push((vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3]))) + tail) as f64);
+                    // the sixteen sums added up in `dot_f32`'s order (lane i of s[v] is its s[4 v + i])
+                    let mut sums = [0f32; 16];
+                    s.iter().enumerate().for_each(|(v, &x)| vst1q_f32(sums.as_mut_ptr().add(4 * v), x));
+                    out.push(finish_dot(&sums, &block[r * d + j..(r + 1) * d], &a[j..]) as f64);
                 }
             }
         }
@@ -491,6 +678,32 @@ fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
 /// at most `sum_error` |row| |a|; and there are dp coordinates.
 fn rotation_error(d: usize, dp: usize, kappa: f64) -> (f64, f64) {
     ((dp as f64).sqrt() * sum_error(d / 16 + 17) * (1.0 + kappa).sqrt() * 1.01, (dp as f64).sqrt() * d as f64 * 1.5e-45)
+}
+
+/// `dot` for a single row, where the scan goes a row at a time: on x86 the machine's own
+/// instructions, chosen when the program runs (exact, so the same number).
+#[inline(always)]
+fn dot_row(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(x) = x86::dot(x86::isa(), a, b) {
+        return x;
+    }
+    dot(a, b)
+}
+
+/// `dot_codes` of one row on each of `levels`, with the weights of every coordinate (`w`): what
+/// `bounds` adds up. On x86 one kernel does every level of the row, the levels' sums in flight
+/// together; each level's number is `dot_codes`', bit for bit.
+#[inline(always)]
+fn level_sums(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86::level_sums(x86::isa(), levels, r, w, out) {
+        return;
+    }
+    for (l, o) in levels.iter().zip(out.iter_mut()) {
+        let width = l.hi - l.lo;
+        *o = dot_codes(&l.codes[r * width..][..width], &w[l.lo..l.hi]);
+    }
 }
 
 /// <codes, w> for unrounded weights, in f32 in sixteen running sums (off by `sum_error`).
@@ -554,6 +767,10 @@ fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if x86::rank::<P>(x86::isa(), cent, w, scale, out) {
+        return;
+    }
     for (i, o) in out.iter_mut().enumerate().skip(done) {
         *o = scale * dot(&cent.codes[i * 16 * P..][..16 * P], w) as f32 - cent.meta[i][3];
     }
@@ -575,8 +792,33 @@ fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
 #[inline(always)]
 fn first_of(l: &Level, q: &QLevel, r: usize, rest: f32) -> (f32, f32) {
     let (w, [l1, err, rho, half]) = (l.hi - l.lo, l.meta[r]);
-    let known = fma(fma(q.scale * dot(&l.codes[r * w..][..w], &q.w) as f32, q.half, l1), q.norm, err);
+    let codes = &l.codes[r * w..][..w];
+    let known = q.scale * dot(codes, &q.w) as f32;
+    let known = if q.fine.is_empty() { known } else { fma(known, q.fine_scale, dot(codes, &q.fine) as f32) };
+    let known = fma(fma(known, q.half, l1), q.norm, err);
     (fma(known, rest, rho) - half, known)
+}
+
+/// The first level of some rows, wherever they are, in the order given: `each(row, ub, known)`
+/// for every one, (ub, known) as `first_of` gives them for `q.rest`. Where written by hand, four
+/// rows go at a time, as `first_level` takes them, bit for bit the same.
+fn first_rows(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! pick {
+            ($($pieces:literal)*) => {
+                match q.w.len() / 16 {
+                    $($pieces => if x86::first_rows::<$pieces>(x86::isa(), l, rows, q, each) { return },)*
+                    _ => {}
+                }
+            };
+        }
+        pick!(1 2 3 4 5 6 7 8 10 12 16 24);
+    }
+    for &r in rows {
+        let (ub, known) = first_of(l, q, r, q.rest);
+        each(r, ub, known);
+    }
 }
 
 /// The first level of runs of rows, for a width (16 P) known at compile time so the query's
@@ -591,6 +833,10 @@ fn first_of(l: &Level, q: &QLevel, r: usize, rest: f32) -> (f32, f32) {
 #[inline(always)]
 fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
     assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P);
+    #[cfg(target_arch = "x86_64")]
+    if x86::first_level::<P>(x86::isa(), l, runs, q, cut, keep) {
+        return;
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
     // SAFETY: the weights hold 16 P bytes.
     let (w, scale, half, norm, rest, cuts) = unsafe {
@@ -604,7 +850,7 @@ fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, c
         #[allow(unused_mut)]
         let mut r = run.start; // rows below r are done
         #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-        while r < run.end && run.len() >= 4 {
+        while r < run.end && run.len() >= 4 && q.fine.is_empty() {
             let g = r.min(run.end - 4); // the four rows g..g + 4 are in the run
             // SAFETY: rows g..g + 4 exist: 16 P bytes of codes and four floats each.
             unsafe {
@@ -651,17 +897,27 @@ fn first_level(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mu
 /// loop over the survivors of a list, instead of each survivor walking the levels on its own, is
 /// what makes a survivor cheap.
 #[inline(always)]
-fn next_level_with(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>, dot_of: impl Fn(usize) -> i32) {
+fn next_level_with(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>, dots_of: impl Fn(usize) -> (i32, i32)) {
     let mut kept = 0;
     for i in 0..alive.len() {
         let (_, r, known) = alive[i];
-        let [l1, err, rho, half] = l.meta[r];
-        let known = fma(fma(fma(known, q.scale, dot_of(r) as f32), q.half, l1), q.norm, err);
-        let ub = fma(known, q.rest, rho) - half;
+        let (dot, fine) = dots_of(r);
+        let (ub, known) = grow(l, q, r, known, dot, fine);
         alive[kept] = (ub, r, known);
         kept += (ub >= cut) as usize; // no branch to mispredict
     }
     alive.truncate(kept);
+}
+
+/// A row's (ub, known) once this level is read, from what was known before and its dot products
+/// with the weights and with the fine weights (not read if the level has none).
+#[inline(always)]
+fn grow(l: &Level, q: &QLevel, r: usize, known: f32, dot: i32, fine: i32) -> (f32, f32) {
+    let [l1, err, rho, half] = l.meta[r];
+    let known = fma(known, q.scale, dot as f32);
+    let known = if q.fine.is_empty() { known } else { fma(known, q.fine_scale, fine as f32) };
+    let known = fma(fma(known, q.half, l1), q.norm, err);
+    (fma(known, q.rest, rho) - half, known)
 }
 
 /// `next_level_with` for a width (16 P) known at compile time, the query's weights in registers.
@@ -673,6 +929,7 @@ fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec
     let w: [int8x16_t; P] = std::array::from_fn(|p| unsafe { vld1q_s8(q.w.as_ptr().add(16 * p)) });
     next_level_with(l, q, cut, alive, |r| {
         assert!(r < l.meta.len());
+        // (one dot product: `next_level` sends a level with fine weights elsewhere)
         // SAFETY: the codes hold 16 P bytes for each of the level's rows, and r is one of them.
         unsafe {
             let row = l.codes.as_ptr().add(r * 16 * P);
@@ -683,7 +940,7 @@ fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec
                     s1 = vdotq_s32(s1, vld1q_s8(row.add(16 * p + 16)), w[p + 1]);
                 }
             }
-            vaddvq_s32(vaddq_s32(s0, s1))
+            (vaddvq_s32(vaddq_s32(s0, s1)), 0)
         }
     });
 }
@@ -691,7 +948,7 @@ fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec
 fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
     let w = l.hi - l.lo;
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    {
+    if q.fine.is_empty() {
         macro_rules! pick {
             ($($pieces:literal)*) => {
                 match w / 16 {
@@ -702,7 +959,22 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
         }
         pick!(1 2 3 4 5 6 7 8 10 12 16 24 32);
     }
-    next_level_with(l, q, cut, alive, |r| dot(&l.codes[r * w..][..w], &q.w));
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! pick {
+            ($($pieces:literal)*) => {
+                match w / 16 {
+                    $($pieces => if x86::next_level::<$pieces>(x86::isa(), l, q, cut, alive) { return },)*
+                    _ => {}
+                }
+            };
+        }
+        pick!(1 2 3 4 5 6 7 8 10 12 16 24 32);
+    }
+    next_level_with(l, q, cut, alive, |r| {
+        let codes = &l.codes[r * w..][..w];
+        (dot_row(codes, &q.w), if q.fine.is_empty() { 0 } else { dot_row(codes, &q.fine) })
+    });
 }
 
 /// Asks for the cache lines of a level's row before they are needed.
@@ -720,7 +992,14 @@ fn prefetch(l: &Level, r: usize) {
         }
         std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) m, options(nostack, preserves_flags, readonly));
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let w = l.hi - l.lo;
+        let (c, m) = (l.codes[r * w..][..w].as_ptr(), &l.meta[r]);
+        (0..w).step_by(64).for_each(|o| x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(c.wrapping_add(o).cast()));
+        x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>((m as *const [f32; 4]).cast());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = (l, r);
 }
 
@@ -739,15 +1018,21 @@ fn prefetch_rows(l: &Level, rows: Range<usize>) {
 #[inline(always)]
 fn prefetch_span<T>(span: &[T]) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: prfm only hints; the addresses are inside the slice.
+    // SAFETY: prfm only hints; the addresses are inside the slice. (The step past the last one
+    // wraps rather than `add`s: it can land beyond the end of the allocation.)
     unsafe {
         let (mut at, end) = (span.as_ptr().cast::<u8>(), span.as_ptr().add(span.len()).cast::<u8>());
         while at < end {
             std::arch::asm!("prfm pldl2keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
-            at = at.add(64);
+            at = at.wrapping_add(64);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let at = span.as_ptr().cast::<u8>();
+        (0..size_of_val(span)).step_by(64).for_each(|o| x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T1 }>(at.wrapping_add(o)));
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = span;
 }
 
@@ -816,26 +1101,29 @@ impl Segment<'_> {
         self.search_with(query, k, probes, tol, include, 1.0, scratch)
     }
 
-    /// `search`, weighing the part of each row not yet read at `tail` times its worst case. 1.0
-    /// proves. Less is a calibrated estimate for approximate search: a row can be dismissed that a
-    /// proof would keep (when its unread part is more aligned with the query's than `tail`), and
-    /// the bounds of the rows returned are still true bounds.
+    /// `search`, weighing the part of each row not yet read at `tail` times its worst case (on
+    /// the first level, halfway from there to 1: `levels_tail`), and with the hedge `tail` names
+    /// (`Tail`; an `f64` is a share with the default hedge). A share of 1.0 proves. Less is a
+    /// calibrated estimate for approximate search: a row can be dismissed that a proof would keep
+    /// (when its unread part is more aligned with the query's than that), and the bounds of the
+    /// rows returned are still true bounds. Both go toward 1 as more of the lists are read
+    /// (`Tail`): a search of every list proves whatever the tail.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail, None, &[], scratch)
+    pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, scratch: &mut Scratch) -> Vec<Hit> {
+        self.scan(query, k, probes, tol, include, tail.into().sane(), None, &[], scratch)
     }
 
     /// `search_with` over the segment's rows and rows added since (`also`: the rows, and optionally a
     /// bit per added row in their own order to restrict the search to). An added row is read as
     /// any other: it is filed under one of the segment's lists and bounded by the same proof.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail, None, also, scratch)
+    pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        self.scan(query, k, probes, tol, include, tail.into().sane(), None, also, scratch)
     }
 
     /// `within` over the segment's rows and rows added since.
     pub fn within_also(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), also, scratch)
+        self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), also, scratch)
     }
 
     /// Every row that may be within `radius2` (a squared distance) of the query: all rows whose
@@ -843,13 +1131,25 @@ impl Segment<'_> {
     /// below `radius2` too is certainly inside; the host scores the others. Every list is read and
     /// every dismissal is a proof, so no row inside is missed.
     pub fn within(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), &[], scratch)
+        self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), &[], scratch)
+    }
+
+    /// The share of the lists with rows (the segment's, or rows added since) that a search of
+    /// `probes` lists reads: 1 for all of them (0 is all).
+    fn read_share(&self, probes: usize, also: &[(&Extra, Option<&[u64]>)]) -> f64 {
+        let lists = self.lists();
+        if probes == 0 || probes >= lists {
+            return 1.0;
+        }
+        let empty = self.empty.iter().filter(|&&list| also.iter().all(|(extra, _)| extra.off[list as usize] == extra.off[list as usize + 1])).count();
+        (probes as f64 / (lists - empty).max(1) as f64).min(1.0)
     }
 
     /// The scan behind both: the k nearest (the bar is the k-th upper bound found so far), or, with
     /// `radius`, everything within it (the bar is fixed from the start).
     #[allow(clippy::too_many_arguments)]
-    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        let Tail { share: tail, hedge } = tail;
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
         let bmax = also.iter().fold(self.bmax, |m, (extra, _)| m.max(extra.bmax));
         for (extra, bits) in also {
@@ -858,6 +1158,22 @@ impl Segment<'_> {
         if let Some(bits) = include {
             assert!(bits.len() * 64 >= self.n, "one bit per row");
         }
+        // A search of some lists goes from its shortcut toward the proof as the share of the lists
+        // it reads grows: by the cube of that share, of the way from `tail` and `hedge` to 1, so
+        // that a search of every list with rows proves and one of nearly every list nearly does.
+        // Whatever stalls a shortcut (an unread part more aligned with the query than `tail`
+        // allows, codes wrong by more than the hedge keeps) then gives way as lists are added: on
+        // 20,000 rows in 40 clusters tight enough that a row's neighbours differ mostly in the
+        // coordinates the codes leave out, recall at tail 0.5 stalled at 0.37 even at hedge 1, and
+        // now reaches 0.90 at 256 of 312 lists. (By the square, it cost Cohere's 1M rows in 3,903
+        // lists 30% more rows past their sketches at 1,024 lists, for no recall; by the cube 7%.)
+        let read = self.read_share(probes, also);
+        let (tail, hedge) = if tail < 1.0 && radius.is_none() {
+            let toward = |x: f64| if read >= 1.0 { 1.0 } else { x + (1.0 - x) * read.powi(3) };
+            (toward(tail), toward(hedge))
+        } else {
+            (tail, hedge)
+        };
         // When few rows are included, score them one at a time instead of whole lists.
         let sparse = include.is_some_and(|bits| (bits.iter().map(|w| w.count_ones() as usize).sum::<usize>()) * 8 < self.n);
         assert_eq!(query.len(), self.d, "query dimension");
@@ -877,6 +1193,21 @@ impl Segment<'_> {
         let rot = rotate(self.basis, &a32);
         let weights: Vec<f64> = rot.iter().zip(self.step).map(|(&y, &s)| y * s as f64).collect();
         let weights32: Vec<f32> = weights.iter().map(|&w| w as f32).collect(); // unrounded, for the last pass
+        // What a row's codes got wrong is, coordinate by coordinate, a rounding to its step: about
+        // uniform, independent, and as large as the step allows. Its part of <A, B> then has a
+        // variance of sum (A_i step_i)^2 / 12 against |error|^2 of about sum step_i^2 / 12: per
+        // level, |error|^2 times this ratio (only the basis's real rows: the padding past d has no
+        // coordinates). A search that need not prove reads its bounds with it (`spread` below).
+        let real = d.min(self.step.len());
+        let noise: Vec<f64> = if tail < 1.0 && radius.is_none() {
+            self.levels.iter().map(|l| {
+                let hi = l.hi.min(real).max(l.lo);
+                let steps: f64 = self.step[l.lo..hi].iter().map(|&s| s as f64 * s as f64).sum();
+                if steps > 0.0 { weights[l.lo..hi].iter().map(|w| w * w).sum::<f64>() / steps } else { 0.0 }
+            }).collect()
+        } else {
+            Vec::new()
+        };
         let up = |x: f64| (x as f32).next_up();
         let norm = |s: &[f64]| s.iter().map(|v| v * v).sum::<f64>().sqrt();
         // What of the query the coded coordinates do not account for, |a_out|^2 at most
@@ -888,15 +1219,15 @@ impl Segment<'_> {
         let ql: Vec<QLevel> = self
             .levels
             .iter()
-            .map(|l| {
-                let w = &weights[l.lo..l.hi];
-                let t = (w.iter().fold(0f64, |m, x| m.max(x.abs())) / 127.0).max(1e-300);
-                QLevel { w: w.iter().map(|x| (x / t).round() as i8).collect(), scale: t as f32, half: up(t / 2.0), norm: up(norm(&rot[l.lo..l.hi])), rest: up(tail * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
+            .enumerate()
+            .map(|(i, l)| {
+                let (w, scale, fine, fine_scale, half) = int8_weights(&weights[l.lo..l.hi]);
+                QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
             })
             .collect();
         // The rows' sketches are read first by a search that is allowed to guess, in builds with
         // a kernel for them (a row at a time, the sweep costs more than the first level it saves).
-        let sketch = self.sketch.as_ref().filter(|_| SKETCH_KERNEL && tail < 1.0 && radius.is_none() && !sparse).map(|s| {
+        let sketch = self.sketch.as_ref().filter(|s| sketch_kernel(s.dims) && tail < 1.0 && radius.is_none() && !sparse).map(|s| {
             let dims = s.dims;
             let spans: Vec<f64> = rot[..dims].chunks_exact(4).map(|g| g.iter().map(|v| v.abs()).sum()).collect();
             let unit = (spans.iter().fold(0f64, |m, &x| m.max(x)) * 2.0 / 127.0).max(1e-300);
@@ -919,7 +1250,7 @@ impl Segment<'_> {
         }
 
         let lists = self.lists();
-        let Scratch { alive, rows: included, swept, outlasted, finished, passed, past, reach, keys } = scratch;
+        let Scratch { alive, rows: included, picked, swept, outlasted, finished, passed, past, seen, reach, keys } = scratch;
         // Rank the lists. Their centres are kept as rows keep their first level, so this is the same
         // sweep: the weights of the leading coordinates as int8, one dot product a centre, and
         // |centre|^2 / 2 - <A, centre> orders them by distance. (Rounding only reorders near-ties.)
@@ -928,8 +1259,6 @@ impl Segment<'_> {
         let route: Vec<i8> = lead.iter().map(|x| (x / t).round() as i8).collect();
         let probes = if probes == 0 { lists } else { probes.min(lists) };
         let nearer = |a: &(f32, usize), b: &(f32, usize)| a.partial_cmp(b).unwrap();
-        // (a float as an integer that sorts the same way: selecting among bare integers is fast)
-        let key = |x: f32| (x.to_bits() as i32) ^ (((x.to_bits() as i32) >> 31) & 0x7fff_ffff);
         let mut order: Vec<(f32, usize)> = Vec::with_capacity(2 * probes + 8);
         if radius.is_some() {
             order.extend((0..lists).map(|list| (0.0, list))); // every list, as stored: there is nothing to rank for
@@ -938,6 +1267,20 @@ impl Segment<'_> {
             touch(self.cent.codes);
             touch(self.cent.meta);
             rank(&self.cent, &route, t as f32, reach);
+            // A list with no rows to read is ranked past every other: `probes` counts lists that
+            // hold rows. (Otherwise a query far from the data, nearest to centres no row chose,
+            // reads nothing: on 16k rows in 250 lists, 111 of them empty, up to 62 lists did.)
+            // Only when some lists are left unread: a search of every list reads them all anyway,
+            // and its seeds (the nearest few lists, read first to set the bar) stay as they were,
+            // empty or not, so it returns the same rows and bounds, bit for bit, as it always did.
+            if probes < lists {
+                for &list in &self.empty {
+                    let list = list as usize;
+                    if also.iter().all(|(extra, _)| extra.off[list] == extra.off[list + 1]) {
+                        reach[list] = f32::NEG_INFINITY;
+                    }
+                }
+            }
             // The lists to read are those that reach as far as the `probes`-th does: found by
             // selecting on the bare numbers, then one pass.
             let mut select = |every: usize, rank: usize| {
@@ -1000,6 +1343,35 @@ impl Segment<'_> {
             order.splice(0..0, first);
         }
 
+        // Under a sparse filter, the rows it keeps of every list to be read, found before any is
+        // read, so that each row can be asked for well before it is scored, lists ahead: a list
+        // holds a handful of them at one row in ten and mostly none at one in a hundred, so asking
+        // within a list asks too late or not at all. (Only the segment's own rows: see below.)
+        included.clear();
+        picked.clear();
+        if sparse {
+            let bits = include.unwrap();
+            picked.push(0);
+            for &(_, list) in &order {
+                let rows = self.off[list] as usize..self.off[list + 1] as usize;
+                let mut r = rows.start;
+                while r < rows.end {
+                    // the next included row at or after r
+                    let word = bits[r / 64] >> (r % 64);
+                    if word == 0 {
+                        r = (r / 64 + 1) * 64;
+                        continue;
+                    }
+                    r += word.trailing_zeros() as usize;
+                    if r < rows.end {
+                        included.push(r);
+                    }
+                    r += 1;
+                }
+                picked.push(included.len());
+            }
+            included.iter().take(SPARSE_AHEAD).for_each(|&r| prefetch(&self.levels[0], r));
+        }
         let mut heap: BinaryHeap<Kept> = BinaryHeap::with_capacity(if radius.is_some() { 0 } else { k + 1 });
         let mut found: Vec<Hit> = Vec::new();
         // Where rows are read from: the segment's arrays, then the added rows' (same lists, same layout).
@@ -1022,13 +1394,26 @@ impl Segment<'_> {
         };
         let set = |heap: &BinaryHeap<Kept>| radius.is_some() || heap.len() == k; // is there a bar yet?
         let q0 = &ql[0];
+        // A search that may drop rows without proof sets its bar by the k-th of the found rows'
+        // upper bounds narrowed to halfway from the hedge to 1 around their centre (`tops`), not by
+        // the k-th upper bound itself: the truth sits near the centre, and the hedge drops the
+        // rows that only the outer part of a bound would let in anyway. Measured on Cohere's 10M
+        // rows (300 queries), at hedges 0.25 / 0.4 / 0.5 it finds the same neighbours at 16 to
+        // 2,048 lists as the k-th upper bound, and 18-22% fewer rows pass their sketch (a fifth of
+        // the bytes a slow query reads); narrowed to 0.6 at 0.25 it loses one neighbour in 3,000.
+        // (A row's own share, `spread`, can be more than the hedge.)
+        let narrow = radius.is_none() && tail < 1.0;
+        let mut tops: BinaryHeap<Kept> = BinaryHeap::new();
+        let mut shares: Vec<f64> = Vec::new(); // with `narrow`, each found row's (`found`'s order)
         let mut cut = bar(&heap); // recomputed when the heap changes, not at every use (it divides)
         // A row's bounds from every level, with unrounded weights: (lower, upper) on its squared distance.
         let bounds = |levels: &[Level], r: usize| -> (f64, f64) {
             let (mut est, mut slack) = (0f64, guard);
-            for (l, q) in levels.iter().zip(&ql) {
-                let (w, err) = (l.hi - l.lo, l.meta[r][1] as f64);
-                est += dot_codes(&l.codes[r * w..][..w], &weights32[l.lo..l.hi]) as f64;
+            let mut sums = [0f32; crate::MAX_LEVELS];
+            level_sums(levels, r, &weights32, &mut sums);
+            for ((l, q), sum) in levels.iter().zip(&ql).zip(sums) {
+                let err = l.meta[r][1] as f64;
+                est += sum as f64;
                 // the code's error, and the f32 sum's: a share of sum |c w| <= |A_level| |decoded| <= |A_level| (bmax + err)
                 slack += q.norm as f64 * (err + q.precise * (bmax + err));
             }
@@ -1041,7 +1426,39 @@ impl Segment<'_> {
                 (an2 + 2.0 * half.next_up().next_up() as f64 - 2.0 * (est - slack)) * (1.0 + tol.relative) + tol.absolute,
             )
         };
+        // The share of a row's bounds a search that need not prove keeps: the hedge, or SPREAD
+        // standard deviations of what its codes got wrong (`noise`), if that is more. The bounds
+        // charge that error at its worst, |A_level| |error|: in many dimensions far more than it
+        // ever comes to (on Cohere's embeddings two deviations are a twentieth of the half-width,
+        // and the hedge rules), in a few, or when one coordinate carries most of the query, much
+        // of it (two deviations are all of it on 6,000 rows of 16 dimensions and rank 3, where the
+        // hedge alone left 14% of the neighbours out at any number of lists).
+        let spread = |levels: &[Level], r: usize, lower: f64, upper: f64| -> f64 {
+            let var: f64 = levels.iter().zip(&noise).map(|(l, f)| f * (l.meta[r][1] as f64).powi(2)).sum();
+            let half = (upper - lower) / 4.0; // the bounds' half-width on <A, B>
+            if half > 0.0 { hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { hedge }
+        };
         let (mut next, mut runs) = (0, Vec::<Range<usize>>::new());
+        // A search that guesses reads the first level of about a share of the rows it sweeps at
+        // most (`SEED_PAST_SHARE`, `PAST_SHARE`), in two rounds, the nearest lists and the rest.
+        // Until a round's sketches have let through more than its share, nothing is kept beside
+        // what they let through; from then on, what they allow each row (`seen`), and only the
+        // rows above a bar of the round's own on that (`most`) are read. (Per row asked for, at
+        // least `PAST_ASKED`; and not once the levels show, on at least the rows a round may let
+        // through whatever its share, that the sketch does not rank the rows it lets through:
+        // `PAST_FINISHED`.)
+        let asked = k.max(PAST_ASKED) as f64;
+        let toward_all = |share: f64| if read >= 1.0 { f64::INFINITY } else { share * asked / (1.0 - read.powi(3)) };
+        let (seed_share, most_share, least) = (toward_all(SEED_PAST_SHARE), toward_all(PAST_SHARE), PAST_LEAST * asked);
+        // (the round being read: 0 the nearest lists, 1 the rest; where in `order` its sketches
+        // began to be read and the rows of its lists from there; the rows it let through while
+        // it did not keep what they were allowed, and the rows it swept; whether it keeps that
+        // now, and from how many rows swept the bar of the rest is set again)
+        let (mut round, mut round_from, mut round_rows, mut let_through, mut round_swept, mut keeping, mut check_at) = (usize::MAX, 0, 0usize, 0usize, 0usize, false, 0usize);
+        let (mut most, mut guard) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        // (the rows read past their sketches, and how many of them went past every level; whether
+        // the share is given up)
+        let (mut past_read, mut past_finished, mut unranked) = (0usize, 0usize, false);
         while next < order.len() {
             // One list at a time until k rows are bounded (the bar comes from the nearest lists) and
             // when a sparse filter picks the rows; after that, lists by the batch, so that what a
@@ -1056,7 +1473,8 @@ impl Segment<'_> {
                 // cache, and nothing tells the machine where the scan goes next: ask now for the
                 // rows of the batch after this one. (1M rows, 512 lists: 0.31 ms without, 0.26 with.
                 // Not under a sparse filter, which reads a row or two of a list and asks for those
-                // itself: asking for whole lists made 4,096 lists at one row in 100 take 6.2 ms.)
+                // itself, lists ahead: asking for whole lists made 4,096 lists at one row in 100
+                // take 6.2 ms.)
                 for &(_, list) in order.iter().skip(next).take(next - start) {
                     for (i, (levels, off, ..)) in stores.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i, s))) {
                         match &sketch {
@@ -1068,6 +1486,7 @@ impl Segment<'_> {
             }
             for (s, &(levels, off, ids, include, via)) in stores.iter().enumerate().filter_map(|(s, store)| store.as_ref().map(|store| (s, store))) {
                 let first = &levels[0];
+                let mut sketched = false; // (whether these rows are read past their sketches)
                 runs.clear();
                 for &(_, list) in &order[start..next] {
                     let rows = off[list] as usize..off[list + 1] as usize;
@@ -1079,34 +1498,21 @@ impl Segment<'_> {
                 }
                 alive.clear();
                 if sparse && s == 0 {
-                    let (rows, bits) = (runs.first().cloned().unwrap_or(0..0), include.unwrap());
-                    included.clear();
-                    let mut r = rows.start;
-                    while r < rows.end {
-                        // the next included row at or after r
-                        let word = bits[r / 64] >> (r % 64);
-                        if word == 0 {
-                            r = (r / 64 + 1) * 64;
-                            continue;
-                        }
-                        r += word.trailing_zeros() as usize;
-                        if r < rows.end {
-                            included.push(r);
-                        }
-                        r += 1;
-                    }
-                    for (i, &r) in included.iter().enumerate() {
-                        if let Some(&ahead) = included.get(i + 8) {
-                            prefetch(first, ahead);
-                        }
+                    // (one list a batch: `start` is the list's place in `order`)
+                    let (from, to) = (picked[start], picked[start + 1]);
+                    included.get(from + SPARSE_AHEAD..(to + SPARSE_AHEAD).min(included.len())).unwrap_or(&[]).iter().for_each(|&r| prefetch(first, r));
+                    let deeper = levels.get(1);
+                    first_rows(first, &included[from..to], q0, &mut |r, ub, known| {
                         touch_row(first, r);
-                        let (ub, known) = first_of(first, q0, r, q0.rest);
                         if ub >= cut {
                             alive.push((ub, r, known));
+                            if let Some(l) = deeper {
+                                prefetch(l, r);
+                            }
                         } else if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
                             beyond = Some((s, r));
                         }
-                    }
+                    });
                 } else {
                     let included = |r: usize| include.is_none_or(|b| {
                         let at = via.map_or(r, |src| src[r] as usize);
@@ -1118,30 +1524,95 @@ impl Segment<'_> {
                         // read only for the rows their sketches do not dismiss (asked for as they
                         // are found, read once the batch's sketches are done).
                         past.clear();
+                        // (at most about a share of them: see above)
+                        let r = (start >= seeds) as usize;
+                        let end = if r == 0 { seeds } else { order.len() };
+                        if r != round {
+                            (round, round_from, let_through, round_swept, keeping, most, guard) = (r, start, 0, 0, false, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                            round_rows = order[start..end].iter().map(|&(_, list)| (off[list + 1] - off[list]) as usize).sum::<usize>().max(1);
+                            check_at = round_rows / 64;
+                            seen.clear();
+                        }
+                        // The nearest lists may let through `SEED_PAST_SHARE` of their rows, all told;
+                        // the rest, read in the order they are stored, `PAST_SHARE` of those swept so
+                        // far, looked at each time those double; either at least `PAST_LEAST`.
+                        let checked = r == 0 || round_swept >= check_at.max(1);
+                        let want = (if r == 0 { seed_share * round_rows as f64 } else { most_share * round_swept as f64 }).max(least);
+                        if checked && !keeping && !unranked && let_through as f64 > want {
+                            // More than its share passed: from now on what the sketches allow each
+                            // row is kept, starting with the rows of the lists already read.
+                            keeping = true;
+                            for &(x, list) in &order[round_from..start] {
+                                sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, cut, &mut |r, ub| {
+                                    if included(r) {
+                                        seen.push(key(ub - x));
+                                    }
+                                });
+                            }
+                        }
+                        if checked && keeping {
+                            let rank = (want as usize).max(1);
+                            if r == 0 {
+                                // The nearest lists come nearest first, so what they let through
+                                // thins out as they are read: a row is read only if it is among the
+                                // `rank` the sketches allow most so far (so about `rank` times the
+                                // log of how many more pass are read, not `rank`), or nearly: the
+                                // bar is set again once a quarter of `rank` more are seen, so that
+                                // setting it costs a few steps a row read.
+                                if seen.len() > rank + rank / 4 {
+                                    most = nth_largest(seen, rank);
+                                    guard = most;
+                                    seen.truncate(rank);
+                                }
+                            } else {
+                                // The rest's bar is set at its share of the rows seen. Of the rows not
+                                // yet seen, only those above `guard` can matter to the bars to come
+                                // (each at most twice as deep as this one): the sweeps hand on no
+                                // others, and only those seen are kept.
+                                round_check(seen, rank, &mut most, &mut guard);
+                                check_at = 2 * round_swept;
+                            }
+                        } else if checked && r == 1 {
+                            check_at = 2 * round_swept;
+                        }
+                        round_swept += runs.iter().map(|r| r.len()).sum::<usize>();
+                        let floor = cut.max(guard);
                         for &(x, list) in &order[start..next] {
                             #[cfg(feature = "pages")]
                             touch(&sk.blocks[sk.off[list] as usize * sk.block_bytes()..sk.off[list + 1] as usize * sk.block_bytes()]);
-                            sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, cut, &mut |r| {
-                                if included(r) {
-                                    // (nine in ten of these outlast the first level too: ask for both)
-                                    prefetch(first, r);
-                                    if let Some(l) = deeper {
-                                        prefetch(l, r);
-                                    }
-                                    past.push(r);
+                            // (`ub - x` is the most the sketch allows the row: x is minus the list's reach)
+                            sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, floor, &mut |r, ub| {
+                                if !included(r) {
+                                    return;
                                 }
+                                if keeping {
+                                    seen.push(key(ub - x));
+                                    if ub - x < most {
+                                        return;
+                                    }
+                                }
+                                // (nine in ten of these outlast the first level too: ask for both)
+                                prefetch(first, r);
+                                if let Some(l) = deeper {
+                                    prefetch(l, r);
+                                }
+                                past.push(r);
                             });
                         }
+                        if !keeping {
+                            let_through += past.len();
+                        }
+                        (sketched, past_read) = (true, past_read + past.len());
                         *passed += past.len() as u64;
-                        for &r in past.iter() {
+                        // (four rows at a time where written by hand, each as `first_of` gives it)
+                        first_rows(first, past, q0, &mut |r, ub, known| {
                             touch_row(first, r);
-                            let (ub, known) = first_of(first, q0, r, q0.rest);
                             if ub >= cut {
                                 alive.push((ub, r, known));
                             } else if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
                                 beyond = Some((s, r)); // ruled out with proof: a row to close the result with
                             }
-                        }
+                        });
                     } else {
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
                         first_level(first, &runs, q0, cut, &mut |r, ub, known| {
@@ -1168,11 +1639,17 @@ impl Segment<'_> {
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
                     next_level(&levels[1], &ql[1], cut, alive);
                     from = 2;
-                    if let Some(l) = levels.get(2) {
-                        alive.iter().for_each(|&(_, r, _)| prefetch(l, r));
-                    }
                 }
-                'row: for &(ub, r, mut known) in alive.iter() {
+                // The rows go on a level at a time from here, each to its end: ask for the next level
+                // a few rows ahead. (Only that one: most rows stop there, and asking for the deeper
+                // levels too spent a fifth of the slowest queries' time in this loop on bytes never
+                // read: 7.0 ms against 5.6 at 512 lists on Cohere's 10M rows.)
+                let next = &levels[from.min(levels.len())..(from + 1).min(levels.len())];
+                alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| next.iter().for_each(|l| prefetch(l, r)));
+                'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
+                    if let Some(&(_, ahead, _)) = alive.get(i + ROW_AHEAD) {
+                        next.iter().for_each(|l| prefetch(l, ahead));
+                    }
                     if ub < cut {
                         // (a list read before the bar existed has no other way to offer a closing row)
                         if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
@@ -1184,7 +1661,12 @@ impl Segment<'_> {
                         touch_row(l, r);
                         let w = l.hi - l.lo;
                         let [l1, err, rho, half] = l.meta[r];
-                        known += q.scale * dot(&l.codes[r * w..][..w], &q.w) as f32 + q.half * l1 + q.norm * err;
+                        let codes = &l.codes[r * w..][..w];
+                        known += if q.fine.is_empty() {
+                            q.scale * dot_row(codes, &q.w) as f32 + q.half * l1 + q.norm * err
+                        } else {
+                            q.scale * dot_row(codes, &q.w) as f32 + q.fine_scale * dot_row(codes, &q.fine) as f32 + q.half * l1 + q.norm * err
+                        };
                         if known + q.rest * rho - half < cut {
                             if beyond.is_none() && known + q.proof * rho - half < cut {
                                 beyond = Some((s, r));
@@ -1194,6 +1676,7 @@ impl Segment<'_> {
                     }
                     // Past every level: bound the row from both sides with unrounded weights.
                     *finished += 1;
+                    past_finished += sketched as usize;
                     levels.iter().for_each(|l| touch_row(l, r));
                     let (lower, upper) = bounds(levels, r);
                     let limit = radius.unwrap_or(if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY });
@@ -1215,6 +1698,21 @@ impl Segment<'_> {
                         heap.pop();
                     }
                     cut = bar(&heap);
+                    if narrow {
+                        let share = spread(levels, r, lower, upper);
+                        shares.push(share);
+                        let centre = (lower + upper) / 2.0;
+                        tops.push(Kept(centre + (1.0 + share) / 2.0 * (upper - centre), ids[r]));
+                        if tops.len() > k {
+                            tops.pop();
+                        }
+                        cut = bar(&tops);
+                    }
+                }
+                if sketched && past_unranked(past_read, past_finished, least) {
+                    // The levels set apart few of the rows the sketches let through: they do not
+                    // rank them (see `PAST_FINISHED`). Every row they let through is read.
+                    (unranked, keeping, most, guard) = (true, false, f32::NEG_INFINITY, f32::NEG_INFINITY);
                 }
             }
         }
@@ -1226,37 +1724,42 @@ impl Segment<'_> {
                 (ids[r], bounds(levels, r).0)
             })
             .filter(|&(id, _)| second.is_none() || found.iter().all(|h| h.id != id));
-        found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
-        if radius.is_some() {
-            return found;
-        }
         let kth = if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY };
-        let within = found.partition_point(|h| h.lower <= kth);
         // One row past the k-th bound closes the list: a row that was ruled out along the way, or
         // the first one being cut here. Every row left out is farther than `kth`, so that is the
         // bound it is given, whatever tighter bound of its own it may have.
-        if tail < 1.0 && within > k {
+        if narrow && found.iter().filter(|h| h.lower <= kth).count() > k {
             // Rows were already being dropped without proof, so a row whose bounds merely overlap
             // the k-th row's is not worth a visit by the host: the bounds' width is the worst case
             // of what the codes got wrong, and the truth sits near their centre. Keep the rows that
-            // still overlap the k-th with the bounds narrowed to HEDGE of their width. To close, a
-            // row that was dropped with proof, under its own true bound: far enough, as a rule,
-            // for a host reading in order to stop at it.
-            found.truncate(within);
-            let edge = |h: &Hit, side: f64| (h.lower + h.upper) / 2.0 + side * HEDGE * (h.upper - h.lower) / 2.0;
-            let mut tops: Vec<f64> = found.iter().map(|h| edge(h, 1.0)).collect();
+            // still overlap the k-th with the bounds narrowed to each row's share of their width
+            // (`spread`: the hedge, or more). To close, a row that was dropped with proof, under
+            // its own true bound: far enough, as a rule, for a host reading in order to stop at it.
+            let edge = |h: &Hit, share: f64, side: f64| (h.lower + h.upper) / 2.0 + side * share * (h.upper - h.lower) / 2.0;
+            let mut tops: Vec<f64> = found.iter().zip(&shares).filter(|(h, _)| h.lower <= kth).map(|(h, &share)| edge(h, share, 1.0)).collect();
             let kth_top = *tops.select_nth_unstable_by(k - 1, |a, b| a.partial_cmp(b).unwrap()).1;
-            found.retain(|h| edge(h, -1.0) <= kth_top);
+            let mut shares = shares.iter();
+            found.retain(|h| {
+                let share = *shares.next().unwrap();
+                h.lower <= kth && edge(h, share, -1.0) <= kth_top
+            });
             if let Some((id, lower)) = beyond {
                 found.push(Hit { id, lower, upper: f64::INFINITY });
             }
             found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
             return found;
         }
-        let closing = found.get(within).map(|h| h.id).or(beyond.map(|(id, _)| id));
+        found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
+        if radius.is_some() {
+            return found;
+        }
+        let within = found.partition_point(|h| h.lower <= kth);
+        // (A row dropped against the narrowed bar is only known to be past that bar, which can be
+        // nearer than `kth`: it keeps its own true bound when that is less.)
+        let closing = found.get(within).map(|h| (h.id, kth)).or(beyond.map(|(id, lower)| (id, if narrow { lower.min(kth) } else { kth })));
         found.truncate(within);
-        if let Some(id) = closing {
-            found.push(Hit { id, lower: kth, upper: f64::INFINITY });
+        if let Some((id, lower)) = closing {
+            found.push(Hit { id, lower, upper: f64::INFINITY });
         }
         found
     }
@@ -1266,31 +1769,394 @@ impl Segment<'_> {
 mod tests {
     use super::*;
 
-    /// The hand-written sweep keeps exactly the rows the plain one keeps, lists of every length.
+    /// The hand-written sweep keeps exactly the rows the plain one keeps: sketches of every width
+    /// its loops take apart differently (a multiple of four eight-coordinate pieces or not, either
+    /// side of the 256 the 512-bit kernel takes), up to the widest whose sums `sketch_kernel` lets
+    /// it carry in 16 bits, tables at random and all at their largest, and lists of every length
+    /// to 64 rows, on each kernel the machine has.
     #[test]
     fn the_sketch_kernel_matches_the_plain_one() {
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let lens: Vec<usize> = (0..=64).chain([100]).collect();
+        const WIDEST: usize = 258 * 8; // 258 pieces of at most 254: 65,532
+        assert!(!sketch_kernel(WIDEST + 8), "sums past 16 bits");
+        #[cfg(target_arch = "aarch64")]
+        assert!(sketch_kernel(WIDEST));
+        for dims in [8, 16, 24, 32, 40, 48, 56, 64, 72, 128, 192, 248, 256, 264, 384, WIDEST] {
+            let mut off = vec![0u64];
+            lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
+            let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
+            let s = Sketch { dims, off: &off, blocks: &blocks, units: [1.0; 4] };
+            for largest in [false, true] {
+                // (the sums grow with the width: `lift` keeps their part of the estimate the same,
+                // and `drop` keeps it as small when every sum is the largest)
+                let tables = (0..dims / 4).map(|_| std::array::from_fn(|_| if largest { 127 } else { (next() % 128) as u8 })).collect();
+                let q = QSketch { tables, lift: 1.8e-3 / (dims / 8) as f32, drop: if largest { 0.43 } else { 0.2 }, base: 1e-3, eps: 2e-4, mid: 1e-4, wide: 3e-3, head2: 9.0 };
+                let (mut kept, mut seen) = (0, 0);
+                for (list, &len) in lens.iter().enumerate() {
+                    let (mut plain, mut fast) = (Vec::new(), Vec::new());
+                    sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r, ub| plain.push((r, ub)));
+                    sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r, ub| fast.push((r, ub)));
+                    assert_eq!(plain, fast, "{dims} coordinates, list of {len} rows, largest tables: {largest}");
+                    #[cfg(target_arch = "x86_64")]
+                    for isa in [x86::Isa::Ssse3, x86::Isa::Avx2, x86::Isa::Vnni].into_iter().filter(|&i| i <= x86::isa()) {
+                        let mut each = Vec::new();
+                        assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r, ub| each.push((r, ub))));
+                        assert_eq!(plain, each, "{dims} coordinates, list of {len} rows, largest tables: {largest}, {isa:?}");
+                    }
+                    (kept, seen) = (kept + plain.len(), seen + len);
+                }
+                assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen} ({dims} coordinates, largest tables: {largest})");
+            }
+        }
+    }
+
+    /// The share is given up only where the levels set apart too few of at least the rows a round
+    /// may let through whatever its share (`past_unranked`): not on the first rows, read while the
+    /// bar is loose, where Cohere's 10M rows at k = 100 had up to 65% of the first few hundred go
+    /// past every level and no more than 29% of the first 5,000; and from there on, as soon as
+    /// more than half have, as on rows with heavy tails, where nearly all do.
+    #[test]
+    fn the_share_is_given_up_on_no_fewer_rows_than_it_lets_through() {
+        for k in [1, 10, 40, 100] {
+            let least = PAST_LEAST * k.max(PAST_ASKED) as f64;
+            let floor = least as usize;
+            // a loose bar's first rows: most of them went past every level, but too few were read
+            assert!(!past_unranked(50, 45, least) && !past_unranked(floor - 1, floor - 1, least), "k = {k}");
+            assert!(!past_unranked(400, 260, least), "k = {k}: Cohere 10M's first rows at k = 100");
+            // from the floor on: more than half, and only that
+            assert!(past_unranked(floor, floor / 2 + 1, least) && !past_unranked(floor, floor / 2, least), "k = {k}");
+            assert!(!past_unranked(4 * floor, (0.29 * (4 * floor) as f64) as usize, least), "k = {k}: Cohere 10M past the floor");
+            assert!(past_unranked(4 * floor, 4 * floor - 3, least), "k = {k}: heavy tails");
+        }
+    }
+
+    /// The bars of the rounds past the nearest lists (`round_check`) are those of every row seen:
+    /// what it drops (below the 4 `rank`-th, or level with it past 4 `rank`) never changes a bar
+    /// to come. Checked against keeping everything, with many ties and with none, and a bar that
+    /// rises and falls.
+    #[test]
+    fn the_bars_past_the_nearest_lists_are_those_of_every_row_seen() {
+        let mut next = rng(0x2545_f491_4f6c_dd1d);
+        for (spread, rank) in [(1 << 30, 1), (1 << 30, 7), (16, 3), (4, 5), (1 << 20, 40)] {
+            let (mut seen, mut all) = (Vec::new(), Vec::<f32>::new());
+            let (mut most, mut guard) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for round in 0..60 {
+                for _ in 0..(next() % (12 * rank as u64)) {
+                    let x = (next() % spread) as f32 * if round % 3 == 0 { -0.5 } else { 0.25 } - 7.0;
+                    all.push(x);
+                    if x >= guard {
+                        seen.push(key(x));
+                    }
+                }
+                let before = seen.len();
+                round_check(&mut seen, rank, &mut most, &mut guard);
+                let mut sorted = all.clone();
+                sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                if before > 4 * rank {
+                    assert_eq!(guard.to_bits(), sorted[4 * rank - 1].to_bits(), "spread {spread}, rank {rank}, round {round}");
+                }
+                let want = if all.len() > rank && seen.len() > rank { sorted[rank - 1] } else { guard };
+                assert_eq!(most.to_bits(), want.to_bits(), "spread {spread}, rank {rank}, round {round}");
+                assert!(seen.len() <= 4 * rank, "only the 4 rank largest are kept");
+            }
+        }
+    }
+
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut x = seed;
+        move || {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             x
-        };
-        let dims = 48;
-        let lens = [0usize, 1, 15, 16, 17, 64, 100];
-        let mut off = vec![0u64];
-        lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
-        let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
-        let s = Sketch { dims, off: &off, blocks: &blocks, units: [1.0; 4] };
-        let q = QSketch { tables: (0..dims / 4).map(|_| std::array::from_fn(|_| (next() % 128) as u8)).collect(), lift: 3e-4, drop: 0.2, base: 1e-3, eps: 2e-4, mid: 1e-4, wide: 3e-3, head2: 9.0 };
-        let (mut kept, mut seen) = (0, 0);
-        for (list, &len) in lens.iter().enumerate() {
-            let (mut plain, mut fast) = (Vec::new(), Vec::new());
-            sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| plain.push(r));
-            sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| fast.push(r));
-            assert_eq!(plain, fast, "list of {len} rows");
-            (kept, seen) = (kept + plain.len(), seen + len);
         }
-        assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen}");
+    }
+
+    /// A code: often one of the extremes or zero (and now and then -128, which no build makes but
+    /// which the kernels still multiply exactly).
+    fn code(next: &mut impl FnMut() -> u64) -> i8 {
+        match next() % 9 {
+            0 => 127,
+            1 => -127,
+            2 => 0,
+            3 if next() % 4 == 0 => -128,
+            _ => (next() % 255) as i8 as i16 as i8,
+        }
+    }
+
+    /// A weight: as a code, but never -128 (a query's are rounded from at most 127 in size).
+    fn weight(next: &mut impl FnMut() -> u64) -> i8 {
+        match next() % 8 {
+            0 => 127,
+            1 => -127,
+            2 => 0,
+            _ => ((next() % 255) as i32 - 127) as i8,
+        }
+    }
+
+    /// A float in [0, 1) with a full mantissa, so that rounding twice and once differ.
+    fn unit(next: &mut impl FnMut() -> u64) -> f32 {
+        (next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Rows of 16 P random codes (one in seven all -128, one in seven all 127: the largest dot
+    /// products), and numbers that make their bounds land near each other.
+    fn rows_of(next: &mut impl FnMut() -> u64, n: usize, w: usize) -> (Vec<i8>, Vec<[f32; 4]>) {
+        let codes: Vec<i8> = (0..n * w).map(|i| match i / w % 7 { 0 => -128, 1 => 127, _ => code(next) }).collect();
+        let meta = codes.chunks_exact(w).map(|c| [c.iter().map(|&x| (x as i32).abs()).sum::<i32>() as f32, unit(next), unit(next) * 3.0, unit(next) * 0.1]).collect();
+        (codes, meta)
+    }
+
+    /// A level's query: one set of weights, or two (`fine`, on a grid a few hundred times finer).
+    fn query_level(next: &mut impl FnMut() -> u64, w: usize, two: bool) -> QLevel {
+        let scale = 1e-4 + unit(next) * 1e-3;
+        let fine_scale = if two { scale * (1.0 + unit(next)) / 300.0 } else { 0.0 };
+        let fine = if two { (0..w).map(|_| weight(next)).collect() } else { Vec::new() };
+        let half = if two { fine_scale / 2.0 } else { scale / 2.0 }.next_up();
+        QLevel { w: (0..w).map(|_| weight(next)).collect(), scale, fine, fine_scale, half, norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
+    }
+
+    /// The machine's hand-written kernels, each on its own.
+    #[cfg(target_arch = "x86_64")]
+    fn kernels() -> Vec<x86::Isa> {
+        [x86::Isa::Avx2, x86::Isa::Vnni].into_iter().filter(|&i| i <= x86::isa()).collect()
+    }
+
+    /// Runs of every length to 64: the kernels take four rows at a time, the last four of a run
+    /// overlapping the ones before.
+    const LENGTHS: [usize; 65] = {
+        let mut l = [0; 65];
+        let mut i = 0;
+        while i < 65 {
+            l[i] = i;
+            i += 1;
+        }
+        l
+    };
+
+    /// Each kernel for the first level keeps exactly the rows `first_of` keeps, with the same bits.
+    fn first_level_matches<const P: usize>(seed: u64, two: bool) {
+        let mut next = rng(seed);
+        let n = LENGTHS.iter().map(|l| l + 2).sum::<usize>();
+        let (codes, meta) = rows_of(&mut next, n, 16 * P);
+        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let q = query_level(&mut next, 16 * P, two);
+        let mut runs = Vec::new();
+        LENGTHS.iter().fold(1, |at, &len| {
+            runs.push(at..at + len);
+            at + len + 2
+        });
+        let mut ubs: Vec<f32> = (0..n).map(|r| first_of(&l, &q, r, q.rest).0).collect();
+        ubs.sort_by(f32::total_cmp);
+        let cut = ubs[n / 2];
+        let mut want = Vec::new();
+        for r in runs.iter().flat_map(|run| run.clone()) {
+            let (ub, known) = first_of(&l, &q, r, q.rest);
+            if ub >= cut {
+                want.push((r, ub.to_bits(), known.to_bits()));
+            }
+        }
+        assert!(want.len() > n / 8 && want.len() < n * 7 / 8, "the cut should split the rows: {} of {n}", want.len());
+        let mut got = Vec::new();
+        first_level_c::<P>(&l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+        assert_eq!(want, got, "P = {P}, two terms: {two}");
+        #[cfg(target_arch = "x86_64")]
+        for isa in kernels() {
+            got.clear();
+            assert!(x86::first_level::<P>(isa, &l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+            assert_eq!(want, got, "P = {P}, {isa:?}, two terms: {two}");
+        }
+    }
+
+    /// Each kernel for rows taken here and there gives exactly what `first_of` gives, row by row.
+    fn first_rows_match<const P: usize>(seed: u64, two: bool) {
+        let mut next = rng(seed);
+        let n = 100;
+        let (codes, meta) = rows_of(&mut next, n, 16 * P);
+        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let q = query_level(&mut next, 16 * P, two);
+        for len in LENGTHS {
+            let rows: Vec<usize> = (0..len).map(|_| (next() % n as u64) as usize).collect();
+            let want: Vec<(usize, u32, u32)> = rows.iter().map(|&r| first_of(&l, &q, r, q.rest)).zip(&rows).map(|((ub, known), &r)| (r, ub.to_bits(), known.to_bits())).collect();
+            let mut got = Vec::new();
+            first_rows(&l, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+            assert_eq!(want, got, "P = {P}, {len} rows, two terms: {two}");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                got.clear();
+                assert!(x86::first_rows::<P>(isa, &l, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+                assert_eq!(want, got, "P = {P}, {len} rows, {isa:?}, two terms: {two}");
+            }
+        }
+    }
+
+    /// Each kernel for the next level leaves exactly what the plain loop leaves, with the same bits.
+    fn next_level_matches<const P: usize>(seed: u64, two: bool) {
+        let mut next = rng(seed);
+        let n = 100;
+        let (codes, meta) = rows_of(&mut next, n, 16 * P);
+        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let q = query_level(&mut next, 16 * P, two);
+        for len in LENGTHS {
+            let alive: Vec<(f32, usize, f32)> = (0..len).map(|_| (0.0, (next() % n as u64) as usize, unit(&mut next) * 4.0 - 2.0)).collect();
+            let dots = |r: usize| (dot(&codes[r * 16 * P..][..16 * P], &q.w), if two { dot(&codes[r * 16 * P..][..16 * P], &q.fine) } else { 0 });
+            let mut ubs: Vec<f32> = alive.iter().map(|&(_, r, known)| grow(&l, &q, r, known, dots(r).0, dots(r).1).0).collect();
+            ubs.sort_by(f32::total_cmp);
+            let cut = ubs.get(len / 2).copied().unwrap_or(0.0);
+            let bits = |a: &[(f32, usize, f32)]| a.iter().map(|&(u, r, k)| (u.to_bits(), r, k.to_bits())).collect::<Vec<_>>();
+            let mut want = alive.clone();
+            next_level_with(&l, &q, cut, &mut want, dots);
+            let mut got = alive.clone();
+            next_level(&l, &q, cut, &mut got);
+            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, two terms: {two}");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                let mut got = alive.clone();
+                assert!(x86::next_level::<P>(isa, &l, &q, cut, &mut got));
+                assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}");
+            }
+        }
+    }
+
+    /// Each kernel ranks centres to the same bits as the plain formula, any number of centres.
+    fn rank_matches<const P: usize>(seed: u64, _two: bool) {
+        let mut next = rng(seed);
+        for len in LENGTHS {
+            let (codes, meta) = rows_of(&mut next, len, 16 * P);
+            let cent = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+            let (w, scale): (Vec<i8>, f32) = ((0..16 * P).map(|_| weight(&mut next)).collect(), unit(&mut next) * 1e-2);
+            let want: Vec<u32> = (0..len).map(|i| (scale * dot(&codes[i * 16 * P..][..16 * P], &w) as f32 - meta[i][3]).to_bits()).collect();
+            let mut out = vec![0f32; len];
+            rank_c::<P>(&cent, &w, scale, &mut out);
+            assert_eq!(want, out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "P = {P}, {len} centres");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                let mut out = vec![f32::NAN; len];
+                if x86::rank::<P>(isa, &cent, &w, scale, &mut out) {
+                    assert_eq!(want, out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "P = {P}, {len} centres, {isa:?}");
+                } else {
+                    assert!(len < 4, "a kernel for {len} centres");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_level_kernels_match_the_plain_loops() {
+        macro_rules! each {
+            ($f:ident: $($p:literal)*) => { $($f::<$p>(0x2545_f491_4f6c_dd1d ^ $p, false); $f::<$p>(0x2545_f491_4f6c_dd1d ^ $p ^ 0x100, true);)* };
+        }
+        const _: () = assert!(FIRST_PIECES.len() == 12 && FIRST_PIECES[11] == 24);
+        each!(first_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24);
+        each!(first_rows_match: 1 2 3 4 5 6 7 8 10 12 16 24);
+        each!(next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32);
+        each!(rank_matches: 1 2 3 4 5 6 7 8);
+    }
+
+    /// The row-at-a-time kernels give the plain loops' numbers: the same integer, and the same f32s
+    /// bit for bit (weights of every size, so that rounding once or twice would show).
+    #[test]
+    fn the_row_kernels_match_the_plain_ones() {
+        let mut next = rng(0x6a09_e667_f3bc_c908);
+        for w in [16, 32, 48, 128, 144, 256, 400, 640, 656, 768] {
+            for _ in 0..50 {
+                let a: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
+                let b: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
+                let want = dot(&a, &b);
+                assert_eq!(want, a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>(), "{w} coordinates");
+                assert_eq!(dot_row(&a, &b), want, "{w} coordinates");
+                #[cfg(target_arch = "x86_64")]
+                for isa in kernels() {
+                    assert_eq!(x86::dot(isa, &a, &b), Some(want), "{w} coordinates, {isa:?}");
+                }
+            }
+            // the extremes: every product as large as it gets, of either sign
+            for (x, y) in [(-128i8, -128i8), (-128, 127), (127, 127), (-128, -127)] {
+                let (a, b) = (vec![x; w], vec![y; w]);
+                let want = w as i32 * x as i32 * y as i32;
+                assert_eq!((dot(&a, &b), dot_row(&a, &b)), (want, want), "{w} coordinates of {x} and {y}");
+                #[cfg(target_arch = "x86_64")]
+                for isa in kernels() {
+                    assert_eq!(x86::dot(isa, &a, &b), Some(want), "{w} coordinates of {x} and {y}, {isa:?}");
+                }
+            }
+        }
+        // every level of a row at once, for levels of several shapes
+        for widths in [vec![16], vec![128, 128, 256, 144], vec![16, 32, 48, 64, 80, 96, 112, 128], vec![384, 384]] {
+            let (n, dp) = (5, widths.iter().sum::<usize>());
+            let mut lo = 0;
+            let parts: Vec<(usize, usize, Vec<i8>, Vec<[f32; 4]>)> = widths
+                .iter()
+                .map(|&w| {
+                    lo += w;
+                    (lo - w, lo, (0..n * w).map(|_| code(&mut next)).collect(), vec![[0f32; 4]; n])
+                })
+                .collect();
+            let levels: Vec<Level> = parts.iter().map(|(lo, hi, codes, meta)| Level { lo: *lo, hi: *hi, codes, meta }).collect();
+            for _ in 0..20 {
+                let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
+                for r in 0..n {
+                    let want: Vec<u32> = levels.iter().map(|l| dot_codes(&l.codes[r * (l.hi - l.lo)..][..l.hi - l.lo], &weights[l.lo..l.hi]).to_bits()).collect();
+                    let mut got = [f32::NAN; crate::MAX_LEVELS];
+                    level_sums(&levels, r, &weights, &mut got);
+                    assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {widths:?}");
+                    #[cfg(target_arch = "x86_64")]
+                    for isa in kernels() {
+                        let mut got = [f32::NAN; crate::MAX_LEVELS];
+                        assert!(x86::level_sums(isa, &levels, r, &weights, &mut got));
+                        assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {widths:?}, {isa:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What `int8_weights` claims: every weight is within `half` of scale w + fine scale fine, so
+    /// for any codes <weights, code> is within half sum |code| of the two dot products; a level one
+    /// weight dominates gets the second set, and its rounding shrinks some 250-fold.
+    #[test]
+    fn int8_weights_bound_what_they_leave() {
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..400 {
+            let (n, dominated) = ([16, 32, 128, 144][case % 4], case % 3 == 0);
+            let size = f64::powi(2.0, (next() % 60) as i32 - 40);
+            let mut w: Vec<f64> = (0..n).map(|_| (unit(&mut next) as f64 * 2.0 - 1.0) * size).collect();
+            if dominated {
+                w[(next() % n as u64) as usize] = 500.0 * size * if next() % 2 == 0 { 1.0 } else { -1.0 };
+            }
+            let (coarse, scale, fine, fine_scale, half) = int8_weights(&w);
+            assert_eq!(fine.is_empty(), !dominated, "case {case}");
+            assert!(!coarse.contains(&i8::MIN) && !fine.contains(&i8::MIN));
+            let fine_of = |j: usize| fine.get(j).map_or(0.0, |&f| fine_scale as f64 * f as f64);
+            for (j, &x) in w.iter().enumerate() {
+                assert!((x - scale as f64 * coarse[j] as f64 - fine_of(j)).abs() <= half as f64, "case {case}, weight {j}");
+            }
+            if dominated {
+                assert!((half as f64) < scale as f64 / 2.0 / 200.0, "case {case}: {half} against a first grid of {scale}");
+            }
+            for _ in 0..20 {
+                let codes: Vec<i8> = (0..n).map(|_| code(&mut next)).collect();
+                let off: f64 = w.iter().zip(&codes).enumerate().map(|(j, (&x, &c))| (x - scale as f64 * coarse[j] as f64 - fine_of(j)) * c as f64).sum();
+                let l1: f64 = codes.iter().map(|&c| (c as f64).abs()).sum();
+                assert!(off.abs() <= half as f64 * l1, "case {case}");
+            }
+        }
+    }
+
+    /// The hand-written rotation gives the plain one's bits: the same sums in the same order.
+    #[test]
+    fn the_rotation_kernel_matches_the_plain_one() {
+        let mut next = rng(0x853c_49e6_748f_ea9b);
+        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (768, 768)] {
+            let basis: Vec<f32> = (0..dp * d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
+            let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
+            let want: Vec<u64> = basis.chunks_exact(d).map(|row| (dot_f32(row, &a) as f64).to_bits()).collect();
+            assert_eq!(want, rotate(&basis, &a).iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                assert_eq!(want, x86::rotate(isa, &basis, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
+            }
+        }
     }
 }

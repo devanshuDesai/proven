@@ -1,7 +1,7 @@
 //! The contract, checked against brute force: every bound holds, and scoring the returned rows
 //! gives exactly the true top k.
 
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
+use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
 
 /// A small deterministic generator (xorshift), uniform in [-1, 1).
 struct Rng(u64);
@@ -15,6 +15,14 @@ impl Rng {
 }
 
 /// Clustered rows with a decaying spectrum, like embeddings; `scale` moves them off unit size.
+/// Whether the scan has a kernel for sketches here: NEON, or pshufb, which x86 finds at run time.
+fn sketch_kernel() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("ssse3");
+    #[cfg(not(target_arch = "x86_64"))]
+    return cfg!(target_arch = "aarch64");
+}
+
 fn data(n: usize, d: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut r = Rng(seed);
     let centres: Vec<f32> = (0..20 * d).map(|_| r.next()).collect();
@@ -198,8 +206,8 @@ fn a_search_that_guesses_still_returns_true_bounds() {
             *kept += best[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
             *asked += 10;
         }
-        // (in a build with a kernel for the sketches, the guessing searches of a segment that has them went through them)
-        assert_eq!(scratch.passed > 0, sketch > 0 && cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))));
+        // (on a machine with a kernel for the sketches, the guessing searches of a segment that has them went through them)
+        assert_eq!(scratch.passed > 0, sketch > 0 && sketch_kernel());
     }
     let [(found, plain, asked), (_, sketched, _)] = tally;
     assert!(found * 10 >= asked * 6, "a third of the lists found only {found} of {asked} neighbours");
@@ -401,6 +409,285 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
             asked += 10;
         }
         assert!(found * 10 >= asked * 6, "a third of the folded lists found {found} of {asked}");
-        assert_eq!(scratch.passed > 0, cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))), "the guessing searches read sketches");
+        assert_eq!(scratch.passed > 0, sketch_kernel(), "the guessing searches read sketches");
+    }
+}
+
+/// A build whose host sets its cancel flag stops with an `Interrupted` error, before or after it
+/// has asked for its buffer; one whose flag stays clear builds as usual.
+#[test]
+fn a_cancelled_build_stops() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (n, d) = (5000, 32);
+    let rows = data(n, d, 7, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let mut o = BuildOptions::default();
+    let flag = Arc::new(AtomicBool::new(true));
+    o.cancel = Some(flag.clone());
+    let err = build(&rows, d, &ids, &o).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    // Set while the buffer is made: the build stops after it, and drops it.
+    let made = std::cell::Cell::new(false);
+    let err = proven::build_to(&rows, d, &ids, &o, |len| {
+        made.set(true);
+        Ok(vec![0u8; len])
+    });
+    assert!(!made.get() && err.is_err());
+    flag.store(false, Ordering::Relaxed);
+    let err = proven::build_to(&rows, d, &ids, &o, |len| {
+        flag.store(true, Ordering::Relaxed);
+        Ok(vec![0u8; len])
+    });
+    assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    flag.store(false, Ordering::Relaxed);
+    assert!(build(&rows, d, &ids, &o).is_ok());
+}
+
+/// Rows kept some other way (here as f64, which holds each float exactly), read through `Rows`.
+struct Wide {
+    rows: Vec<f64>,
+    d: usize,
+}
+
+impl proven::Rows for Wide {
+    fn len(&self) -> usize {
+        self.rows.len() / self.d
+    }
+    fn dim(&self) -> usize {
+        self.d
+    }
+    fn row(&self, r: usize, out: &mut [f32]) {
+        out.iter_mut().zip(&self.rows[r * self.d..][..self.d]).for_each(|(o, &v)| *o = v as f32);
+    }
+}
+
+#[test]
+fn rows_read_through_rows_build_the_same_segment() {
+    let (n, d) = (9000, 40);
+    let rows = data(n, d, 11, 3.0);
+    let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 1).collect();
+    let wide = Wide { rows: rows.iter().map(|&v| v as f64).collect(), d };
+    for metric in [Metric::L2, Metric::Cosine] {
+        let mut o = BuildOptions::default();
+        o.metric = metric;
+        let slice = build(&rows, d, &ids, &o).unwrap();
+        let read = proven::build_rows(&wide, &ids, &o, |len| Ok(vec![0u8; len])).unwrap();
+        assert!(slice == read, "{metric:?}: the segments differ");
+    }
+    // A row that is not finite is refused, and the buffer never made.
+    let mut bad = Wide { rows: wide.rows.clone(), d };
+    bad.rows[5 * d + 3] = f64::NAN;
+    let err = proven::build_rows(&bad, &ids, &BuildOptions::default(), |_| -> std::io::Result<Vec<u8>> { panic!("made a buffer") }).unwrap_err();
+    assert!(err.to_string().contains("finite"), "{err}");
+    // Rows that are not the ones named.
+    assert!(proven::build_rows(&wide, &ids[1..], &BuildOptions::default(), |len| Ok(vec![0u8; len])).is_err());
+}
+
+/// Rows whose first principal component dominates, as Cohere's embeddings do at 10M rows: its
+/// spread is seven times the next one's, around a common centre (so cosine sees it too).
+fn dominated(n: usize, d: usize, seed: u64) -> Vec<f32> {
+    let mut r = Rng(seed);
+    let lead: Vec<f32> = (0..d).map(|_| r.next()).collect();
+    let size = lead.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let centre: Vec<f32> = (0..d).map(|_| 3.0 + r.next()).collect();
+    let mut rows = Vec::with_capacity(n * d);
+    for _ in 0..n {
+        let g = 7.0 * r.next() / size;
+        rows.extend((0..d).map(|j| centre[j] + g * lead[j] + r.next() / (1.0 + j as f32 * 0.1)));
+    }
+    rows
+}
+
+/// On such rows one set of int8 weights spends its grid on the leading coordinate and rounds the
+/// others coarsely, so the first level's rounding outweighs most of what the deeper levels can
+/// settle (read so, 71% of the rows the first level kept here went through every level). Read
+/// with two sets, the search is as exact as before and the deeper levels dismiss most of those
+/// rows (22% go through).
+#[test]
+fn a_dominant_component_leaves_the_deeper_levels_work() {
+    for metric in [Metric::Cosine, Metric::L2] {
+        let (n, d) = (8000, 128);
+        let all = dominated(n + 30, d, 5);
+        let (rows, queries) = all.split_at(n * d);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        (o.metric, o.levels, o.sketch) = (metric, vec![32, 32, 64], Some(0));
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        let seg = segment(&words);
+        let mut scratch = Scratch::default();
+        for q in queries.chunks_exact(d) {
+            let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, metric), id)).collect();
+            truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for (probes, tail) in [(0, 1.0), (seg.lists() / 4, 1.0), (seg.lists() / 4, 0.5)] {
+                let hits = seg.search_with(q, 10, probes, Tolerance::default(), None, tail, &mut scratch);
+                let mut scored: Vec<(f64, u64)> = Vec::new();
+                for h in &hits {
+                    let true_d = dist2(q, &rows[h.id as usize * d..][..d], metric);
+                    assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} ({metric:?}, probes {probes}, tail {tail})", h.lower, h.upper);
+                    scored.push((true_d, h.id));
+                }
+                if probes == 0 {
+                    scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    scored.truncate(10);
+                    assert_eq!(scored, truth[..10], "top 10 after scoring ({metric:?})");
+                }
+            }
+        }
+        let (outlasted, finished) = (scratch.outlasted, scratch.finished);
+        assert!(finished * 3 < outlasted, "{finished} of the {outlasted} rows that outlasted the first level went through every level ({metric:?})");
+    }
+}
+
+#[test]
+fn a_nan_tail_proves_and_does_not_drop_every_row() {
+    let (n, d) = (4000, 48);
+    let rows = data(n, d, 33, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    // SAFETY: the words' bytes, 8-aligned.
+    let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+    let mut scratch = Scratch::default();
+    for q in rows.chunks_exact(d).step_by(211) {
+        let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let proving = seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch);
+        let nan = seg.search_with(q, 10, 0, Tolerance::default(), None, f64::NAN, &mut scratch);
+        let above = seg.search_with(q, 10, 0, Tolerance::default(), None, 7.0, &mut scratch);
+        assert!(!proving.is_empty());
+        assert_eq!(key(&nan), key(&proving), "a NaN tail is searched as a proof");
+        assert_eq!(key(&above), key(&proving), "a tail above 1 is searched as 1");
+    }
+}
+
+#[test]
+fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
+    let (n, d) = (6000, 64);
+    let rows = data(n, d, 47, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let mut o = BuildOptions::default();
+    o.sketch = Some(192);
+    let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+    let seg = segment(&words);
+    let mut scratch = Scratch::default();
+    let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+    // (rows handed back, neighbours among them) for each hedge
+    let hedges = [0.0, 0.25, 0.5, 1.0];
+    let mut tally = [(0usize, 0usize); 4];
+    for q in rows.chunks_exact(d).step_by(97) {
+        let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
+        truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for (&hedge, (handed, found)) in hedges.iter().zip(&mut tally) {
+            let hits = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge }, &mut scratch);
+            assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower));
+            for h in &hits {
+                let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
+                assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} (hedge {hedge})", h.lower, h.upper);
+            }
+            *handed += hits.len();
+            *found += truth[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
+        }
+        // An f64 is the default hedge; a NaN hedge is the widest; a proof does not use the hedge.
+        let plain = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, 0.5, &mut scratch);
+        let default = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4 }, &mut scratch);
+        assert_eq!(key(&plain), key(&default), "an f64 tail hedges at 0.4");
+        let nan = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: f64::NAN }, &mut scratch);
+        let whole = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 1.0 }, &mut scratch);
+        assert_eq!(key(&nan), key(&whole), "a NaN hedge is searched as 1");
+        let proving = seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch);
+        for hedge in [0.0, 0.6, f64::NAN] {
+            let hedged = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge }, &mut scratch);
+            assert_eq!(key(&hedged), key(&proving), "a proof with hedge {hedge}");
+        }
+    }
+    for w in tally.windows(2) {
+        assert!(w[0].0 <= w[1].0 && w[0].1 <= w[1].1, "a wider hedge handed back {} rows with {} neighbours, a narrower {} with {}", w[1].0, w[1].1, w[0].0, w[0].1);
+    }
+    assert!(tally[0].0 < tally[3].0, "the hedge changed nothing: {tally:?}");
+}
+
+/// Rows whose bounds are loose for their spacing: pg_proven's check.sql rows (`proven_hedge`, a
+/// curve of rank 3 in 16 dimensions), 6,000 of them and 10,000. What the codes get wrong there is
+/// a large share of the bounds, and a search that kept a fixed quarter of each row's bounds found
+/// 0.857 (0.6925 of the 10,000) of the true 10 nearest at any number of lists short of all of
+/// them. Searched as pg_proven measures its recall (rows as queries, their own match set aside),
+/// recall at the default tail and hedge rises with the lists read, reaches 0.99 well before all
+/// of them, and a search of every list proves whatever its tail.
+#[test]
+fn approximate_recall_rises_with_the_lists_read() {
+    for n in [6000usize, 10_000] {
+        let d = 16;
+        let rows: Vec<f32> = (1..=n).flat_map(|i| (1..=d).map(move |j| ((i as f64 * 0.53 + j as f64 * 0.9).sin() + (i % 13) as f64 * 0.25 * (j as f64 * 1.3).cos()) as f32)).collect();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+        let seg = segment(&words);
+        let mut scratch = Scratch::default();
+        let lists = seg.lists();
+        let ladder: Vec<usize> = [1, 2, 4, 8, 16, 32, 64].into_iter().filter(|&p| p < lists).chain([lists / 2, lists - 1]).collect();
+        let mut found = vec![0usize; ladder.len()];
+        let mut asked = 0;
+        let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        for q in (0..n).step_by(n / 200) {
+            let query = &rows[q * d..][..d];
+            // the 10 nearest other rows, and how far the 10th is (a row as near counts: ties)
+            let mut truth: Vec<f64> = (0..n).filter(|&r| r != q).map(|r| dist2(query, &rows[r * d..][..d], Metric::L2)).collect();
+            truth.select_nth_unstable_by(9, |a, b| a.partial_cmp(b).unwrap());
+            let tenth = truth[..10].iter().fold(0f64, |m, &x| m.max(x));
+            asked += 10;
+            for (i, &probes) in ladder.iter().enumerate() {
+                let mut got: Vec<f64> = seg.search_with(query, 11, probes, Tolerance::default(), None, 0.5, &mut scratch).iter().filter(|h| h.id != q as u64).map(|h| dist2(query, &rows[h.id as usize * d..][..d], Metric::L2)).collect();
+                got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                found[i] += got.iter().take(10).filter(|&&x| x <= tenth).count();
+            }
+            let proof = seg.search(query, 11, 0, Tolerance::default(), None, &mut scratch);
+            for probes in [0, lists] {
+                let all = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.0 }, &mut scratch);
+                assert_eq!(key(&all), key(&proof), "a search of all {lists} lists at tail 0.5 is the proof ({n} rows, probes {probes})");
+            }
+        }
+        let recall: Vec<f64> = found.iter().map(|&f| f as f64 / asked as f64).collect();
+        let shown: Vec<String> = ladder.iter().zip(&recall).map(|(p, r)| format!("{p}:{r:.4}")).collect();
+        for w in recall.windows(2) {
+            assert!(w[1] >= w[0] - 0.005, "recall fell with more lists ({n} rows): {shown:?}");
+        }
+        assert!(recall[recall.len() - 1] >= 0.999, "recall short of the proof at {} of {lists} lists ({n} rows): {shown:?}", lists - 1);
+        let first = ladder.iter().zip(&recall).find(|(_, &r)| r >= 0.99).map(|(&p, _)| p);
+        assert!(first.is_some_and(|p| p <= lists / 8), "recall reached 0.99 only at {first:?} of {lists} lists ({n} rows): {shown:?}");
+    }
+}
+
+/// A few points, each repeated, in many lists leave most lists empty (a centre no row chose
+/// keeps its place) and the others with hundreds of rows, and a query far from the data can rank
+/// the empty ones nearest. A search of a few lists still returns k rows: it does not spend its
+/// lists on empty ones. (Spent on them, every one of these searches came up short.)
+#[test]
+fn a_far_query_of_few_lists_still_finds_k_rows() {
+    for metric in [Metric::L2, Metric::Cosine] {
+        let (n, d, clusters) = (2000, 32, 6);
+        let mut r = Rng(71);
+        let centres: Vec<f32> = (0..clusters * d).map(|_| r.next()).collect();
+        let rows: Vec<f32> = (0..n).flat_map(|i| centres[(i % clusters) * d..][..d].iter().copied()).collect();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        (o.metric, o.lists) = (metric, 64);
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        let seg = segment(&words);
+        let mut scratch = Scratch::default();
+        let mut far: Vec<Vec<f32>> = (0..40).map(|_| (0..d).map(|_| 50.0 * r.next()).collect()).collect();
+        far.extend(centres.chunks_exact(d).map(|c| c.iter().map(|x| -3.0 * x).collect()));
+        let mut short = 0;
+        for q in &far {
+            for probes in [1, 2, 3, 5, 8] {
+                for tail in [1.0, 0.5] {
+                    let hits = seg.search_with(q, 10, probes, Tolerance::default(), None, tail, &mut scratch);
+                    let bounded = hits.iter().filter(|h| h.upper.is_finite()).count();
+                    short += (bounded < 10) as usize;
+                    for h in &hits {
+                        let true_d = dist2(q, &rows[h.id as usize * d..][..d], metric);
+                        assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d}", h.lower, h.upper);
+                    }
+                }
+            }
+        }
+        assert_eq!(short, 0, "{short} searches of a few lists found fewer than 10 rows ({metric:?})");
     }
 }

@@ -4,10 +4,10 @@
 //! With the `pages` feature, `--pages FILE` writes the segment's 8 KiB pages each query of the
 //! first pass read, a line a query: probes, query number, pages.
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1]
+//! Usage: provenlab <dataset dir> [--k 10] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--hedge 0.4] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--save FILE | --load FILE]
 
 use memmap2::Mmap;
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
+use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
 use std::{env, fs, fs::File, path::Path, time::Instant};
 
 fn floats(m: &[u8]) -> &[f32] {
@@ -62,12 +62,18 @@ fn main() {
     o.levels = opt("--levels", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     let ids: Vec<u64> = (0..n as u64).collect();
     let t = Instant::now();
-    let bytes = build(base, d, &ids, &o).unwrap();
+    let bytes = match args.iter().position(|a| a == "--load") {
+        Some(i) => fs::read(&args[i + 1]).unwrap(), // a segment `--save` wrote, of these rows and options
+        None => build(base, d, &ids, &o).unwrap(),
+    };
     let build_s = t.elapsed().as_secs_f64();
     // The allocator's large blocks are 16-aligned; a second copy of a segment this size would not fit beside it.
     assert!(bytes.as_ptr() as usize % 8 == 0, "the segment's bytes are not 8-aligned");
     let seg = Segment::from_bytes(&bytes).unwrap();
     println!("built n={n} d={d} lists={} bytes_per_row={:.0} build_s={build_s:.1}", seg.lists(), bytes.len() as f64 / n as f64);
+    if let Some(i) = args.iter().position(|a| a == "--save") {
+        std::fs::write(&args[i + 1], &bytes).unwrap(); // for seglab (with --trailer 0)
+    }
 
     let mut scratch = Scratch::default();
     {
@@ -91,6 +97,7 @@ fn main() {
         println!("rotation_kinstr={:.0} kcycles={:.0} ({sink:e})", (c1.0 - c0.0) as f64 / 1e5, (c1.1 - c0.1) as f64 / 1e5);
     }
     let tail: f64 = opt("--tail", "1.0").parse().unwrap();
+    let hedge: f64 = opt("--hedge", "0.4").parse().unwrap();
     #[cfg(feature = "pages")]
     let mut page_file = args.iter().position(|a| a == "--pages").map(|i| std::io::BufWriter::new(File::create(&args[i + 1]).unwrap()));
     let passes: usize = opt("--passes", "1").parse().unwrap();
@@ -107,7 +114,7 @@ fn main() {
             for qi in 0..nq {
                 let q = &queries[qi * d..][..d];
                 let (t, before) = (Instant::now(), counters());
-                let hits = seg.search_with(q, k, probes, Tolerance::default(), None, tail, &mut scratch);
+                let hits = seg.search_with(q, k, probes, Tolerance::default(), None, Tail { share: tail, hedge }, &mut scratch);
                 let took = t.elapsed().as_secs_f64() * 1e3;
                 let after = counters();
                 #[cfg(feature = "pages")]
@@ -148,7 +155,7 @@ fn main() {
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "k={k} probes={probes} tail={tail} recall={:.4} identical={same}/{nq} ms_median={:.3} ms_mean={:.3} ms_p95={:.3} host_fetches={:.1} settled={:.1} kinstr={:.0} kcycles={:.0} swept={:.0} passed={:.0} outlasted={:.0} finished={:.1}",
+            "k={k} probes={probes} tail={tail} hedge={hedge} recall={:.4} identical={same}/{nq} ms_median={:.3} ms_mean={:.3} ms_p95={:.3} host_fetches={:.1} settled={:.1} kinstr={:.0} kcycles={:.0} swept={:.0} passed={:.0} outlasted={:.0} finished={:.1}",
             found as f64 / (nq * k) as f64,
             ms[nq / 2],
             ms.iter().sum::<f64>() / nq as f64,

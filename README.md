@@ -37,9 +37,19 @@ about 17 rows are returned for k = 10. The nearest lists are visited first so th
 tightens early; the rest are read in the order they are stored. Searching every list makes the
 returned set contain the true top k. Searching only the nearest lists is the approximate mode: it
 has already given up the rows in the other lists, so within the lists it reads it drops a row once
-the unread part, weighed at half its worst case (`proven.tail`), cannot bring the row into the
-result. The rows it returns still carry true bounds; what the shortcut costs in rows found is part
-of what `proven.recall` was measured with.
+the unread part, weighed at less than its worst case, cannot bring the row into the result. The
+sketch weighs it at `tail` (`proven.tail`, default 0.5) and the levels at halfway from `tail` to 1
+(0.75 at the default); `tail = 1` proves. It hands back the rows whose bounds, narrowed around
+their centre, still overlap the k-th row's: narrowed to `hedge` of their width (`proven.hedge`,
+default 0.4), or to two standard deviations of what the row's codes got wrong if that is more. The
+bounds charge that error at its worst; in hundreds of dimensions it comes to a small share of that
+(two deviations are a twentieth of the width on Cohere's embeddings), in a few dimensions, or with
+one coordinate far wider than the rest, to most of it, and a fixed share would stall recall short
+of a proof however many lists were read (at 0.857 on 6,000 rows of rank 3 in 16 dimensions with a
+quarter). Both `tail` and `hedge` go toward 1 with the cube of the share of the lists read, so
+that each list added brings the search nearer the proof and a search of every list proves. The
+rows it returns still carry true bounds; what the shortcut costs in rows found is part of what
+`proven.recall` was measured with.
 
 The approximate mode also reads less per row. Beside its codes every row keeps a sketch: one sign
 bit for each of its leading coordinates, taken about its list's centre, and four 16-bit numbers.
@@ -52,6 +62,22 @@ row is dismissed when the estimate plus two standard deviations of what it can b
 reach the result, and only the rest (about 2% of the rows) have their first level read. A search that has to prove its
 answer never reads the sketches. On 1M rows, where the scan waits for memory, this takes a third
 to a half off the time at unchanged recall.
+
+A query whose neighbours are all far lets many more rows past their sketches: on Cohere's 10M rows
+at 256 lists a tenth of the queries let through 15 times as many as the median one and took four
+times as long. So a search that guesses reads the first level of at most about a share of the
+rows it sweeps, per row asked for (2.5% of the nearest lists' rows and 0.45% of the rest's, never
+fewer than 50 rows a round, and as many for k below 10 as for 10), and once more pass than that,
+only the rows their sketches allow most. On Cohere's 10M and 1M rows it finds every neighbour it
+found without the share, at 32 to 2,048 lists, and on 10M rows the slowest twentieth of queries
+takes 40-50% less time. That ranking only means something where the levels set apart most of the
+rows the sketches let through; where the bounds are wide for every row (heavy tails, clusters of
+very different sizes), most of them go past every level, and once more than half have, a search
+reads all the rows its sketches let through. Without that, 200,000 rows of Student's t in 32
+dimensions found 0.950 of the neighbours at 128 lists instead of 0.995. It is judged on at least
+the 50 rows per row asked for that a round may read whatever its share, not on the first few,
+which the loose bar of a search's start lets past every level far more often: on Cohere's 10M rows
+up to 65% of them at k = 100, against at most 29% of the 5,000 that are judged.
 
 Stored norms are rounded up or down as their use needs. The build rotates in float64 against the
 basis as stored; a query is rotated in float32, and what that rounding can do is bounded and
@@ -100,9 +126,8 @@ target/release/provenlab <dataset dir> --cosine --probes 0,64,256 --tail 0.5 --n
 ## Not yet
 
 - Checksums on the segment.
-- On x86-64 the sketches are swept with pshufb (builds for x86-64-v2 and up) but the int8 levels
-  run plain loops, and nothing there has been timed: the tests pass under Rosetta, which says
-  nothing about speed.
+- On x86-64 the kernels (sketches with SSSE3, AVX2 or AVX-512; int8 levels with AVX2 or AVX-512
+  VNNI) are picked at run time and have been timed on one 4-core AVX-512 machine only.
 - Inner product, half-precision and sparse vectors.
 - A build keeps about 170 bytes a row of working data (the rows' leading coordinates as int8, their
   lists and places) and some 200 MB of buffers in memory; the vectors and the segment can be maps
