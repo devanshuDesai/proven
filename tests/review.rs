@@ -446,3 +446,49 @@ fn a_query_with_far_neighbours_reads_a_bounded_share_past_its_sketches() {
     }
     assert!(wanted >= 100 && found * 10 >= wanted * 9, "{found} of {wanted} nearest rows found");
 }
+
+/// Where the bounds are wide for every row, the rows the sketches let through mostly go past every
+/// level and the host's scoring picks among them: which of them a search reads must not be left to
+/// the sketch (`PAST_FINISHED` in scan.rs), or recall falls short of what reading them all finds,
+/// and can fall as lists are added. Rows with heavy tails (about Student's t with 1.5 degrees of
+/// freedom) in 32 dimensions; at k = 10 for queries among the rows, and at k = 1 for queries three
+/// times as far out. (Measured, with the share left to the sketch: 0.947, 0.950, 0.955 and 0.980 at
+/// 1/16 to 1/2 of the lists against 0.959, 0.976, 0.981 and 0.991 reading them all, as now; at
+/// k = 1, 0.875, 0.850, 0.855 and 0.910 against 0.88, 0.88, 0.88 and 0.91.)
+#[test]
+fn rows_the_levels_cannot_set_apart_are_not_left_to_the_sketch() {
+    let (n, d) = (60_000, 32);
+    let mut r = Rng(5);
+    let rows: Vec<f32> = (0..n * d).map(|_| { let (u, v) = (r.next(), r.next()); u / v.abs().max(1e-6).powf(2.0 / 3.0) }).collect();
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let lists = seg.lists();
+    let mut s = Scratch::default();
+    for (k, scale, queries) in [(10, 1.0, 100), (1, 3.0, 200)] {
+        let mut r = Rng(99);
+        let queries: Vec<Vec<f32>> = (0..queries).map(|i| rows[(i * 7919 % n) * d..][..d].iter().map(|&x| scale * x + 0.05 * r.next()).collect()).collect();
+        // (a row as near as the k-th counts: ties)
+        let kth: Vec<f64> = queries.iter().map(|q| {
+            let mut t: Vec<f64> = (0..n).map(|id| dist2(q, &rows[id * d..][..d], Metric::L2)).collect();
+            *t.select_nth_unstable_by(k - 1, |a, b| a.partial_cmp(b).unwrap()).1
+        }).collect();
+        let ladder = [lists / 16, lists / 8, lists / 4, lists / 2];
+        let recall: Vec<f64> = ladder.iter().map(|&probes| {
+            let found: usize = queries.iter().zip(&kth).map(|(q, &kth)| {
+                let hits = seg.search_with(q, k, probes, Tolerance::default(), None, 0.5, &mut s);
+                let mut got: Vec<f64> = hits.iter().map(|h| dist2(q, &rows[h.id as usize * d..][..d], Metric::L2)).collect();
+                got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                got.iter().take(k).filter(|&&x| x <= kth).count()
+            }).sum();
+            found as f64 / (queries.len() * k) as f64
+        }).collect();
+        let shown: Vec<String> = ladder.iter().zip(&recall).map(|(p, r)| format!("{p}:{r:.3}")).collect();
+        for w in recall.windows(2) {
+            assert!(w[1] >= w[0] - 0.005, "k = {k}: recall fell with more of the {lists} lists: {shown:?}");
+        }
+        if k == 10 {
+            assert!(recall[1] >= 0.97 && recall[2] >= 0.975, "k = 10: recall short of reading every row the sketches let through: {shown:?}");
+        }
+    }
+}

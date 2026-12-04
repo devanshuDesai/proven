@@ -67,9 +67,14 @@ A query whose neighbours are all far lets many more rows past their sketches: on
 at 256 lists a tenth of the queries let through 15 times as many as the median one and took four
 times as long. So a search that guesses reads the first level of at most about a share of the
 rows it sweeps, per row asked for (2.5% of the nearest lists' rows and 0.45% of the rest's, never
-fewer than 50 rows a round), and once more pass than that, only the rows their sketches allow
-most. On Cohere's 10M and 1M rows it finds every neighbour it found without the share, at 32 to
-2,048 lists, and on 10M rows the slowest twentieth of queries takes 40-50% less time.
+fewer than 50 rows a round, and as many for k below 10 as for 10), and once more pass than that,
+only the rows their sketches allow most. On Cohere's 10M and 1M rows it finds every neighbour it
+found without the share, at 32 to 2,048 lists, and on 10M rows the slowest twentieth of queries
+takes 40-50% less time. That ranking only means something where the levels set apart most of the
+rows the sketches let through; where the bounds are wide for every row (heavy tails, clusters of
+very different sizes), most of them go past every level, and once more than half of 50 or more
+have, a search reads all the rows its sketches let through. Without that, 200,000 rows of
+Student's t in 32 dimensions found 0.950 of the neighbours at 128 lists instead of 0.995.
 
 Stored norms are rounded up or down as their use needs. The build rotates in float64 against the
 basis as stored; a query is rotated in float32, and what that rounding can do is bounded and

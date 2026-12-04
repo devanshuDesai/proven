@@ -192,6 +192,24 @@ const SKETCH_MEAN: f64 = 0.4;
 const SEED_PAST_SHARE: f64 = 0.025;
 const PAST_SHARE: f64 = 0.0045;
 const PAST_LEAST: f64 = 50.0;
+/// The share holds only where the levels set apart most of the rows the sketches let through, so
+/// that what the sketch allows a row says which of them could be near. Where the bounds are wide
+/// for every row (heavy tails, rows of very different lengths, clusters of very different sizes
+/// and spreads), nearly all of them go past every level and the host's scoring picks among them:
+/// reading only those the sketch allows most then decides the result. On 200,000 rows of Student's
+/// t with 1.5 degrees of freedom in 32 dimensions, recall at k = 10 fell from 0.995 to 0.950 at
+/// 128 lists (and from 0.96 to 0.82 at k = 1 for queries three times as far out, falling as
+/// lists were added); on 200,000 rows in clusters of very different sizes, from 0.933 to 0.903 at
+/// 512 lists. So once `PAST_LEAST` rows have been read past their sketches and more than
+/// `PAST_FINISHED` of them went past every level, a search reads every row its sketches let
+/// through. On Cohere's 1M rows no search comes near it: at 16 to 1,024 lists the median share
+/// that went that far is 6% to 12%, and the most a third.
+const PAST_FINISHED: f64 = 0.5;
+/// The share is per row asked for, but a search asked for fewer than `PAST_ASKED` rows reads as
+/// many as one asked for that many: the sketch ranks a search's nearest row no better than its
+/// tenth. (Per row, k = 1 found one in 100 fewer nearest rows at each of 32, 64 and 128 lists on
+/// 200,000 rows in 40 tight clusters, where `PAST_FINISHED` does not come into it.)
+const PAST_ASKED: usize = 10;
 const SKETCH_SPREAD: f64 = 0.25;
 
 /// Rows added to a segment after it was built: encoded with the segment's own basis and steps
@@ -1409,15 +1427,21 @@ impl Segment<'_> {
         // most (`SEED_PAST_SHARE`, `PAST_SHARE`), in two rounds, the nearest lists and the rest.
         // Until a round's sketches have let through more than its share, nothing is kept beside
         // what they let through; from then on, what they allow each row (`seen`), and only the
-        // rows above a bar of the round's own on that (`most`) are read.
-        let toward_all = |share: f64| if read >= 1.0 { f64::INFINITY } else { share * k as f64 / (1.0 - read.powi(3)) };
-        let (seed_share, most_share, least) = (toward_all(SEED_PAST_SHARE), toward_all(PAST_SHARE), PAST_LEAST * k as f64);
+        // rows above a bar of the round's own on that (`most`) are read. (Per row asked for, at
+        // least `PAST_ASKED`; and not once the levels show that the sketch does not rank the rows
+        // it lets through: `PAST_FINISHED`.)
+        let asked = k.max(PAST_ASKED) as f64;
+        let toward_all = |share: f64| if read >= 1.0 { f64::INFINITY } else { share * asked / (1.0 - read.powi(3)) };
+        let (seed_share, most_share, least) = (toward_all(SEED_PAST_SHARE), toward_all(PAST_SHARE), PAST_LEAST * asked);
         // (the round being read: 0 the nearest lists, 1 the rest; where in `order` its sketches
         // began to be read and the rows of its lists from there; the rows it let through while
         // it did not keep what they were allowed, and the rows it swept; whether it keeps that
         // now, and from how many rows swept the bar of the rest is set again)
         let (mut round, mut round_from, mut round_rows, mut let_through, mut round_swept, mut keeping, mut check_at) = (usize::MAX, 0, 0usize, 0usize, 0usize, false, 0usize);
         let (mut most, mut guard) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        // (the rows read past their sketches, and how many of them went past every level; whether
+        // the share is given up)
+        let (mut past_read, mut past_finished, mut unranked) = (0usize, 0usize, false);
         while next < order.len() {
             // One list at a time until k rows are bounded (the bar comes from the nearest lists) and
             // when a sparse filter picks the rows; after that, lists by the batch, so that what a
@@ -1445,6 +1469,7 @@ impl Segment<'_> {
             }
             for (s, &(levels, off, ids, include, via)) in stores.iter().enumerate().filter_map(|(s, store)| store.as_ref().map(|store| (s, store))) {
                 let first = &levels[0];
+                let mut sketched = false; // (whether these rows are read past their sketches)
                 runs.clear();
                 for &(_, list) in &order[start..next] {
                     let rows = off[list] as usize..off[list + 1] as usize;
@@ -1496,7 +1521,7 @@ impl Segment<'_> {
                         // far, looked at each time those double; either at least `PAST_LEAST`.
                         let checked = r == 0 || round_swept >= check_at.max(1);
                         let want = (if r == 0 { seed_share * round_rows as f64 } else { most_share * round_swept as f64 }).max(least);
-                        if checked && !keeping && let_through as f64 > want {
+                        if checked && !keeping && !unranked && let_through as f64 > want {
                             // More than its share passed: from now on what the sketches allow each
                             // row is kept, starting with the rows of the lists already read.
                             keeping = true;
@@ -1560,6 +1585,7 @@ impl Segment<'_> {
                         if !keeping {
                             let_through += past.len();
                         }
+                        (sketched, past_read) = (true, past_read + past.len());
                         *passed += past.len() as u64;
                         // (four rows at a time where written by hand, each as `first_of` gives it)
                         first_rows(first, past, q0, &mut |r, ub, known| {
@@ -1633,6 +1659,7 @@ impl Segment<'_> {
                     }
                     // Past every level: bound the row from both sides with unrounded weights.
                     *finished += 1;
+                    past_finished += sketched as usize;
                     levels.iter().for_each(|l| touch_row(l, r));
                     let (lower, upper) = bounds(levels, r);
                     let limit = radius.unwrap_or(if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY });
@@ -1664,6 +1691,11 @@ impl Segment<'_> {
                         }
                         cut = bar(&tops);
                     }
+                }
+                if sketched && past_read as f64 >= PAST_LEAST && past_finished as f64 > PAST_FINISHED * past_read as f64 {
+                    // The levels set apart few of the rows the sketches let through: they do not
+                    // rank them (see `PAST_FINISHED`). Every row they let through is read.
+                    (unranked, keeping, most, guard) = (true, false, f32::NEG_INFINITY, f32::NEG_INFINITY);
                 }
             }
         }
