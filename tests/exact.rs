@@ -1,7 +1,7 @@
 //! The contract, checked against brute force: every bound holds, and scoring the returned rows
 //! gives exactly the true top k.
 
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
+use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
 
 /// A small deterministic generator (xorshift), uniform in [-1, 1).
 struct Rng(u64);
@@ -557,4 +557,50 @@ fn a_nan_tail_proves_and_does_not_drop_every_row() {
         assert_eq!(key(&nan), key(&proving), "a NaN tail is searched as a proof");
         assert_eq!(key(&above), key(&proving), "a tail above 1 is searched as 1");
     }
+}
+
+#[test]
+fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
+    let (n, d) = (6000, 64);
+    let rows = data(n, d, 47, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let mut o = BuildOptions::default();
+    o.sketch = Some(192);
+    let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+    let seg = segment(&words);
+    let mut scratch = Scratch::default();
+    let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+    // (rows handed back, neighbours among them) for each hedge
+    let hedges = [0.0, 0.25, 0.5, 1.0];
+    let mut tally = [(0usize, 0usize); 4];
+    for q in rows.chunks_exact(d).step_by(97) {
+        let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
+        truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for (&hedge, (handed, found)) in hedges.iter().zip(&mut tally) {
+            let hits = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge }, &mut scratch);
+            assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower));
+            for h in &hits {
+                let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
+                assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} (hedge {hedge})", h.lower, h.upper);
+            }
+            *handed += hits.len();
+            *found += truth[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
+        }
+        // An f64 is the default hedge; a NaN hedge is the widest; a proof does not use the hedge.
+        let plain = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, 0.5, &mut scratch);
+        let quarter = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.25 }, &mut scratch);
+        assert_eq!(key(&plain), key(&quarter), "an f64 tail hedges at 0.25");
+        let nan = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: f64::NAN }, &mut scratch);
+        let whole = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 1.0 }, &mut scratch);
+        assert_eq!(key(&nan), key(&whole), "a NaN hedge is searched as 1");
+        let proving = seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch);
+        for hedge in [0.0, 0.6, f64::NAN] {
+            let hedged = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge }, &mut scratch);
+            assert_eq!(key(&hedged), key(&proving), "a proof with hedge {hedge}");
+        }
+    }
+    for w in tally.windows(2) {
+        assert!(w[0].0 <= w[1].0 && w[0].1 <= w[1].1, "a wider hedge handed back {} rows with {} neighbours, a narrower {} with {}", w[1].0, w[1].1, w[0].0, w[0].1);
+    }
+    assert!(tally[0].0 < tally[3].0, "the hedge changed nothing: {tally:?}");
 }

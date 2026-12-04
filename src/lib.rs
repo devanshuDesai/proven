@@ -18,7 +18,7 @@ mod scan;
 
 pub use build::{build, build_rows, build_to, BuildOptions, Rows};
 pub use fold::{Fold, Source};
-pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tolerance};
+pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tail, Tolerance};
 #[cfg(feature = "pages")]
 pub use scan::touched;
 

@@ -56,6 +56,36 @@ pub struct Tolerance {
     pub absolute: f64,
 }
 
+/// How a search that need not prove weighs what it cannot know (`search_with`). An `f64` is a
+/// `share` with the default `hedge`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tail {
+    /// The share of the worst case at which the part of a row not yet read is weighed: 1 proves,
+    /// less drops a row when it is that unlikely to be near enough (0.5 is the hosts' default).
+    pub share: f64,
+    /// Below a `share` of 1, the share of each final bound's half-width that counts: the rows
+    /// handed back are those whose bounds, narrowed to it around their centre, overlap the k-th
+    /// row's. More hands the host more rows to score and misses fewer neighbours (the default,
+    /// `HEDGE`, is 0.25; 1 keeps every overlap). At a `share` of 1 it is not used.
+    pub hedge: f64,
+}
+
+impl From<f64> for Tail {
+    fn from(share: f64) -> Tail {
+        Tail { share, hedge: HEDGE }
+    }
+}
+
+impl Tail {
+    /// NaN proves (a share of 1, the widest hedge) and anything else is held to 0..=1. A NaN would
+    /// make every bound NaN and every row dismissed, a wrong answer with no error; above 1 only
+    /// wastes reads.
+    fn sane(self) -> Tail {
+        let sane = |x: f64| if x.is_nan() { 1.0 } else { x.clamp(0.0, 1.0) };
+        Tail { share: sane(self.share), hedge: sane(self.hedge) }
+    }
+}
+
 #[cfg(feature = "pages")]
 thread_local! {
     static TOUCHED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -96,8 +126,12 @@ const SPARSE_AHEAD: usize = 16;
 // ponytail: one number for every machine (twice an M4's second-level cache); read the cache size if it matters.
 const READ_AHEAD_FROM: usize = 32 << 20;
 /// In a search that already drops rows without proof, the share of a row's final bounds' width
-/// that still counts as overlap with the k-th row's (measured: 0.2 loses nothing in 1,000 queries
-/// and hands the host 12 rows for 10 instead of 18; 0 loses 0.9% of neighbours).
+/// that still counts as overlap with the k-th row's, by default (`Tail::hedge`; measured: 0.2
+/// loses nothing in 1,000 queries and hands the host 12 rows for 10 instead of 18; 0 loses 0.9% of
+/// neighbours). On Cohere's 10M rows (300 queries, `tail` 0.5) it is all that such a search loses
+/// to a proof at the same lists: recall 0.9773 / 0.9853 / 0.9870 at 512 / 1,024 / 2,048 lists,
+/// 0.9883 / 0.9967 / 0.9983 at 0.4, and at 0.5 the proof's 0.9890 / 0.9973 / 0.9990; the host
+/// reads 16.4, 21.2 and 24.5 rows for 10. On the 1M rows 0.25 already finds what a proof does.
 const HEDGE: f64 = 0.25;
 /// One list in this many of those a search reads goes first, nearest first, to set the bar.
 const SEED_SHARE: usize = 8;
@@ -109,7 +143,7 @@ const SEED_SHARE: usize = 8;
 /// SKETCH_MEAN T + SKETCH_DEVIATIONS sqrt(sd^2 + (SKETCH_SPREAD T)^2) reaches the bar: at the
 /// default tail of 0.5 that is two standard deviations of the two together. (With nothing past the
 /// sketch it is two of the sketch's; with an exact sketch, 0.45 T, about the half of T the levels'
-/// own rule allowed when this was measured; `levels_tail` has since raised theirs to 0.75.
+/// own rule allowed when this was measured; `levels_tail` has since raised the first level's to 0.75.
 /// Measured on 100k rows at 64 / 256 / 512 lists: 2.5 deviations lose nothing and pass 871 /
 /// 1,391 / 1,620 rows a query; 2 lose 2 neighbours in 10,000 and pass 596 / 848 / 939; 1.5 lose
 /// 8 to 14 in 10,000 and pass 457 / 604 / 650.)
@@ -269,21 +303,18 @@ struct QLevel {
 /// most, so those are read as before.
 const TWO_TERMS_FROM: f64 = 32.0;
 
-/// What the levels weigh a row's unread part at, in a search that weighs it at `tail` (and its
-/// sketch at `tail` too): halfway from there to the proof's 1, so 0.75 at the default 0.5. Once a
-/// level's rounding is small (two sets of weights), the unread part is most of what a row's bound
-/// leaves open, and it needs the larger share: measured on Cohere's 10M rows (300 queries), 0.5
-/// loses 0.23% of the neighbours at 512 and 2,048 lists (recall 0.9773 to 0.9750, 0.9870 to
-/// 0.9847) and 0.75 none; on its 1M rows 0.75 finds the same neighbours as 0.5 at 16 to 1,024
-/// lists, at 2-4% more rows read to the end.
-fn levels_tail(tail: f64) -> f64 {
-    if tail < 1.0 { (1.0 + tail) / 2.0 } else { tail }
-}
-
-/// The `tail` a search uses: NaN proves (1), and anything else is held to 0..=1. A NaN would make
-/// every bound NaN and every row dismissed, a wrong answer with no error; above 1 only wastes reads.
-fn sane_tail(tail: f64) -> f64 {
-    if tail.is_nan() { 1.0 } else { tail.clamp(0.0, 1.0) }
+/// What a level weighs a row's unread part at, in a search that weighs it at `tail` (and its
+/// sketch at `tail` too). The first level: halfway from there to the proof's 1, so 0.75 at the
+/// default 0.5. Once its rounding is small (two sets of weights), the unread part is most of what
+/// a row's bound leaves open after one level, and it needs the larger share: measured on Cohere's
+/// 10M rows (300 queries), 0.5 loses 0.23% of the neighbours at 512 and 2,048 lists (recall 0.9773
+/// to 0.9750, 0.9870 to 0.9847) and 0.75 none (0.6 loses one in 3,000). The levels after it read
+/// what the first left open and need no more than `tail`: there the same neighbours are found with
+/// 0.5 as with 0.75, at 16 to 2,048 lists on the 10M rows and 16 to 1,024 on the 1M (both list
+/// counts), and the rows read past the second level fall from 21,937 to 4,868 a query at 512
+/// lists on the 10M rows (0.4 loses one neighbour in 3,000).
+fn levels_tail(tail: f64, level: usize) -> f64 {
+    if tail < 1.0 && level == 0 { (1.0 + tail) / 2.0 } else { tail }
 }
 
 /// A level's weights (A_l times the steps) as int8: (w, scale, fine, fine scale, half), so that
@@ -969,26 +1000,27 @@ impl Segment<'_> {
     }
 
     /// `search`, weighing the part of each row not yet read at `tail` times its worst case (on
-    /// the levels, halfway from `tail` to 1: `levels_tail`). 1.0 proves. Less is a calibrated
-    /// estimate for approximate search: a row can be dismissed that a proof would keep (when its
-    /// unread part is more aligned with the query's than that), and the bounds of the rows
-    /// returned are still true bounds.
+    /// the first level, halfway from there to 1: `levels_tail`), and with the hedge `tail` names
+    /// (`Tail`; an `f64` is a share with the default hedge). A share of 1.0 proves. Less is a
+    /// calibrated estimate for approximate search: a row can be dismissed that a proof would keep
+    /// (when its unread part is more aligned with the query's than that), and the bounds of the
+    /// rows returned are still true bounds.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, sane_tail(tail), None, &[], scratch)
+    pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, scratch: &mut Scratch) -> Vec<Hit> {
+        self.scan(query, k, probes, tol, include, tail.into().sane(), None, &[], scratch)
     }
 
     /// `search_with` over the segment's rows and rows added since (`also`: the rows, and optionally a
     /// bit per added row in their own order to restrict the search to). An added row is read as
     /// any other: it is filed under one of the segment's lists and bounded by the same proof.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, sane_tail(tail), None, also, scratch)
+    pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        self.scan(query, k, probes, tol, include, tail.into().sane(), None, also, scratch)
     }
 
     /// `within` over the segment's rows and rows added since.
     pub fn within_also(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), also, scratch)
+        self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), also, scratch)
     }
 
     /// Every row that may be within `radius2` (a squared distance) of the query: all rows whose
@@ -996,13 +1028,14 @@ impl Segment<'_> {
     /// below `radius2` too is certainly inside; the host scores the others. Every list is read and
     /// every dismissal is a proof, so no row inside is missed.
     pub fn within(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0, Some(radius2), &[], scratch)
+        self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), &[], scratch)
     }
 
     /// The scan behind both: the k nearest (the bar is the k-th upper bound found so far), or, with
     /// `radius`, everything within it (the bar is fixed from the start).
     #[allow(clippy::too_many_arguments)]
-    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: f64, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        let Tail { share: tail, hedge } = tail;
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
         let bmax = also.iter().fold(self.bmax, |m, (extra, _)| m.max(extra.bmax));
         for (extra, bits) in also {
@@ -1041,9 +1074,10 @@ impl Segment<'_> {
         let ql: Vec<QLevel> = self
             .levels
             .iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(i, l)| {
                 let (w, scale, fine, fine_scale, half) = int8_weights(&weights[l.lo..l.hi]);
-                QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
+                QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
             })
             .collect();
         // The rows' sketches are read first by a search that is allowed to guess, in builds with
@@ -1203,6 +1237,15 @@ impl Segment<'_> {
         };
         let set = |heap: &BinaryHeap<Kept>| radius.is_some() || heap.len() == k; // is there a bar yet?
         let q0 = &ql[0];
+        // A search that may drop rows without proof sets its bar by the k-th of the found rows'
+        // upper bounds narrowed to halfway from the hedge to 1 around their centre (`tops`), not by
+        // the k-th upper bound itself: the truth sits near the centre, and the hedge drops the
+        // rows that only the outer part of a bound would let in anyway. Measured on Cohere's 10M
+        // rows (300 queries), at hedges 0.25 / 0.4 / 0.5 it finds the same neighbours at 16 to
+        // 2,048 lists as the k-th upper bound, and 18-22% fewer rows pass their sketch (a fifth of
+        // the bytes a slow query reads); narrowed to 0.6 at 0.25 it loses one neighbour in 3,000.
+        let narrow = (radius.is_none() && tail < 1.0).then_some((1.0 + hedge) / 2.0);
+        let mut tops: BinaryHeap<Kept> = BinaryHeap::new();
         let mut cut = bar(&heap); // recomputed when the heap changes, not at every use (it divides)
         // A row's bounds from every level, with unrounded weights: (lower, upper) on its squared distance.
         let bounds = |levels: &[Level], r: usize| -> (f64, f64) {
@@ -1340,12 +1383,15 @@ impl Segment<'_> {
                     next_level(&levels[1], &ql[1], cut, alive);
                     from = 2;
                 }
-                // The rows go on a level at a time from here, each to its end: ask for every level
-                // a row has left a few rows ahead of it.
-                alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| levels[from..].iter().for_each(|l| prefetch(l, r)));
+                // The rows go on a level at a time from here, each to its end: ask for the next level
+                // a few rows ahead. (Only that one: most rows stop there, and asking for the deeper
+                // levels too spent a fifth of the slowest queries' time in this loop on bytes never
+                // read: 7.0 ms against 5.6 at 512 lists on Cohere's 10M rows.)
+                let next = &levels[from.min(levels.len())..(from + 1).min(levels.len())];
+                alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| next.iter().for_each(|l| prefetch(l, r)));
                 'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
                     if let Some(&(_, ahead, _)) = alive.get(i + ROW_AHEAD) {
-                        levels[from..].iter().for_each(|l| prefetch(l, ahead));
+                        next.iter().for_each(|l| prefetch(l, ahead));
                     }
                     if ub < cut {
                         // (a list read before the bar existed has no other way to offer a closing row)
@@ -1394,6 +1440,14 @@ impl Segment<'_> {
                         heap.pop();
                     }
                     cut = bar(&heap);
+                    if let Some(h) = narrow {
+                        let centre = (lower + upper) / 2.0;
+                        tops.push(Kept(centre + h * (upper - centre), ids[r]));
+                        if tops.len() > k {
+                            tops.pop();
+                        }
+                        cut = bar(&tops);
+                    }
                 }
             }
         }
@@ -1418,11 +1472,11 @@ impl Segment<'_> {
             // Rows were already being dropped without proof, so a row whose bounds merely overlap
             // the k-th row's is not worth a visit by the host: the bounds' width is the worst case
             // of what the codes got wrong, and the truth sits near their centre. Keep the rows that
-            // still overlap the k-th with the bounds narrowed to HEDGE of their width. To close, a
+            // still overlap the k-th with the bounds narrowed to `hedge` of their width. To close, a
             // row that was dropped with proof, under its own true bound: far enough, as a rule,
             // for a host reading in order to stop at it.
             found.truncate(within);
-            let edge = |h: &Hit, side: f64| (h.lower + h.upper) / 2.0 + side * HEDGE * (h.upper - h.lower) / 2.0;
+            let edge = |h: &Hit, side: f64| (h.lower + h.upper) / 2.0 + side * hedge * (h.upper - h.lower) / 2.0;
             let mut tops: Vec<f64> = found.iter().map(|h| edge(h, 1.0)).collect();
             let kth_top = *tops.select_nth_unstable_by(k - 1, |a, b| a.partial_cmp(b).unwrap()).1;
             found.retain(|h| edge(h, -1.0) <= kth_top);
@@ -1432,10 +1486,12 @@ impl Segment<'_> {
             found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
             return found;
         }
-        let closing = found.get(within).map(|h| h.id).or(beyond.map(|(id, _)| id));
+        // (A row dropped against the narrowed bar is only known to be past that bar, which can be
+        // nearer than `kth`: it keeps its own true bound when that is less.)
+        let closing = found.get(within).map(|h| (h.id, kth)).or(beyond.map(|(id, lower)| (id, if narrow.is_some() { lower.min(kth) } else { kth })));
         found.truncate(within);
-        if let Some(id) = closing {
-            found.push(Hit { id, lower: kth, upper: f64::INFINITY });
+        if let Some((id, lower)) = closing {
+            found.push(Hit { id, lower, upper: f64::INFINITY });
         }
         found
     }
