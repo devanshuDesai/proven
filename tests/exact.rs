@@ -588,8 +588,8 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
         }
         // An f64 is the default hedge; a NaN hedge is the widest; a proof does not use the hedge.
         let plain = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, 0.5, &mut scratch);
-        let quarter = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.25 }, &mut scratch);
-        assert_eq!(key(&plain), key(&quarter), "an f64 tail hedges at 0.25");
+        let default = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4 }, &mut scratch);
+        assert_eq!(key(&plain), key(&default), "an f64 tail hedges at 0.4");
         let nan = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: f64::NAN }, &mut scratch);
         let whole = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 1.0 }, &mut scratch);
         assert_eq!(key(&nan), key(&whole), "a NaN hedge is searched as 1");
@@ -603,6 +603,56 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
         assert!(w[0].0 <= w[1].0 && w[0].1 <= w[1].1, "a wider hedge handed back {} rows with {} neighbours, a narrower {} with {}", w[1].0, w[1].1, w[0].0, w[0].1);
     }
     assert!(tally[0].0 < tally[3].0, "the hedge changed nothing: {tally:?}");
+}
+
+/// Rows whose bounds are loose for their spacing: pg_proven's check.sql rows (`proven_hedge`, a
+/// curve of rank 3 in 16 dimensions), 6,000 of them and 10,000. What the codes get wrong there is
+/// a large share of the bounds, and a search that kept a fixed quarter of each row's bounds found
+/// 0.857 (0.6925 of the 10,000) of the true 10 nearest at any number of lists short of all of
+/// them. Searched as pg_proven measures its recall (rows as queries, their own match set aside),
+/// recall at the default tail and hedge rises with the lists read, reaches 0.99 well before all
+/// of them, and a search of every list proves whatever its tail.
+#[test]
+fn approximate_recall_rises_with_the_lists_read() {
+    for n in [6000usize, 10_000] {
+        let d = 16;
+        let rows: Vec<f32> = (1..=n).flat_map(|i| (1..=d).map(move |j| ((i as f64 * 0.53 + j as f64 * 0.9).sin() + (i % 13) as f64 * 0.25 * (j as f64 * 1.3).cos()) as f32)).collect();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+        let seg = segment(&words);
+        let mut scratch = Scratch::default();
+        let lists = seg.lists();
+        let ladder: Vec<usize> = [1, 2, 4, 8, 16, 32, 64].into_iter().filter(|&p| p < lists).chain([lists / 2, lists - 1]).collect();
+        let mut found = vec![0usize; ladder.len()];
+        let mut asked = 0;
+        let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        for q in (0..n).step_by(n / 200) {
+            let query = &rows[q * d..][..d];
+            // the 10 nearest other rows, and how far the 10th is (a row as near counts: ties)
+            let mut truth: Vec<f64> = (0..n).filter(|&r| r != q).map(|r| dist2(query, &rows[r * d..][..d], Metric::L2)).collect();
+            truth.select_nth_unstable_by(9, |a, b| a.partial_cmp(b).unwrap());
+            let tenth = truth[..10].iter().fold(0f64, |m, &x| m.max(x));
+            asked += 10;
+            for (i, &probes) in ladder.iter().enumerate() {
+                let mut got: Vec<f64> = seg.search_with(query, 11, probes, Tolerance::default(), None, 0.5, &mut scratch).iter().filter(|h| h.id != q as u64).map(|h| dist2(query, &rows[h.id as usize * d..][..d], Metric::L2)).collect();
+                got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                found[i] += got.iter().take(10).filter(|&&x| x <= tenth).count();
+            }
+            let proof = seg.search(query, 11, 0, Tolerance::default(), None, &mut scratch);
+            for probes in [0, lists] {
+                let all = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.0 }, &mut scratch);
+                assert_eq!(key(&all), key(&proof), "a search of all {lists} lists at tail 0.5 is the proof ({n} rows, probes {probes})");
+            }
+        }
+        let recall: Vec<f64> = found.iter().map(|&f| f as f64 / asked as f64).collect();
+        let shown: Vec<String> = ladder.iter().zip(&recall).map(|(p, r)| format!("{p}:{r:.4}")).collect();
+        for w in recall.windows(2) {
+            assert!(w[1] >= w[0] - 0.005, "recall fell with more lists ({n} rows): {shown:?}");
+        }
+        assert!(recall[recall.len() - 1] >= 0.999, "recall short of the proof at {} of {lists} lists ({n} rows): {shown:?}", lists - 1);
+        let first = ladder.iter().zip(&recall).find(|(_, &r)| r >= 0.99).map(|(&p, _)| p);
+        assert!(first.is_some_and(|p| p <= lists / 8), "recall reached 0.99 only at {first:?} of {lists} lists ({n} rows): {shown:?}");
+    }
 }
 
 /// A few points, each repeated, in many lists leave most lists empty (a centre no row chose

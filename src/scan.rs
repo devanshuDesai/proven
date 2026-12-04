@@ -63,10 +63,17 @@ pub struct Tail {
     /// The share of the worst case at which the part of a row not yet read is weighed: 1 proves,
     /// less drops a row when it is that unlikely to be near enough (0.5 is the hosts' default).
     pub share: f64,
-    /// Below a `share` of 1, the share of each final bound's half-width that counts: the rows
-    /// handed back are those whose bounds, narrowed to it around their centre, overlap the k-th
+    /// Below a `share` of 1, the share of each final bound's half-width that counts at least: the
+    /// rows handed back are those whose bounds, narrowed around their centre, overlap the k-th
     /// row's. More hands the host more rows to score and misses fewer neighbours (the default,
-    /// `HEDGE`, is 0.25; 1 keeps every overlap). At a `share` of 1 it is not used.
+    /// `HEDGE`, is 0.4; 1 keeps every overlap). A row keeps more of its bounds when what its
+    /// codes got wrong is likely to be a larger share of them (`SPREAD`). At a `share` of 1 it is
+    /// not used.
+    ///
+    /// Both go toward 1 as a search reads more of the lists: by the cube of the share of the
+    /// lists with rows it reads, of the way from what is asked to 1. A search of every list with
+    /// rows proves, whatever it was asked; one of a tenth of them is within 0.001 of what was
+    /// asked, one of half of them an eighth of the way to the proof.
     pub hedge: f64,
 }
 
@@ -126,13 +133,23 @@ const SPARSE_AHEAD: usize = 16;
 // ponytail: one number for every machine (twice an M4's second-level cache); read the cache size if it matters.
 const READ_AHEAD_FROM: usize = 32 << 20;
 /// In a search that already drops rows without proof, the share of a row's final bounds' width
-/// that still counts as overlap with the k-th row's, by default (`Tail::hedge`; measured: 0.2
-/// loses nothing in 1,000 queries and hands the host 12 rows for 10 instead of 18; 0 loses 0.9% of
-/// neighbours). On Cohere's 10M rows (300 queries, `tail` 0.5) it is all that such a search loses
-/// to a proof at the same lists: recall 0.9773 / 0.9853 / 0.9870 at 512 / 1,024 / 2,048 lists,
-/// 0.9883 / 0.9967 / 0.9983 at 0.4, and at 0.5 the proof's 0.9890 / 0.9973 / 0.9990; the host
-/// reads 16.4, 21.2 and 24.5 rows for 10. On the 1M rows 0.25 already finds what a proof does.
-const HEDGE: f64 = 0.25;
+/// that still counts as overlap with the k-th row's, by default (`Tail::hedge`; a row can keep
+/// more: `SPREAD`). On Cohere's 10M rows (300 queries, `tail` 0.5) the hedge is all that such a
+/// search loses to a proof at the same lists. At 0.25 recall stalled short of the proof's 0.9890
+/// / 0.9973 / 0.9990 at 512 / 1,024 / 2,048 lists, at 0.9773 / 0.9853 / 0.9870 (likely because
+/// the more rows lie near the k-th, the more of them have bounds centred below their distance, and
+/// those set the k-th narrowed top below some true neighbours' narrowed bounds). At 0.4 it is 0.9883 / 0.9967 / 0.9983, for 21 rows for the host to
+/// score at 512 lists instead of 16 (25 at 0.5, which is the proof's recall) and no slower in
+/// median. On the 1M rows any hedge from 0.25 finds what a proof does; 0.4 hands the host 14.5
+/// rows for 10 instead of 13.0.
+const HEDGE: f64 = 0.4;
+/// In a search that already drops rows without proof, how many standard deviations of what a row's
+/// codes got wrong its narrowed bounds keep at least, whatever the hedge (`scan`'s `spread`).
+/// Measured on the rows a search finished, the truth lay within 1.9 of them of the bounds' centre
+/// for 999 in 1,000 on 6,000 rows of rank 3 in 16 dimensions, and within 1.7 on rows with one
+/// coordinate of 1,000 times the variance of the others (where nearly all of the error is in that
+/// coordinate, and most rows are near one deviation one way or the other).
+const SPREAD: f64 = 2.0;
 /// One list in this many of those a search reads goes first, nearest first, to set the bar.
 const SEED_SHARE: usize = 8;
 /// What a row is allowed for before it is dismissed on its sketch, per unit of `tail`. Two things
@@ -1008,7 +1025,8 @@ impl Segment<'_> {
     /// (`Tail`; an `f64` is a share with the default hedge). A share of 1.0 proves. Less is a
     /// calibrated estimate for approximate search: a row can be dismissed that a proof would keep
     /// (when its unread part is more aligned with the query's than that), and the bounds of the
-    /// rows returned are still true bounds.
+    /// rows returned are still true bounds. Both go toward 1 as more of the lists are read
+    /// (`Tail`): a search of every list proves whatever the tail.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, scratch: &mut Scratch) -> Vec<Hit> {
         self.scan(query, k, probes, tol, include, tail.into().sane(), None, &[], scratch)
@@ -1035,6 +1053,17 @@ impl Segment<'_> {
         self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), &[], scratch)
     }
 
+    /// The share of the lists with rows (the segment's, or rows added since) that a search of
+    /// `probes` lists reads: 1 for all of them (0 is all).
+    fn read_share(&self, probes: usize, also: &[(&Extra, Option<&[u64]>)]) -> f64 {
+        let lists = self.lists();
+        if probes == 0 || probes >= lists {
+            return 1.0;
+        }
+        let empty = self.empty.iter().filter(|&&list| also.iter().all(|(extra, _)| extra.off[list as usize] == extra.off[list as usize + 1])).count();
+        (probes as f64 / (lists - empty).max(1) as f64).min(1.0)
+    }
+
     /// The scan behind both: the k nearest (the bar is the k-th upper bound found so far), or, with
     /// `radius`, everything within it (the bar is fixed from the start).
     #[allow(clippy::too_many_arguments)]
@@ -1048,6 +1077,22 @@ impl Segment<'_> {
         if let Some(bits) = include {
             assert!(bits.len() * 64 >= self.n, "one bit per row");
         }
+        // A search of some lists goes from its shortcut toward the proof as the share of the lists
+        // it reads grows: by the cube of that share, of the way from `tail` and `hedge` to 1, so
+        // that a search of every list with rows proves and one of nearly every list nearly does.
+        // Whatever stalls a shortcut (an unread part more aligned with the query than `tail`
+        // allows, codes wrong by more than the hedge keeps) then gives way as lists are added: on
+        // 20,000 rows in 40 clusters tight enough that a row's neighbours differ mostly in the
+        // coordinates the codes leave out, recall at tail 0.5 stalled at 0.37 even at hedge 1, and
+        // now reaches 0.90 at 256 of 312 lists. (By the square, it cost Cohere's 1M rows in 3,903
+        // lists 30% more rows past their sketches at 1,024 lists, for no recall; by the cube 7%.)
+        let (tail, hedge) = if tail < 1.0 && radius.is_none() {
+            let read = self.read_share(probes, also);
+            let toward = |x: f64| if read >= 1.0 { 1.0 } else { x + (1.0 - x) * read.powi(3) };
+            (toward(tail), toward(hedge))
+        } else {
+            (tail, hedge)
+        };
         // When few rows are included, score them one at a time instead of whole lists.
         let sparse = include.is_some_and(|bits| (bits.iter().map(|w| w.count_ones() as usize).sum::<usize>()) * 8 < self.n);
         assert_eq!(query.len(), self.d, "query dimension");
@@ -1067,6 +1112,21 @@ impl Segment<'_> {
         let rot = rotate(self.basis, &a32);
         let weights: Vec<f64> = rot.iter().zip(self.step).map(|(&y, &s)| y * s as f64).collect();
         let weights32: Vec<f32> = weights.iter().map(|&w| w as f32).collect(); // unrounded, for the last pass
+        // What a row's codes got wrong is, coordinate by coordinate, a rounding to its step: about
+        // uniform, independent, and as large as the step allows. Its part of <A, B> then has a
+        // variance of sum (A_i step_i)^2 / 12 against |error|^2 of about sum step_i^2 / 12: per
+        // level, |error|^2 times this ratio (only the basis's real rows: the padding past d has no
+        // coordinates). A search that need not prove reads its bounds with it (`spread` below).
+        let real = d.min(self.step.len());
+        let noise: Vec<f64> = if tail < 1.0 && radius.is_none() {
+            self.levels.iter().map(|l| {
+                let hi = l.hi.min(real).max(l.lo);
+                let steps: f64 = self.step[l.lo..hi].iter().map(|&s| s as f64 * s as f64).sum();
+                if steps > 0.0 { weights[l.lo..hi].iter().map(|w| w * w).sum::<f64>() / steps } else { 0.0 }
+            }).collect()
+        } else {
+            Vec::new()
+        };
         let up = |x: f64| (x as f32).next_up();
         let norm = |s: &[f64]| s.iter().map(|v| v * v).sum::<f64>().sqrt();
         // What of the query the coded coordinates do not account for, |a_out|^2 at most
@@ -1262,8 +1322,10 @@ impl Segment<'_> {
         // rows (300 queries), at hedges 0.25 / 0.4 / 0.5 it finds the same neighbours at 16 to
         // 2,048 lists as the k-th upper bound, and 18-22% fewer rows pass their sketch (a fifth of
         // the bytes a slow query reads); narrowed to 0.6 at 0.25 it loses one neighbour in 3,000.
-        let narrow = (radius.is_none() && tail < 1.0).then_some((1.0 + hedge) / 2.0);
+        // (A row's own share, `spread`, can be more than the hedge.)
+        let narrow = radius.is_none() && tail < 1.0;
         let mut tops: BinaryHeap<Kept> = BinaryHeap::new();
+        let mut shares: Vec<f64> = Vec::new(); // with `narrow`, each found row's (`found`'s order)
         let mut cut = bar(&heap); // recomputed when the heap changes, not at every use (it divides)
         // A row's bounds from every level, with unrounded weights: (lower, upper) on its squared distance.
         let bounds = |levels: &[Level], r: usize| -> (f64, f64) {
@@ -1284,6 +1346,18 @@ impl Segment<'_> {
                 ((an2 + 2.0 * half as f64 - 2.0 * (est + slack)) * (1.0 - tol.relative) - tol.absolute).max(0.0),
                 (an2 + 2.0 * half.next_up().next_up() as f64 - 2.0 * (est - slack)) * (1.0 + tol.relative) + tol.absolute,
             )
+        };
+        // The share of a row's bounds a search that need not prove keeps: the hedge, or SPREAD
+        // standard deviations of what its codes got wrong (`noise`), if that is more. The bounds
+        // charge that error at its worst, |A_level| |error|: in many dimensions far more than it
+        // ever comes to (on Cohere's embeddings two deviations are a twentieth of the half-width,
+        // and the hedge rules), in a few, or when one coordinate carries most of the query, much
+        // of it (two deviations are all of it on 6,000 rows of 16 dimensions and rank 3, where the
+        // hedge alone left 14% of the neighbours out at any number of lists).
+        let spread = |levels: &[Level], r: usize, lower: f64, upper: f64| -> f64 {
+            let var: f64 = levels.iter().zip(&noise).map(|(l, f)| f * (l.meta[r][1] as f64).powi(2)).sum();
+            let half = (upper - lower) / 4.0; // the bounds' half-width on <A, B>
+            if half > 0.0 { hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { hedge }
         };
         let (mut next, mut runs) = (0, Vec::<Range<usize>>::new());
         while next < order.len() {
@@ -1458,9 +1532,11 @@ impl Segment<'_> {
                         heap.pop();
                     }
                     cut = bar(&heap);
-                    if let Some(h) = narrow {
+                    if narrow {
+                        let share = spread(levels, r, lower, upper);
+                        shares.push(share);
                         let centre = (lower + upper) / 2.0;
-                        tops.push(Kept(centre + h * (upper - centre), ids[r]));
+                        tops.push(Kept(centre + (1.0 + share) / 2.0 * (upper - centre), ids[r]));
                         if tops.len() > k {
                             tops.pop();
                         }
@@ -1477,36 +1553,39 @@ impl Segment<'_> {
                 (ids[r], bounds(levels, r).0)
             })
             .filter(|&(id, _)| second.is_none() || found.iter().all(|h| h.id != id));
-        found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
-        if radius.is_some() {
-            return found;
-        }
         let kth = if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY };
-        let within = found.partition_point(|h| h.lower <= kth);
         // One row past the k-th bound closes the list: a row that was ruled out along the way, or
         // the first one being cut here. Every row left out is farther than `kth`, so that is the
         // bound it is given, whatever tighter bound of its own it may have.
-        if tail < 1.0 && within > k {
+        if narrow && found.iter().filter(|h| h.lower <= kth).count() > k {
             // Rows were already being dropped without proof, so a row whose bounds merely overlap
             // the k-th row's is not worth a visit by the host: the bounds' width is the worst case
             // of what the codes got wrong, and the truth sits near their centre. Keep the rows that
-            // still overlap the k-th with the bounds narrowed to `hedge` of their width. To close, a
-            // row that was dropped with proof, under its own true bound: far enough, as a rule,
-            // for a host reading in order to stop at it.
-            found.truncate(within);
-            let edge = |h: &Hit, side: f64| (h.lower + h.upper) / 2.0 + side * hedge * (h.upper - h.lower) / 2.0;
-            let mut tops: Vec<f64> = found.iter().map(|h| edge(h, 1.0)).collect();
+            // still overlap the k-th with the bounds narrowed to each row's share of their width
+            // (`spread`: the hedge, or more). To close, a row that was dropped with proof, under
+            // its own true bound: far enough, as a rule, for a host reading in order to stop at it.
+            let edge = |h: &Hit, share: f64, side: f64| (h.lower + h.upper) / 2.0 + side * share * (h.upper - h.lower) / 2.0;
+            let mut tops: Vec<f64> = found.iter().zip(&shares).filter(|(h, _)| h.lower <= kth).map(|(h, &share)| edge(h, share, 1.0)).collect();
             let kth_top = *tops.select_nth_unstable_by(k - 1, |a, b| a.partial_cmp(b).unwrap()).1;
-            found.retain(|h| edge(h, -1.0) <= kth_top);
+            let mut shares = shares.iter();
+            found.retain(|h| {
+                let share = *shares.next().unwrap();
+                h.lower <= kth && edge(h, share, -1.0) <= kth_top
+            });
             if let Some((id, lower)) = beyond {
                 found.push(Hit { id, lower, upper: f64::INFINITY });
             }
             found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
             return found;
         }
+        found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
+        if radius.is_some() {
+            return found;
+        }
+        let within = found.partition_point(|h| h.lower <= kth);
         // (A row dropped against the narrowed bar is only known to be past that bar, which can be
         // nearer than `kth`: it keeps its own true bound when that is less.)
-        let closing = found.get(within).map(|h| (h.id, kth)).or(beyond.map(|(id, lower)| (id, if narrow.is_some() { lower.min(kth) } else { kth })));
+        let closing = found.get(within).map(|h| (h.id, kth)).or(beyond.map(|(id, lower)| (id, if narrow { lower.min(kth) } else { kth })));
         found.truncate(within);
         if let Some((id, lower)) = closing {
             found.push(Hit { id, lower, upper: f64::INFINITY });

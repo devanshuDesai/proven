@@ -39,8 +39,17 @@ returned set contain the true top k. Searching only the nearest lists is the app
 has already given up the rows in the other lists, so within the lists it reads it drops a row once
 the unread part, weighed at less than its worst case, cannot bring the row into the result. The
 sketch weighs it at `tail` (`proven.tail`, default 0.5) and the levels at halfway from `tail` to 1
-(0.75 at the default); `tail = 1` proves. The rows it returns still carry true bounds; what the shortcut costs in rows found is part
-of what `proven.recall` was measured with.
+(0.75 at the default); `tail = 1` proves. It hands back the rows whose bounds, narrowed around
+their centre, still overlap the k-th row's: narrowed to `hedge` of their width (`proven.hedge`,
+default 0.4), or to two standard deviations of what the row's codes got wrong if that is more. The
+bounds charge that error at its worst; in hundreds of dimensions it comes to a small share of that
+(two deviations are a twentieth of the width on Cohere's embeddings), in a few dimensions, or with
+one coordinate far wider than the rest, to most of it, and a fixed share would stall recall short
+of a proof however many lists were read (at 0.857 on 6,000 rows of rank 3 in 16 dimensions with a
+quarter). Both `tail` and `hedge` go toward 1 with the cube of the share of the lists read, so
+that each list added brings the search nearer the proof and a search of every list proves. The
+rows it returns still carry true bounds; what the shortcut costs in rows found is part of what
+`proven.recall` was measured with.
 
 The approximate mode also reads less per row. Beside its codes every row keeps a sketch: one sign
 bit for each of its leading coordinates, taken about its list's centre, and four 16-bit numbers.
