@@ -522,7 +522,6 @@ fn dot_f32(b: &[f32], a: &[f32]) -> f32 {
 
 /// The end of `dot_f32`: its sixteen running sums added up in order, plus the products past the
 /// last sixteen (`b` and `a` are those).
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn finish_dot(s: &[f32; 16], b: &[f32], a: &[f32]) -> f32 {
     let tail: f32 = b.iter().zip(a).map(|(&b, &a)| b * a).sum();
@@ -532,7 +531,8 @@ fn finish_dot(s: &[f32; 16], b: &[f32], a: &[f32]) -> f32 {
 /// A = basis a in f32, each coordinate in sixteen running sums; the rounding this leaves in A is
 /// `rotation_error`. Where written by hand, four rows go at a time so each piece of `a` is loaded
 /// once for the four: loads, not multiplications, are what a matrix-vector product waits for.
-/// (On x86 with AVX2 or AVX-512, the same sums in the same order: the same A, bit for bit.)
+/// (NEON, and x86 with AVX2 or AVX-512, do the same sums in the same order: the same A, bit for
+/// bit, and on x86 built with FMA the same A as on ARM.)
 fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
     let d = a.len();
     #[cfg(target_arch = "x86_64")]
@@ -545,7 +545,8 @@ fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
         debug_assert!(basis.len() % (4 * d) == 0, "the padded dimension is a multiple of 16");
         let mut out = Vec::with_capacity(basis.len() / d);
         for block in basis.chunks_exact(4 * d) {
-            // SAFETY: every load is of 4 floats starting below d - 3 in `a` or in a d-long row of the block.
+            // SAFETY: every load is of 4 floats starting below d - 3 in `a` or in a d-long row of the block;
+            // every store is of 4 floats at 4 v < 16 in `sums`.
             unsafe {
                 let (p, q) = (block.as_ptr(), a.as_ptr());
                 let mut s = [[vdupq_n_f32(0.0); 4]; 4];
@@ -560,8 +561,10 @@ fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
                     j += 16;
                 }
                 for (r, s) in s.iter().enumerate() {
-                    let tail: f32 = (j..d).map(|j| block[r * d + j] * a[j]).sum();
-                    out.push((vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3]))) + tail) as f64);
+                    // the sixteen sums added up in `dot_f32`'s order (lane i of s[v] is its s[4 v + i])
+                    let mut sums = [0f32; 16];
+                    s.iter().enumerate().for_each(|(v, &x)| vst1q_f32(sums.as_mut_ptr().add(4 * v), x));
+                    out.push(finish_dot(&sums, &block[r * d + j..(r + 1) * d], &a[j..]) as f64);
                 }
             }
         }
@@ -917,12 +920,13 @@ fn prefetch_rows(l: &Level, rows: Range<usize>) {
 #[inline(always)]
 fn prefetch_span<T>(span: &[T]) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: prfm only hints; the addresses are inside the slice.
+    // SAFETY: prfm only hints; the addresses are inside the slice. (The step past the last one
+    // wraps rather than `add`s: it can land beyond the end of the allocation.)
     unsafe {
         let (mut at, end) = (span.as_ptr().cast::<u8>(), span.as_ptr().add(span.len()).cast::<u8>());
         while at < end {
             std::arch::asm!("prfm pldl2keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
-            at = at.add(64);
+            at = at.wrapping_add(64);
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -1501,38 +1505,45 @@ impl Segment<'_> {
 mod tests {
     use super::*;
 
-    /// The hand-written sweep keeps exactly the rows the plain one keeps, lists of every length.
+    /// The hand-written sweep keeps exactly the rows the plain one keeps: sketches of every width
+    /// its loops take apart differently (a multiple of four eight-coordinate pieces or not), up to
+    /// the widest whose sums `sketch_kernel` lets it carry in 16 bits, tables at random and all at
+    /// their largest, and lists of every length to 64 rows.
     #[test]
     fn the_sketch_kernel_matches_the_plain_one() {
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let dims = 48;
-        let lens = [0usize, 1, 15, 16, 17, 64, 100];
-        let mut off = vec![0u64];
-        lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
-        let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
-        let s = Sketch { dims, off: &off, blocks: &blocks, units: [1.0; 4] };
-        let q = QSketch { tables: (0..dims / 4).map(|_| std::array::from_fn(|_| (next() % 128) as u8)).collect(), lift: 3e-4, drop: 0.2, base: 1e-3, eps: 2e-4, mid: 1e-4, wide: 3e-3, head2: 9.0 };
-        let (mut kept, mut seen) = (0, 0);
-        for (list, &len) in lens.iter().enumerate() {
-            let (mut plain, mut fast) = (Vec::new(), Vec::new());
-            sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| plain.push(r));
-            sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| fast.push(r));
-            assert_eq!(plain, fast, "list of {len} rows");
-            #[cfg(target_arch = "x86_64")]
-            for isa in [x86::Isa::Ssse3, x86::Isa::Avx2].into_iter().filter(|&i| i <= x86::isa()) {
-                let mut each = Vec::new();
-                assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| each.push(r)));
-                assert_eq!(plain, each, "list of {len} rows, {isa:?}");
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let lens: Vec<usize> = (0..=64).chain([100]).collect();
+        const WIDEST: usize = 258 * 8; // 258 pieces of at most 254: 65,532
+        assert!(!sketch_kernel(WIDEST + 8), "sums past 16 bits");
+        #[cfg(target_arch = "aarch64")]
+        assert!(sketch_kernel(WIDEST));
+        for dims in [8, 16, 24, 32, 40, 48, 56, 64, 72, 128, 192, 384, WIDEST] {
+            let mut off = vec![0u64];
+            lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
+            let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
+            let s = Sketch { dims, off: &off, blocks: &blocks, units: [1.0; 4] };
+            for largest in [false, true] {
+                // (the sums grow with the width: `lift` keeps their part of the estimate the same,
+                // and `drop` keeps it as small when every sum is the largest)
+                let tables = (0..dims / 4).map(|_| std::array::from_fn(|_| if largest { 127 } else { (next() % 128) as u8 })).collect();
+                let q = QSketch { tables, lift: 1.8e-3 / (dims / 8) as f32, drop: if largest { 0.43 } else { 0.2 }, base: 1e-3, eps: 2e-4, mid: 1e-4, wide: 3e-3, head2: 9.0 };
+                let (mut kept, mut seen) = (0, 0);
+                for (list, &len) in lens.iter().enumerate() {
+                    let (mut plain, mut fast) = (Vec::new(), Vec::new());
+                    sketch_sweep_plain(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| plain.push(r));
+                    sketch_sweep(&s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| fast.push(r));
+                    assert_eq!(plain, fast, "{dims} coordinates, list of {len} rows, largest tables: {largest}");
+                    #[cfg(target_arch = "x86_64")]
+                    for isa in [x86::Isa::Ssse3, x86::Isa::Avx2].into_iter().filter(|&i| i <= x86::isa()) {
+                        let mut each = Vec::new();
+                        assert!(x86::sketch_sweep(isa, &s, list, 1000..1000 + len, &q, 0.5, 1000.0, &mut |r| each.push(r)));
+                        assert_eq!(plain, each, "{dims} coordinates, list of {len} rows, largest tables: {largest}, {isa:?}");
+                    }
+                    (kept, seen) = (kept + plain.len(), seen + len);
+                }
+                assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen} ({dims} coordinates, largest tables: {largest})");
             }
-            (kept, seen) = (kept + plain.len(), seen + len);
         }
-        assert!(kept > seen / 10 && kept < seen * 9 / 10, "the bar should split the rows: {kept} of {seen}");
     }
 
     fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -1572,9 +1583,10 @@ mod tests {
         (next() >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    /// Rows of 16 P random codes, and numbers that make their bounds land near each other.
+    /// Rows of 16 P random codes (one in seven all -128, one in seven all 127: the largest dot
+    /// products), and numbers that make their bounds land near each other.
     fn rows_of(next: &mut impl FnMut() -> u64, n: usize, w: usize) -> (Vec<i8>, Vec<[f32; 4]>) {
-        let codes: Vec<i8> = (0..n * w).map(|_| code(next)).collect();
+        let codes: Vec<i8> = (0..n * w).map(|i| match i / w % 7 { 0 => -128, 1 => 127, _ => code(next) }).collect();
         let meta = codes.chunks_exact(w).map(|c| [c.iter().map(|&x| (x as i32).abs()).sum::<i32>() as f32, unit(next), unit(next) * 3.0, unit(next) * 0.1]).collect();
         (codes, meta)
     }
@@ -1594,7 +1606,17 @@ mod tests {
         [x86::Isa::Avx2, x86::Isa::Vnni].into_iter().filter(|&i| i <= x86::isa()).collect()
     }
 
-    const LENGTHS: [usize; 7] = [0, 1, 3, 4, 5, 17, 64];
+    /// Runs of every length to 64: the kernels take four rows at a time, the last four of a run
+    /// overlapping the ones before.
+    const LENGTHS: [usize; 65] = {
+        let mut l = [0; 65];
+        let mut i = 0;
+        while i < 65 {
+            l[i] = i;
+            i += 1;
+        }
+        l
+    };
 
     /// Each kernel for the first level keeps exactly the rows `first_of` keeps, with the same bits.
     fn first_level_matches<const P: usize>(seed: u64, two: bool) {
@@ -1618,7 +1640,7 @@ mod tests {
                 want.push((r, ub.to_bits(), known.to_bits()));
             }
         }
-        assert!(want.len() > 10 && want.len() < 100, "the cut should split the rows: {}", want.len());
+        assert!(want.len() > n / 8 && want.len() < n * 7 / 8, "the cut should split the rows: {} of {n}", want.len());
         let mut got = Vec::new();
         first_level_c::<P>(&l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
         assert_eq!(want, got, "P = {P}, two terms: {two}");
@@ -1725,11 +1747,21 @@ mod tests {
                 let a: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
                 let b: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
                 let want = dot(&a, &b);
-                assert_eq!(want, a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>());
+                assert_eq!(want, a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>(), "{w} coordinates");
                 assert_eq!(dot_row(&a, &b), want, "{w} coordinates");
                 #[cfg(target_arch = "x86_64")]
                 for isa in kernels() {
                     assert_eq!(x86::dot(isa, &a, &b), Some(want), "{w} coordinates, {isa:?}");
+                }
+            }
+            // the extremes: every product as large as it gets, of either sign
+            for (x, y) in [(-128i8, -128i8), (-128, 127), (127, 127), (-128, -127)] {
+                let (a, b) = (vec![x; w], vec![y; w]);
+                let want = w as i32 * x as i32 * y as i32;
+                assert_eq!((dot(&a, &b), dot_row(&a, &b)), (want, want), "{w} coordinates of {x} and {y}");
+                #[cfg(target_arch = "x86_64")]
+                for isa in kernels() {
+                    assert_eq!(x86::dot(isa, &a, &b), Some(want), "{w} coordinates of {x} and {y}, {isa:?}");
                 }
             }
         }
@@ -1796,7 +1828,6 @@ mod tests {
     }
 
     /// The hand-written rotation gives the plain one's bits: the same sums in the same order.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_rotation_kernel_matches_the_plain_one() {
         let mut next = rng(0x853c_49e6_748f_ea9b);
@@ -1805,6 +1836,7 @@ mod tests {
             let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
             let want: Vec<u64> = basis.chunks_exact(d).map(|row| (dot_f32(row, &a) as f64).to_bits()).collect();
             assert_eq!(want, rotate(&basis, &a).iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}");
+            #[cfg(target_arch = "x86_64")]
             for isa in kernels() {
                 assert_eq!(want, x86::rotate(isa, &basis, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
             }
