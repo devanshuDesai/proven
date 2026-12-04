@@ -1131,10 +1131,15 @@ impl Segment<'_> {
             // A list with no rows to read is ranked past every other: `probes` counts lists that
             // hold rows. (Otherwise a query far from the data, nearest to centres no row chose,
             // reads nothing: on 16k rows in 250 lists, 111 of them empty, up to 62 lists did.)
-            for &list in &self.empty {
-                let list = list as usize;
-                if also.iter().all(|(extra, _)| extra.off[list] == extra.off[list + 1]) {
-                    reach[list] = f32::NEG_INFINITY;
+            // Only when some lists are left unread: a search of every list reads them all anyway,
+            // and its seeds (the nearest few lists, read first to set the bar) stay as they were,
+            // empty or not, so it returns the same rows and bounds, bit for bit, as it always did.
+            if probes < lists {
+                for &list in &self.empty {
+                    let list = list as usize;
+                    if also.iter().all(|(extra, _)| extra.off[list] == extra.off[list + 1]) {
+                        reach[list] = f32::NEG_INFINITY;
+                    }
                 }
             }
             // The lists to read are those that reach as far as the `probes`-th does: found by
