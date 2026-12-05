@@ -350,6 +350,7 @@ pub struct Scratch {
 }
 
 /// What a query needs per level: int8 weights and the multipliers of the row's numbers.
+#[derive(Clone)]
 struct QLevel {
     w: Vec<i8>,
     scale: f32, // times the integer dot product
@@ -383,6 +384,30 @@ const TWO_TERMS_FROM: f64 = 32.0;
 /// lists on the 10M rows (0.4 loses one neighbour in 3,000).
 fn levels_tail(tail: f64, level: usize) -> f64 {
     if tail < 1.0 && level == 0 { (1.0 + tail) / 2.0 } else { tail }
+}
+
+/// What a level weighs the unread part of the rows of one list at, in a search that weighs it at
+/// `share` (`levels_tail`) for a row it knows nothing more of, when the list's centre has
+/// coordinates past the level and the query's unread part points along the centre's there by
+/// `along` (the cosine of the two). The share assumes the unread part of a row points anywhere;
+/// a row is its list's centre and its own offset from it, and there the centre's part is known:
+/// <A, B> past the level is <A, C> + <A, B - C>. Weighing only the offset at `share`, with the
+/// offset at right angles to the centre (as it is on average: the centre is the rows' mean), a
+/// row of length rho past the level, of which the centre is c, reaches
+///     along |A| c + share |A| sqrt(rho^2 - c^2),
+/// and over every rho at least c that is at most sqrt(along^2 + share^2) |A| rho: the share this
+/// returns (1 at most, the proof's; `share` where the centre points away or has nothing there).
+///
+/// In tight clusters the unread parts of a query and of its neighbours are nearly their cluster's
+/// centre's, and point the same way (on 20,000 rows in 40 clusters of 32 dimensions, the part past
+/// the first level of every true neighbour of 50 queries lay within 0.0009 of the query's own
+/// direction): there the unread part is at its worst case, the share undercounts it by
+/// (1 - share) |A| rho, about 26 where the 10th neighbour is 0.09 away in squared distance, and
+/// rows were dismissed for it at any number of lists short of all of them, whatever the hedge.
+/// Where the centres keep no coordinates past a level (Cohere's 768 dimensions: the centres keep
+/// the 128 the first level reads) nothing changes.
+fn leaning(share: f64, along: f64) -> f64 {
+    if along > 0.0 { along.hypot(share).min(1.0) } else { share }
 }
 
 /// A level's weights (A_l times the steps) as int8: (w, scale, fine, fine scale, half), so that
@@ -977,6 +1002,21 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
     });
 }
 
+/// `next_level`, each row with the query's level as its list reads it (`leaning`): the plain loop,
+/// the same numbers as `next_level`'s for the same level.
+fn next_level_each<'q>(l: &Level, q_of: impl Fn(usize) -> &'q QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
+    let w = l.hi - l.lo;
+    let mut kept = 0;
+    for i in 0..alive.len() {
+        let (_, r, known) = alive[i];
+        let (q, codes) = (q_of(r), &l.codes[r * w..][..w]);
+        let (ub, known) = grow(l, q, r, known, dot_row(codes, &q.w), if q.fine.is_empty() { 0 } else { dot_row(codes, &q.fine) });
+        alive[kept] = (ub, r, known);
+        kept += (ub >= cut) as usize;
+    }
+    alive.truncate(kept);
+}
+
 /// Asks for the cache lines of a level's row before they are needed.
 #[inline(always)]
 fn prefetch(l: &Level, r: usize) {
@@ -1163,10 +1203,12 @@ impl Segment<'_> {
         // that a search of every list with rows proves and one of nearly every list nearly does.
         // Whatever stalls a shortcut (an unread part more aligned with the query than `tail`
         // allows, codes wrong by more than the hedge keeps) then gives way as lists are added: on
-        // 20,000 rows in 40 clusters tight enough that a row's neighbours differ mostly in the
-        // coordinates the codes leave out, recall at tail 0.5 stalled at 0.37 even at hedge 1, and
-        // now reaches 0.90 at 256 of 312 lists. (By the square, it cost Cohere's 1M rows in 3,903
-        // lists 30% more rows past their sketches at 1,024 lists, for no recall; by the cube 7%.)
+        // 20,000 rows in 40 clusters tight enough that a row's neighbours differ by less than its
+        // codes do, recall at tail 0.5 stalled at 0.37 even at hedge 1, and with this reached 0.90
+        // at 256 of 312 lists. (By the square, it cost Cohere's 1M rows in 3,903 lists 30% more
+        // rows past their sketches at 1,024 lists, for no recall; by the cube 7%.) What stalled
+        // there was the unread part, which in tight clusters points along the query's: the lists'
+        // centres now say so (`leaning`), and recall is the proof's from 16 lists.
         let read = self.read_share(probes, also);
         let (tail, hedge) = if tail < 1.0 && radius.is_none() {
             let toward = |x: f64| if read >= 1.0 { 1.0 } else { x + (1.0 - x) * read.powi(3) };
@@ -1225,6 +1267,8 @@ impl Segment<'_> {
                 QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
             })
             .collect();
+        // |A| past each level, coded or not (what `leaning` weighs)
+        let unread: Vec<f64> = self.levels.iter().map(|l| past(l.hi)).collect();
         // The rows' sketches are read first by a search that is allowed to guess, in builds with
         // a kernel for them (a row at a time, the sweep costs more than the first level it saves).
         let sketch = self.sketch.as_ref().filter(|s| sketch_kernel(s.dims) && tail < 1.0 && radius.is_none() && !sparse).map(|s| {
@@ -1343,6 +1387,40 @@ impl Segment<'_> {
             order.splice(0..0, first);
         }
 
+        // Per list read, its levels as the rows of that list read them, if its centre leans any
+        // level's share toward the proof (`leaning`): `ql` but for `rest`. The list is read in its
+        // batch as before, its rows with these.
+        let nl = self.levels.len();
+        let leaning_levels: Vec<usize> = if tail < 1.0 && radius.is_none() { (0..nl).filter(|&i| self.levels[i].hi < self.cd).collect() } else { Vec::new() };
+        let mut leant: Vec<Option<Vec<QLevel>>> = Vec::new();
+        if !leaning_levels.is_empty() {
+            let cd = self.cd;
+            leant = order
+                .iter()
+                .map(|&(_, list)| {
+                    let codes = &self.cent.codes[list * cd..][..cd];
+                    let mut own: Option<Vec<QLevel>> = None;
+                    for &i in &leaning_levels {
+                        // <A, centre> and |centre|^2 past the level, as the scan decodes the centre
+                        let (along, centre) = (self.levels[i].hi..cd).fold((0f64, 0f64), |(g, c2), j| {
+                            let c = codes[j] as f64 * self.step[j] as f64;
+                            (g + rot[j] * c, c2 + c * c)
+                        });
+                        let share = levels_tail(tail, i);
+                        if along > 0.0 && centre > 0.0 && unread[i] > 0.0 {
+                            let s = leaning(share, along / (unread[i] * centre.sqrt()));
+                            if s > share {
+                                own.get_or_insert_with(|| ql.clone())[i].rest = up(s * unread[i]);
+                            }
+                        }
+                    }
+                    own
+                })
+                .collect();
+        }
+        // (whether the list at this place in `order` has levels of its own)
+        let leans = |at: usize| leant.get(at).is_some_and(|own| own.is_some());
+
         // Under a sparse filter, the rows it keeps of every list to be read, found before any is
         // read, so that each row can be asked for well before it is scored, lists ahead: a list
         // holds a handful of them at one row in ten and mostly none at one in a hundred, so asking
@@ -1393,7 +1471,6 @@ impl Segment<'_> {
             _ => f32::NEG_INFINITY,
         };
         let set = |heap: &BinaryHeap<Kept>| radius.is_some() || heap.len() == k; // is there a bar yet?
-        let q0 = &ql[0];
         // A search that may drop rows without proof sets its bar by the k-th of the found rows'
         // upper bounds narrowed to halfway from the hedge to 1 around their centre (`tops`), not by
         // the k-th upper bound itself: the truth sits near the centre, and the hedge drops the
@@ -1468,6 +1545,8 @@ impl Segment<'_> {
                 covered += (self.off[order[next].1 + 1] - self.off[order[next].1]) as usize;
                 next += 1;
             }
+            let q0 = &ql[0];
+            let leaning_here = (start..next).any(leans);
             if probes < lists && !sparse && set(&heap) && sketch.as_ref().map_or(self.levels[0].codes.len(), |(s, _)| s.blocks.len()) > READ_AHEAD_FROM {
                 // The lists of a partial search lie scattered through a segment too large to sit in
                 // cache, and nothing tells the machine where the scan goes next: ask now for the
@@ -1487,13 +1566,23 @@ impl Segment<'_> {
             for (s, &(levels, off, ids, include, via)) in stores.iter().enumerate().filter_map(|(s, store)| store.as_ref().map(|store| (s, store))) {
                 let first = &levels[0];
                 let mut sketched = false; // (whether these rows are read past their sketches)
+                // The rows of the batch's lists whose centres lean, and the levels they are read with.
+                let bent: Vec<(Range<usize>, &[QLevel])> = if !leaning_here { Vec::new() } else {
+                    (start..next).filter_map(|at| leant[at].as_deref().map(|own| (off[order[at].1] as usize..off[order[at].1 + 1] as usize, own))).filter(|(rows, _)| !rows.is_empty()).collect()
+                };
+                let q_of = |r: usize| -> &[QLevel] { bent.iter().find(|(rows, _)| rows.contains(&r)).map_or(&ql[..], |&(_, own)| own) };
                 runs.clear();
-                for &(_, list) in &order[start..next] {
+                let mut alone = false; // (whether the last run is a list with levels of its own)
+                for (at, &(_, list)) in order[start..next].iter().enumerate() {
                     let rows = off[list] as usize..off[list + 1] as usize;
+                    let own = !bent.is_empty() && leans(start + at);
                     match runs.last_mut() {
-                        Some(last) if last.end == rows.start => last.end = rows.end, // stored side by side: one run
+                        Some(last) if last.end == rows.start && !alone && !own => last.end = rows.end, // stored side by side: one run
                         _ if rows.is_empty() => {}
-                        _ => runs.push(rows),
+                        _ => {
+                            runs.push(rows);
+                            alone = own;
+                        }
                     }
                 }
                 alive.clear();
@@ -1502,6 +1591,7 @@ impl Segment<'_> {
                     let (from, to) = (picked[start], picked[start + 1]);
                     included.get(from + SPARSE_AHEAD..(to + SPARSE_AHEAD).min(included.len())).unwrap_or(&[]).iter().for_each(|&r| prefetch(first, r));
                     let deeper = levels.get(1);
+                    let q0 = leant.get(start).and_then(|own| own.as_deref()).map_or(q0, |own| &own[0]);
                     first_rows(first, &included[from..to], q0, &mut |r, ub, known| {
                         touch_row(first, r);
                         if ub >= cut {
@@ -1605,24 +1695,41 @@ impl Segment<'_> {
                         (sketched, past_read) = (true, past_read + past.len());
                         *passed += past.len() as u64;
                         // (four rows at a time where written by hand, each as `first_of` gives it)
-                        first_rows(first, past, q0, &mut |r, ub, known| {
+                        let mut each = |r: usize, ub: f32, known: f32| {
                             touch_row(first, r);
                             if ub >= cut {
                                 alive.push((ub, r, known));
                             } else if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
                                 beyond = Some((s, r)); // ruled out with proof: a row to close the result with
                             }
-                        });
+                        };
+                        if bent.is_empty() {
+                            first_rows(first, past, q0, &mut each);
+                        } else {
+                            // (the rows of each list in turn, with the list's levels: they were let
+                            // through list by list)
+                            for rows in past.chunk_by(|&a, &b| std::ptr::eq(q_of(a), q_of(b))) {
+                                first_rows(first, rows, &q_of(rows[0])[0], &mut each);
+                            }
+                        }
                     } else {
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
-                        first_level(first, &runs, q0, cut, &mut |r, ub, known| {
+                        let mut keep = |r: usize, ub: f32, known: f32| {
                             if included(r) {
                                 alive.push((ub, r, known));
                                 if let Some(l) = deeper {
                                     prefetch(l, r);
                                 }
                             }
-                        });
+                        };
+                        if bent.is_empty() {
+                            first_level(first, &runs, q0, cut, &mut keep);
+                        } else {
+                            // (a list with levels of its own is a run of its own)
+                            for run in runs.iter() {
+                                first_level(first, std::slice::from_ref(run), &q_of(run.start)[0], cut, &mut keep);
+                            }
+                        }
                         if beyond.is_none() && cut > f32::NEG_INFINITY {
                             // a row of these lists that is ruled out with proof, to close the result with
                             beyond = runs.iter().flat_map(|rows| rows.clone()).find(|&r| included(r) && first_of(first, q0, r, q0.proof).0 < cut).map(|r| (s, r));
@@ -1637,7 +1744,11 @@ impl Segment<'_> {
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
-                    next_level(&levels[1], &ql[1], cut, alive);
+                    if bent.is_empty() {
+                        next_level(&levels[1], &ql[1], cut, alive);
+                    } else {
+                        next_level_each(&levels[1], |r| &q_of(r)[1], cut, alive);
+                    }
                     from = 2;
                 }
                 // The rows go on a level at a time from here, each to its end: ask for the next level
@@ -1657,7 +1768,7 @@ impl Segment<'_> {
                         }
                         continue;
                     }
-                    for (l, q) in levels.iter().zip(&ql).skip(from) {
+                    for (l, q) in levels.iter().zip(q_of(r)).skip(from) {
                         touch_row(l, r);
                         let w = l.hi - l.lo;
                         let [l1, err, rho, half] = l.meta[r];

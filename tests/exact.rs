@@ -655,6 +655,63 @@ fn approximate_recall_rises_with_the_lists_read() {
     }
 }
 
+/// Rows in tight clusters: 20,000 in 40 clusters of 32 dimensions (centres 5 apart in each
+/// coordinate, rows 0.05 about them, both Gaussian). A row's neighbours differ from it by less
+/// than its codes do, and past the first level a query's unread part and its neighbours' point
+/// the same way, along their cluster's centre. A search that weighed that part at its share of
+/// the worst case (`Tail`) dismissed most neighbours at any number of lists short of all of them
+/// (recall 0.35 from 16 to 64 of the 312 lists, 0.88 at 256); weighed by how far the list's
+/// centre leans toward the query there, it finds what a proof of the same lists finds, at no
+/// more rows for the host to score.
+#[test]
+fn approximate_recall_on_tight_clusters_is_the_proofs() {
+    let (n, d, clusters) = (20_000usize, 32usize, 40usize);
+    let mut r = Rng(20_000);
+    let mut gauss = || {
+        let (u, v) = ((r.next() as f64 + 1.0) / 2.0, (r.next() as f64 + 1.0) / 2.0);
+        (-2.0 * (1.0 - u).ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    };
+    let centres: Vec<f64> = (0..clusters * d).map(|_| 5.0 * gauss()).collect();
+    let of: Vec<usize> = (0..n).map(|i| (i * 7919) % clusters).collect();
+    let rows: Vec<f32> = (0..n).flat_map(|i| (0..d).map(move |j| (i, j))).map(|(i, j)| (centres[of[i] * d + j] + 0.05 * gauss()) as f32).collect();
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let mut scratch = Scratch::default();
+    let lists = seg.lists();
+    let ladder = [2usize, 8, 16, 32, 64, 256];
+    // per list count: neighbours found by the search and by a proof of the same lists, and rows handed back by each
+    let (mut found, mut proven, mut handed, mut proof_handed, mut asked) = ([0usize; 6], [0usize; 6], [0usize; 6], [0usize; 6], 0);
+    // (a hundred rows, of every cluster, as queries)
+    for q in (0..100).map(|m| m * 199) {
+        let query = &rows[q * d..][..d];
+        let mut truth: Vec<f64> = (0..n).filter(|&r| r != q).map(|r| dist2(query, &rows[r * d..][..d], Metric::L2)).collect();
+        truth.select_nth_unstable_by(9, |a, b| a.partial_cmp(b).unwrap());
+        let tenth = truth[..10].iter().fold(0f64, |m, &x| m.max(x));
+        asked += 10;
+        for (i, &probes) in ladder.iter().enumerate() {
+            for (tail, count, rows_handed) in [(0.5, &mut found[i], &mut handed[i]), (1.0, &mut proven[i], &mut proof_handed[i])] {
+                let hits = seg.search_with(query, 11, probes, Tolerance::default(), None, tail, &mut scratch);
+                for h in &hits {
+                    let true_d = dist2(query, &rows[h.id as usize * d..][..d], Metric::L2);
+                    assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d}", h.lower, h.upper);
+                }
+                let mut got: Vec<f64> = hits.iter().filter(|h| h.id != q as u64).map(|h| dist2(query, &rows[h.id as usize * d..][..d], Metric::L2)).collect();
+                got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                *count += got.iter().take(10).filter(|&&x| x <= tenth).count();
+                *rows_handed += hits.len();
+            }
+        }
+    }
+    let recall = |f: &[usize; 6]| f.iter().map(|&f| f as f64 / asked as f64).collect::<Vec<f64>>();
+    let shown: Vec<String> = ladder.iter().zip(recall(&found)).zip(recall(&proven)).zip(handed.iter().zip(&proof_handed)).map(|(((p, r), pr), (h, ph))| format!("{p}: {r:.4} ({} rows) against {pr:.4} ({} rows)", h / 100, ph / 100)).collect();
+    for i in 0..ladder.len() {
+        assert!(found[i] >= proven[i], "short of the proof of the same lists (of {lists}): {shown:?}");
+        assert!(handed[i] <= proof_handed[i], "more rows than the proof of the same lists (of {lists}): {shown:?}");
+    }
+    assert!(recall(&found)[1..].iter().all(|&r| r >= 0.999), "recall short from 8 of {lists} lists on: {shown:?}");
+}
+
 /// A few points, each repeated, in many lists leave most lists empty (a centre no row chose
 /// keeps its place) and the others with hundreds of rows, and a query far from the data can rank
 /// the empty ones nearest. A search of a few lists still returns k rows: it does not spend its
