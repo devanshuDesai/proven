@@ -712,6 +712,48 @@ fn approximate_recall_on_tight_clusters_is_the_proofs() {
     assert!(recall(&found)[1..].iter().all(|&r| r >= 0.999), "recall short from 8 of {lists} lists on: {shown:?}");
 }
 
+/// The same tight clusters, in as many lists as clusters (40) or fewer rows (16,000, 250 lists):
+/// k-means then puts rows of two clusters in one list, and that list's centre leans toward
+/// neither, while each of its rows' unread part points along its own cluster's, the query's.
+/// `leaning` reads the centre, so those lists keep the plain share and their rows are dismissed
+/// as before: 781 of 1,000 neighbours at 8 of the 40 lists, against the proof's 977 (on 64
+/// dimensions, 583 against 982; at 16,000 rows in the default 250 lists, 687 against 1,000 at
+/// 64 lists). Ignored:
+/// it records where leaning stops short of the proof, not what the kernel does now.
+#[test]
+#[ignore]
+fn approximate_recall_on_tight_clusters_in_lists_that_straddle_them() {
+    let (n, d, clusters) = (20_000usize, 32usize, 40usize);
+    let mut r = Rng(20_000);
+    let mut gauss = || {
+        let (u, v) = ((r.next() as f64 + 1.0) / 2.0, (r.next() as f64 + 1.0) / 2.0);
+        (-2.0 * (1.0 - u).ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    };
+    let centres: Vec<f64> = (0..clusters * d).map(|_| 5.0 * gauss()).collect();
+    let of: Vec<usize> = (0..n).map(|i| (i * 7919) % clusters).collect();
+    let rows: Vec<f32> = (0..n).flat_map(|i| (0..d).map(move |j| (i, j))).map(|(i, j)| (centres[of[i] * d + j] + 0.05 * gauss()) as f32).collect();
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let mut o = BuildOptions::default();
+    o.lists = clusters;
+    let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+    let seg = segment(&words);
+    let mut scratch = Scratch::default();
+    let (mut found, mut proven) = (0usize, 0usize);
+    for q in (0..100).map(|m| m * 199) {
+        let query = &rows[q * d..][..d];
+        let mut truth: Vec<f64> = (0..n).filter(|&r| r != q).map(|r| dist2(query, &rows[r * d..][..d], Metric::L2)).collect();
+        truth.select_nth_unstable_by(9, |a, b| a.partial_cmp(b).unwrap());
+        let tenth = truth[..10].iter().fold(0f64, |m, &x| m.max(x));
+        for (tail, count) in [(0.5, &mut found), (1.0, &mut proven)] {
+            let hits = seg.search_with(query, 11, 8, Tolerance::default(), None, tail, &mut scratch);
+            let mut got: Vec<f64> = hits.iter().filter(|h| h.id != q as u64).map(|h| dist2(query, &rows[h.id as usize * d..][..d], Metric::L2)).collect();
+            got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            *count += got.iter().take(10).filter(|&&x| x <= tenth).count();
+        }
+    }
+    assert!(found >= proven, "{found} neighbours at 8 of {} lists against the proof's {proven}", seg.lists());
+}
+
 /// A few points, each repeated, in many lists leave most lists empty (a centre no row chose
 /// keeps its place) and the others with hundreds of rows, and a query far from the data can rank
 /// the empty ones nearest. A search of a few lists still returns k rows: it does not spend its

@@ -51,9 +51,10 @@ fn main() {
     };
     let kept: Vec<bool> = (0..n as u64).map(|r| keep >= 1.0 || (hash(r) as f64 / u64::MAX as f64) < keep).collect();
     let mut bits = vec![0u64; n.div_ceil(64)];
-    for r in 0..n {
-        if kept[r] {
-            bits[r / 64] |= 1 << (r % 64);
+    // (a bit per row in the segment's own order, `ids()`: the build files rows by list)
+    for (p, &id) in seg.ids().iter().enumerate() {
+        if kept[id as usize] {
+            bits[p / 64] |= 1 << (p % 64);
         }
     }
     let include = (keep < 1.0).then_some(&bits[..]);

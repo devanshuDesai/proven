@@ -352,11 +352,11 @@ pub struct Scratch {
 /// What a query needs per level: int8 weights and the multipliers of the row's numbers.
 #[derive(Clone)]
 struct QLevel {
-    w: Vec<i8>,
+    w: std::rc::Rc<[i8]>, // (shared: a list's own levels (`leaning`) differ from the query's only in `rest`)
     scale: f32, // times the integer dot product
     /// A second set of int8 weights for what rounding `w` left over, or none: a level whose weights
     /// one coordinate dominates rounds all the others coarsely on its grid (`int8_weights`).
-    fine: Vec<i8>,
+    fine: std::rc::Rc<[i8]>,
     fine_scale: f32, // times the integer dot product with `fine`
     half: f32,  // times the row's l1: what rounding the weights can add
     norm: f32,  // |A[lo..hi]|, times the row's err
@@ -1264,7 +1264,7 @@ impl Segment<'_> {
             .enumerate()
             .map(|(i, l)| {
                 let (w, scale, fine, fine_scale, half) = int8_weights(&weights[l.lo..l.hi]);
-                QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
+                QLevel { w: w.into(), scale, fine: fine.into(), fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
             })
             .collect();
         // |A| past each level, coded or not (what `leaning` weighs)
@@ -1392,34 +1392,40 @@ impl Segment<'_> {
         // batch as before, its rows with these.
         let nl = self.levels.len();
         let leaning_levels: Vec<usize> = if tail < 1.0 && radius.is_none() { (0..nl).filter(|&i| self.levels[i].hi < self.cd).collect() } else { Vec::new() };
-        let mut leant: Vec<Option<Vec<QLevel>>> = Vec::new();
+        // (the lists' own levels side by side, `nl` a list, and where each list's start: one
+        // allocation a query, not one a list, and the weights shared with `ql`, not copied)
+        let mut leant_levels: Vec<QLevel> = Vec::new();
+        let mut leant_at: Vec<u32> = Vec::new();
         if !leaning_levels.is_empty() {
             let cd = self.cd;
-            leant = order
-                .iter()
-                .map(|&(_, list)| {
-                    let codes = &self.cent.codes[list * cd..][..cd];
-                    let mut own: Option<Vec<QLevel>> = None;
-                    for &i in &leaning_levels {
-                        // <A, centre> and |centre|^2 past the level, as the scan decodes the centre
-                        let (along, centre) = (self.levels[i].hi..cd).fold((0f64, 0f64), |(g, c2), j| {
-                            let c = codes[j] as f64 * self.step[j] as f64;
-                            (g + rot[j] * c, c2 + c * c)
-                        });
-                        let share = levels_tail(tail, i);
-                        if along > 0.0 && centre > 0.0 && unread[i] > 0.0 {
-                            let s = leaning(share, along / (unread[i] * centre.sqrt()));
-                            if s > share {
-                                own.get_or_insert_with(|| ql.clone())[i].rest = up(s * unread[i]);
+            leant_at.reserve(order.len());
+            for &(_, list) in order.iter() {
+                let codes = &self.cent.codes[list * cd..][..cd];
+                let mut own = u32::MAX;
+                for &i in &leaning_levels {
+                    // <A, centre> and |centre|^2 past the level, as the scan decodes the centre
+                    let (along, centre) = (self.levels[i].hi..cd).fold((0f64, 0f64), |(g, c2), j| {
+                        let c = codes[j] as f64 * self.step[j] as f64;
+                        (g + rot[j] * c, c2 + c * c)
+                    });
+                    let share = levels_tail(tail, i);
+                    if along > 0.0 && centre > 0.0 && unread[i] > 0.0 {
+                        let s = leaning(share, along / (unread[i] * centre.sqrt()));
+                        if s > share {
+                            if own == u32::MAX {
+                                own = (leant_levels.len() / nl) as u32;
+                                leant_levels.extend(ql.iter().cloned());
                             }
+                            leant_levels[own as usize * nl + i].rest = up(s * unread[i]);
                         }
                     }
-                    own
-                })
-                .collect();
+                }
+                leant_at.push(own);
+            }
         }
-        // (whether the list at this place in `order` has levels of its own)
-        let leans = |at: usize| leant.get(at).is_some_and(|own| own.is_some());
+        // (the levels of the list at this place in `order`, if it has levels of its own)
+        let own_levels = |at: usize| -> Option<&[QLevel]> { leant_at.get(at).filter(|&&own| own != u32::MAX).map(|&own| &leant_levels[own as usize * nl..][..nl]) };
+        let leans = |at: usize| own_levels(at).is_some();
 
         // Under a sparse filter, the rows it keeps of every list to be read, found before any is
         // read, so that each row can be asked for well before it is scored, lists ahead: a list
@@ -1567,10 +1573,18 @@ impl Segment<'_> {
                 let first = &levels[0];
                 let mut sketched = false; // (whether these rows are read past their sketches)
                 // The rows of the batch's lists whose centres lean, and the levels they are read with.
-                let bent: Vec<(Range<usize>, &[QLevel])> = if !leaning_here { Vec::new() } else {
-                    (start..next).filter_map(|at| leant[at].as_deref().map(|own| (off[order[at].1] as usize..off[order[at].1 + 1] as usize, own))).filter(|(rows, _)| !rows.is_empty()).collect()
+                let mut bent: Vec<(Range<usize>, &[QLevel])> = if !leaning_here { Vec::new() } else {
+                    (start..next).filter_map(|at| own_levels(at).map(|own| (off[order[at].1] as usize..off[order[at].1 + 1] as usize, own))).filter(|(rows, _)| !rows.is_empty()).collect()
                 };
-                let q_of = |r: usize| -> &[QLevel] { bent.iter().find(|(rows, _)| rows.contains(&r)).map_or(&ql[..], |&(_, own)| own) };
+                // (by where their rows start, which do not overlap: a row's list is found by halving)
+                bent.sort_unstable_by_key(|(rows, _)| rows.start);
+                let q_of = |r: usize| -> &[QLevel] {
+                    let at = bent.partition_point(|(rows, _)| rows.start <= r);
+                    match at.checked_sub(1).map(|at| &bent[at]) {
+                        Some((rows, own)) if r < rows.end => own,
+                        _ => &ql[..],
+                    }
+                };
                 runs.clear();
                 let mut alone = false; // (whether the last run is a list with levels of its own)
                 for (at, &(_, list)) in order[start..next].iter().enumerate() {
@@ -1591,7 +1605,7 @@ impl Segment<'_> {
                     let (from, to) = (picked[start], picked[start + 1]);
                     included.get(from + SPARSE_AHEAD..(to + SPARSE_AHEAD).min(included.len())).unwrap_or(&[]).iter().for_each(|&r| prefetch(first, r));
                     let deeper = levels.get(1);
-                    let q0 = leant.get(start).and_then(|own| own.as_deref()).map_or(q0, |own| &own[0]);
+                    let q0 = own_levels(start).map_or(q0, |own| &own[0]);
                     first_rows(first, &included[from..to], q0, &mut |r, ub, known| {
                         touch_row(first, r);
                         if ub >= cut {
@@ -2023,9 +2037,9 @@ mod tests {
     fn query_level(next: &mut impl FnMut() -> u64, w: usize, two: bool) -> QLevel {
         let scale = 1e-4 + unit(next) * 1e-3;
         let fine_scale = if two { scale * (1.0 + unit(next)) / 300.0 } else { 0.0 };
-        let fine = if two { (0..w).map(|_| weight(next)).collect() } else { Vec::new() };
+        let fine: Vec<i8> = if two { (0..w).map(|_| weight(next)).collect() } else { Vec::new() };
         let half = if two { fine_scale / 2.0 } else { scale / 2.0 }.next_up();
-        QLevel { w: (0..w).map(|_| weight(next)).collect(), scale, fine, fine_scale, half, norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
+        QLevel { w: (0..w).map(|_| weight(next)).collect::<Vec<i8>>().into(), scale, fine: fine.into(), fine_scale, half, norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
     }
 
     /// The machine's hand-written kernels, each on its own.
