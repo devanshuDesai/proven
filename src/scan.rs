@@ -137,7 +137,7 @@ const LEAN_QUIET: usize = 8;
 /// in 40 lists, where k-means puts two clusters in a list and its centre leans by less (on
 /// tight_d33, 1,193 of 2,000 neighbours at one list read against 1,304; f7d1000 340). Leaning
 /// from any positive cosine cost 2 to 5 % more of the time of power_d384's queries, where it
-/// changed no result.
+/// changed no result (before d = 384 was left out altogether).
 const LEAN_FROM: f64 = 0.35;
 /// Rows that go on a level at a time to their end: how many rows ahead their deeper levels are asked for.
 const ROW_AHEAD: usize = 16;
@@ -366,11 +366,11 @@ pub struct Scratch {
 /// What a query needs per level: int8 weights and the multipliers of the row's numbers.
 #[derive(Clone)]
 struct QLevel {
-    w: std::rc::Rc<[i8]>, // (shared: a list's own levels (`leaning`) differ from the query's only in `rest`)
+    w: Vec<i8>,
     scale: f32, // times the integer dot product
     /// A second set of int8 weights for what rounding `w` left over, or none: a level whose weights
     /// one coordinate dominates rounds all the others coarsely on its grid (`int8_weights`).
-    fine: std::rc::Rc<[i8]>,
+    fine: Vec<i8>,
     fine_scale: f32, // times the integer dot product with `fine`
     half: f32,  // times the row's l1: what rounding the weights can add
     norm: f32,  // |A[lo..hi]|, times the row's err
@@ -418,8 +418,8 @@ fn levels_tail(tail: f64, level: usize) -> f64 {
 /// direction): there the unread part is at its worst case, the share undercounts it by
 /// (1 - share) |A| rho, about 26 where the 10th neighbour is 0.09 away in squared distance, and
 /// rows were dismissed for it at any number of lists short of all of them, whatever the hedge.
-/// Where the centres keep no coordinates past a level (Cohere's 768 dimensions: the centres keep
-/// the 128 the first level reads) nothing changes.
+/// A search leans only where the centres keep every coordinate the rows are coded in (128 or
+/// fewer); with more (Cohere's 768 dimensions, or 384 of them coded) it is f7d1000's search.
 fn leaning(share: f64, along: f64) -> f64 {
     if along > 0.0 { (along * along + share * share).sqrt().min(1.0) } else { share }
 }
@@ -1307,11 +1307,13 @@ impl Segment<'_> {
             .enumerate()
             .map(|(i, l)| {
                 let (w, scale, fine, fine_scale, half) = int8_weights(&weights[l.lo..l.hi]);
-                QLevel { w: w.into(), scale, fine: fine.into(), fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
+                QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
             })
             .collect();
-        // |A| past each level, coded or not (what `leaning` weighs)
-        let unread: Vec<f64> = self.levels.iter().map(|l| past(l.hi)).collect();
+        // Whether this search leans (`leaning`, and below), and |A| past each level, coded or not,
+        // if it does (what `leaning` weighs)
+        let leans = tail < 1.0 && radius.is_none() && self.cd >= self.step.len();
+        let unread: Vec<f64> = if leans { self.levels.iter().map(|l| past(l.hi)).collect() } else { Vec::new() };
         // The rows' sketches are read first by a search that is allowed to guess, in builds with
         // a kernel for them (a row at a time, the sweep costs more than the first level it saves).
         let sketch = self.sketch.as_ref().filter(|s| sketch_kernel(s.dims) && tail < 1.0 && radius.is_none() && !sparse).map(|s| {
@@ -1438,8 +1440,13 @@ impl Segment<'_> {
         // would not read, a list's few rows cost little more, and finding out for every list cost
         // more than it changed (Cohere's 768 dimensions cut to 384: 1.0 to 1.6 times f7d1000's
         // time; lists of two rows: 5 times).
+        // And only where the centres keep every coded coordinate (rows of `KM_DIMS`, 128, or fewer):
+        // past the first level their part is then all of the unread part, not a slice of it. Every
+        // set leaning found more on had 32 to 96 dimensions; at 384 (Cohere's 768 cut to 384,
+        // power_d384, tight_d384) it found nothing more and cost 2 to 5 % at 16 to 32 lists. Where
+        // the centres keep fewer, the search is f7d1000's, with nothing weighed.
         let nl = self.levels.len();
-        let leaning_levels: Vec<usize> = if tail < 1.0 && radius.is_none() { (0..nl).filter(|&i| self.levels[i].hi < self.cd).collect() } else { Vec::new() };
+        let leaning_levels: Vec<usize> = if leans { (0..nl).filter(|&i| self.levels[i].hi < self.cd).collect() } else { Vec::new() };
         // (per place in `order` up to `near`, the list's row of `lean_rests`, if it leans)
         let (mut lean_of, mut lean_rests, mut near) = (Vec::<u32>::new(), Vec::<f32>::new(), 0);
         if let Some(&first) = leaning_levels.first() {

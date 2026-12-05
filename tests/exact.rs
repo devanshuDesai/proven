@@ -716,11 +716,11 @@ fn approximate_recall_on_tight_clusters_in_lists_of_one_cluster_is_the_proofs() 
 /// The same tight clusters in as many lists as clusters (40): k-means then puts rows of two
 /// clusters in one list, and that list's centre leans toward neither, while each of its rows'
 /// unread part points along its own cluster's, the query's. `leaning` reads the centre, so those
-/// lists keep the plain share and their rows are dismissed as before: 780 of 1,000 neighbours at
-/// 8 of the 40 lists, against the proof's 977, as on f7d1000 (on 64 dimensions, 461 against 985;
-/// 16,000 rows in the default 250 lists, at 64 of them: 912 against 1,000, and 735 on 64
-/// dimensions). Ignored: it records where leaning stops short of the proof, not what the kernel
-/// does now.
+/// lists keep the plain share and their rows are dismissed as without it: 780 of 1,000
+/// neighbours at 8 of the 40 lists, against the proof's 977 (f7d1000, which leans no list: 221).
+/// On 64 dimensions 461 against 985 (f7d1000: 13); 16,000 rows in the default 250 lists, at 64
+/// of them, 912 against 1,000 (256), and 735 on 64 dimensions (32). Ignored: it records where
+/// leaning stops short of the proof, not what the kernel does now.
 #[test]
 #[ignore]
 fn approximate_recall_on_tight_clusters_in_lists_that_straddle_them() {

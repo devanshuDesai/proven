@@ -46,10 +46,11 @@ the query are asked, nearest first, until 8 in a row do not lean. In tight clust
 parts of a query and its neighbours point the same way, and a fixed share dismissed most
 neighbours at any number of lists short of all of them (recall 0.35 at 16 to 64 of 312 lists on
 20,000 rows in 40 clusters); weighed this way the search finds what a proof of the same lists
-finds there. It does not where k-means puts two clusters in one list: that list's centre leans
-toward neither, and its rows are dismissed as before (at 8 of 40 lists on those rows, 780
-neighbours of 1,000 against the proof's 977). Where the centres keep only the coordinates the
-first level reads (128, as on Cohere's embeddings) nothing changes. It hands back the rows whose
+finds there. It falls short where k-means puts two clusters in one list: that list's centre
+leans toward neither, and its rows keep the plain share (at 8 of 40 lists on those rows, 780
+neighbours of 1,000 against the proof's 977; 221 without leaning). It leans only where the centres keep every coded
+coordinate, rows of 128 or fewer: on Cohere's embeddings (768, or 384 coded) it found nothing
+more, and nothing is weighed there. It hands back the rows whose
 bounds, narrowed around their centre, still overlap the k-th row's: narrowed to `hedge` of their
 width (`proven.hedge`, default 0.4), or to two standard deviations of what the row's codes got
 wrong if that is more. The
