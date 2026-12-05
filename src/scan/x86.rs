@@ -688,6 +688,38 @@ unsafe fn dot_avx2(a: &[i8], b: &[i8]) -> i32 {
     _mm_cvtsi128_si32(s)
 }
 
+/// `super::along_centre`'s eight running sums of each kind, in a register each: lane for lane the
+/// plain loop's, a product and a sum a step (not fused, as the plain loop rounds them), so the same
+/// f32s, bit for bit. Over whole groups of eight.
+#[target_feature(enable = "avx2")]
+unsafe fn along_centre_avx2(codes: &[i8], w: &[f32], s2: &[f32]) -> ([f32; 8], [f32; 8]) {
+    let (mut a, mut c, mut i) = (_mm256_setzero_ps(), _mm256_setzero_ps(), 0);
+    // SAFETY: every load is of eight codes or eight floats below the codes' length, which the
+    // others' lengths are (the caller's).
+    while i + 8 <= codes.len() {
+        let x = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(codes.as_ptr().add(i).cast())));
+        a = _mm256_add_ps(a, _mm256_mul_ps(x, _mm256_loadu_ps(w.as_ptr().add(i))));
+        c = _mm256_add_ps(c, _mm256_mul_ps(_mm256_mul_ps(x, x), _mm256_loadu_ps(s2.as_ptr().add(i))));
+        i += 8;
+    }
+    let (mut sa, mut sc) = ([0f32; 8], [0f32; 8]);
+    _mm256_storeu_ps(sa.as_mut_ptr(), a);
+    _mm256_storeu_ps(sc.as_mut_ptr(), c);
+    (sa, sc)
+}
+
+/// `super::along_centre`'s running sums on the kernel `isa` picks; `None` if it has none, or the
+/// runs are not of one length that is a multiple of 8.
+#[inline(always)]
+pub(super) fn along_centre(isa: Isa, codes: &[i8], w: &[f32], s2: &[f32]) -> Option<([f32; 8], [f32; 8])> {
+    assert!(isa <= self::isa());
+    if codes.len() != w.len() || codes.len() != s2.len() || !codes.len().is_multiple_of(8) {
+        return None;
+    }
+    // SAFETY: the machine has what the kernel is compiled for; the runs are of one length (above).
+    (isa >= Isa::Avx2).then(|| unsafe { along_centre_avx2(codes, w, s2) })
+}
+
 /// `super::dot` of one pair of runs on the kernel `isa` picks; `None` if it has none, or the runs
 /// are not of one length that is a multiple of 16.
 #[inline(always)]

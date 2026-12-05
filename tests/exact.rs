@@ -656,15 +656,16 @@ fn approximate_recall_rises_with_the_lists_read() {
 }
 
 /// Rows in tight clusters: 20,000 in 40 clusters of 32 dimensions (centres 5 apart in each
-/// coordinate, rows 0.05 about them, both Gaussian). A row's neighbours differ from it by less
-/// than its codes do, and past the first level a query's unread part and its neighbours' point
-/// the same way, along their cluster's centre. A search that weighed that part at its share of
-/// the worst case (`Tail`) dismissed most neighbours at any number of lists short of all of them
-/// (recall 0.35 from 16 to 64 of the 312 lists, 0.88 at 256); weighed by how far the list's
-/// centre leans toward the query there, it finds what a proof of the same lists finds, at no
-/// more rows for the host to score.
+/// coordinate, rows 0.05 about them, both Gaussian), in the default 312 lists, about eight a
+/// cluster. A row's neighbours differ from it by less than its codes do, and
+/// past the first level a query's unread part and its neighbours' point the same way, along
+/// their cluster's centre. A search that weighed that part at its share of the worst case
+/// (`Tail`) dismissed most neighbours at any number of lists short of all of them (recall 0.35
+/// from 16 to 64 of the 312 lists, 0.88 at 256); weighed by how far the list's centre leans
+/// toward the query there, it finds what a proof of the same lists finds, at no more rows for
+/// the host to score. (Lists that hold two clusters are another matter: see the next test.)
 #[test]
-fn approximate_recall_on_tight_clusters_is_the_proofs() {
+fn approximate_recall_on_tight_clusters_in_lists_of_one_cluster_is_the_proofs() {
     let (n, d, clusters) = (20_000usize, 32usize, 40usize);
     let mut r = Rng(20_000);
     let mut gauss = || {
@@ -712,14 +713,14 @@ fn approximate_recall_on_tight_clusters_is_the_proofs() {
     assert!(recall(&found)[1..].iter().all(|&r| r >= 0.999), "recall short from 8 of {lists} lists on: {shown:?}");
 }
 
-/// The same tight clusters, in as many lists as clusters (40) or fewer rows (16,000, 250 lists):
-/// k-means then puts rows of two clusters in one list, and that list's centre leans toward
-/// neither, while each of its rows' unread part points along its own cluster's, the query's.
-/// `leaning` reads the centre, so those lists keep the plain share and their rows are dismissed
-/// as before: 781 of 1,000 neighbours at 8 of the 40 lists, against the proof's 977 (on 64
-/// dimensions, 583 against 982; at 16,000 rows in the default 250 lists, 687 against 1,000 at
-/// 64 lists). Ignored:
-/// it records where leaning stops short of the proof, not what the kernel does now.
+/// The same tight clusters in as many lists as clusters (40): k-means then puts rows of two
+/// clusters in one list, and that list's centre leans toward neither, while each of its rows'
+/// unread part points along its own cluster's, the query's. `leaning` reads the centre, so those
+/// lists keep the plain share and their rows are dismissed as before: 780 of 1,000 neighbours at
+/// 8 of the 40 lists, against the proof's 977, as on f7d1000 (on 64 dimensions, 461 against 985;
+/// 16,000 rows in the default 250 lists, at 64 of them: 912 against 1,000, and 735 on 64
+/// dimensions). Ignored: it records where leaning stops short of the proof, not what the kernel
+/// does now.
 #[test]
 #[ignore]
 fn approximate_recall_on_tight_clusters_in_lists_that_straddle_them() {

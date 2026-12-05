@@ -4,7 +4,11 @@
 //! With the `pages` feature, `--pages FILE` writes the segment's 8 KiB pages each query of the
 //! first pass read, a line a query: probes, query number, pages.
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--hedge 0.4] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--save FILE | --load FILE]
+//! With `--dims N` the rows and queries are cut to their first N coordinates and scaled to unit
+//! length (a prefix of the embedding, as an index that codes fewer coordinates sees it), and
+//! `--gt FILE` gives their true neighbours (i32, gt_k per query, as gt.i32).
+//!
+//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--hedge 0.4] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--save FILE | --load FILE]
 
 use memmap2::Mmap;
 use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
@@ -45,11 +49,22 @@ fn main() {
     let (k, nq): (usize, usize) = (opt("--k", "10").parse().unwrap(), opt("--nq", "200").parse().unwrap());
     let meta = fs::read_to_string(dir.join("meta.json")).unwrap();
     let num = |key: &str| -> usize { meta.split(&format!("\"{key}\": ")).nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap() };
-    let (n, d, gt_k) = (num("n"), num("d"), num("gt_k"));
+    let (n, full, gt_k) = (num("n"), num("d"), num("gt_k"));
     // SAFETY: a read-only map of a file nothing rewrites while the lab runs.
     let base = unsafe { Mmap::map(&File::open(dir.join("base.f32")).unwrap()).unwrap() };
-    let (base, queries, gt) = (floats(&base), fs::read(dir.join("queries.f32")).unwrap(), fs::read(dir.join("gt.i32")).unwrap());
+    let gt_file = opt("--gt", "");
+    let (base, queries, gt) = (floats(&base), fs::read(dir.join("queries.f32")).unwrap(), fs::read(if gt_file.is_empty() { dir.join("gt.i32") } else { gt_file.into() }).unwrap());
     let queries = floats(&queries);
+    let d: usize = opt("--dims", &full.to_string()).parse().unwrap();
+    let cut = |x: &[f32]| -> Vec<f32> {
+        x.chunks_exact(full).flat_map(|v| {
+            let v = &v[..d];
+            let len = v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+            v.iter().map(move |&x| (x as f64 / len) as f32)
+        }).collect()
+    };
+    let (base_cut, queries_cut) = if d < full { (cut(base), cut(queries)) } else { (Vec::new(), Vec::new()) };
+    let (base, queries) = if d < full { (&base_cut[..], &queries_cut[..]) } else { (base, queries) };
     let gt: Vec<i32> = gt.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
 
     let mut o = BuildOptions::default();

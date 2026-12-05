@@ -125,6 +125,20 @@ pub fn touched() -> Vec<(usize, usize)> {
 
 /// Rows swept in one go once the pruning bar is set: several lists, when lists are short.
 const BATCH: usize = 512;
+
+/// A search leans (`leaning`) the lists nearest the query, in `order`, until this many in a row
+/// do not; and asks for this many centres ahead of the one it weighs.
+const LEAN_QUIET: usize = 8;
+/// The least cosine, past a level, of a list's centre with the query that leans the level's share
+/// (and keeps the walk of `LEAN_QUIET` going). Below it the share rises by 0.08 at most (at 0.75,
+/// to 0.83). On the review's 39 sets (examples/leaning), against leaning every list from any
+/// positive cosine: no fewer rows found than f7d1000 on any; of the rows that found more, 153 of
+/// 1,558,231 given up in the default lists and 422 of 1,512,569 in 2,000, but 34,980 of 862,410
+/// in 40 lists, where k-means puts two clusters in a list and its centre leans by less (on
+/// tight_d33, 1,193 of 2,000 neighbours at one list read against 1,304; f7d1000 340). Leaning
+/// from any positive cosine cost 2 to 5 % more of the time of power_d384's queries, where it
+/// changed no result.
+const LEAN_FROM: f64 = 0.35;
 /// Rows that go on a level at a time to their end: how many rows ahead their deeper levels are asked for.
 const ROW_AHEAD: usize = 16;
 /// Under a sparse filter, how many of the rows it keeps are asked for ahead of the one scored.
@@ -407,7 +421,7 @@ fn levels_tail(tail: f64, level: usize) -> f64 {
 /// Where the centres keep no coordinates past a level (Cohere's 768 dimensions: the centres keep
 /// the 128 the first level reads) nothing changes.
 fn leaning(share: f64, along: f64) -> f64 {
-    if along > 0.0 { along.hypot(share).min(1.0) } else { share }
+    if along > 0.0 { (along * along + share * share).sqrt().min(1.0) } else { share }
 }
 
 /// A level's weights (A_l times the steps) as int8: (w, scale, fine, fine scale, half), so that
@@ -1002,19 +1016,48 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
     });
 }
 
-/// `next_level`, each row with the query's level as its list reads it (`leaning`): the plain loop,
-/// the same numbers as `next_level`'s for the same level.
-fn next_level_each<'q>(l: &Level, q_of: impl Fn(usize) -> &'q QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    let w = l.hi - l.lo;
-    let mut kept = 0;
-    for i in 0..alive.len() {
-        let (_, r, known) = alive[i];
-        let (q, codes) = (q_of(r), &l.codes[r * w..][..w]);
-        let (ub, known) = grow(l, q, r, known, dot_row(codes, &q.w), if q.fine.is_empty() { 0 } else { dot_row(codes, &q.fine) });
-        alive[kept] = (ub, r, known);
-        kept += (ub >= cut) as usize;
+/// `next_level` for rows whose lists weigh the unread part at their own `rest` (`leaning`; their
+/// sets of the query's levels differ from `q` in nothing else): read at the largest, `most`, then
+/// each row cut at its own, `rest_of(r)`. A row's ub, known + rest rho - |b|^2/2, only grows with
+/// `rest`, so this keeps the rows, in the order and to the bits, that reading each with its own
+/// set does, at the speed of one set.
+fn next_level_leaning(l: &Level, q: &QLevel, most: f32, rest_of: impl Fn(usize) -> f32, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
+    let mut q = q.clone();
+    q.rest = most;
+    next_level(l, &q, cut, alive);
+    alive.retain_mut(|a| {
+        let [_, _, rho, half] = l.meta[a.1];
+        a.0 = fma(a.2, rest_of(a.1), rho) - half;
+        a.0 >= cut
+    });
+}
+
+/// <A, centre> and |centre|^2 over some coordinates of a list's centre, from its codes, the
+/// query's weights (`weights`: its coordinates times the steps) and the steps squared; eight
+/// running sums of each, in one register each where written by hand (`x86::along_centre`, the
+/// same f32s).
+fn along_centre(codes: &[i8], w: &[f32], s2: &[f32]) -> (f32, f32) {
+    let whole = codes.len() / 8 * 8;
+    let plain = || {
+        let (mut a, mut c) = ([0f32; 8], [0f32; 8]);
+        for ((x, w), s2) in codes[..whole].chunks_exact(8).zip(w.chunks_exact(8)).zip(s2.chunks_exact(8)) {
+            for k in 0..8 {
+                let x = x[k] as f32;
+                a[k] += x * w[k];
+                c[k] += x * x * s2[k];
+            }
+        }
+        (a, c)
+    };
+    #[cfg(target_arch = "x86_64")]
+    let (mut a, mut c) = x86::along_centre(x86::isa(), &codes[..whole], &w[..whole], &s2[..whole]).unwrap_or_else(plain);
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mut a, mut c) = plain();
+    for ((&x, &w), &s2) in codes[whole..].iter().zip(&w[whole..]).zip(&s2[whole..]) {
+        a[0] += x as f32 * w;
+        c[0] += x as f32 * x as f32 * s2;
     }
-    alive.truncate(kept);
+    (a.iter().sum(), c.iter().sum())
 }
 
 /// Asks for the cache lines of a level's row before they are needed.
@@ -1387,45 +1430,111 @@ impl Segment<'_> {
             order.splice(0..0, first);
         }
 
-        // Per list read, its levels as the rows of that list read them, if its centre leans any
-        // level's share toward the proof (`leaning`): `ql` but for `rest`. The list is read in its
-        // batch as before, its rows with these.
+        // The lists whose centres lean a level's share toward the proof (`leaning`), and the shares
+        // their rows are weighed at: `rest` per level as `ql` has it but for those. Only near the
+        // query: the lists to be read are walked nearest first until `LEAN_QUIET` in a row do not
+        // lean (by at least `LEAN_FROM`), and none past those is asked. In tight clusters the lists
+        // of the query's own come first and all lean; elsewhere a centre is a cache line the scan
+        // would not read, a list's few rows cost little more, and finding out for every list cost
+        // more than it changed (Cohere's 768 dimensions cut to 384: 1.0 to 1.6 times f7d1000's
+        // time; lists of two rows: 5 times).
         let nl = self.levels.len();
         let leaning_levels: Vec<usize> = if tail < 1.0 && radius.is_none() { (0..nl).filter(|&i| self.levels[i].hi < self.cd).collect() } else { Vec::new() };
-        // (the lists' own levels side by side, `nl` a list, and where each list's start: one
-        // allocation a query, not one a list, and the weights shared with `ql`, not copied)
-        let mut leant_levels: Vec<QLevel> = Vec::new();
-        let mut leant_at: Vec<u32> = Vec::new();
-        if !leaning_levels.is_empty() {
-            let cd = self.cd;
-            leant_at.reserve(order.len());
-            for &(_, list) in order.iter() {
-                let codes = &self.cent.codes[list * cd..][..cd];
-                let mut own = u32::MAX;
-                for &i in &leaning_levels {
-                    // <A, centre> and |centre|^2 past the level, as the scan decodes the centre
-                    let (along, centre) = (self.levels[i].hi..cd).fold((0f64, 0f64), |(g, c2), j| {
-                        let c = codes[j] as f64 * self.step[j] as f64;
-                        (g + rot[j] * c, c2 + c * c)
-                    });
-                    let share = levels_tail(tail, i);
-                    if along > 0.0 && centre > 0.0 && unread[i] > 0.0 {
+        // (per place in `order` up to `near`, the list's row of `lean_rests`, if it leans)
+        let (mut lean_of, mut lean_rests, mut near) = (Vec::<u32>::new(), Vec::<f32>::new(), 0);
+        if let Some(&first) = leaning_levels.first() {
+            // (past the first leaning level: the query's weight on each coordinate, its part of
+            // <A, centre> per unit of code, and the coordinate's step squared; where each leaning
+            // level's coordinates end, and cd; per leaning level, from there on)
+            let (cd, lo) = (self.cd, self.levels[first].hi);
+            let wq: Vec<f32> = weights[lo..cd].iter().map(|&w| w as f32).collect();
+            let s2: Vec<f32> = self.step[lo..cd].iter().map(|&s| s * s).collect();
+            let ends: Vec<usize> = leaning_levels.iter().map(|&i| self.levels[i].hi - lo).chain([cd - lo]).collect();
+            let mut parts = vec![(0f32, 0f32); leaning_levels.len()];
+            let centre_of = |list: usize| &self.cent.codes[list * cd + lo..(list + 1) * cd];
+            // (whether the list at `at` in `order` leans: its row of `lean_rests`, and whether it
+            // leans by LEAN_FROM at some level)
+            let mut weigh = |at: usize, lean_rests: &mut Vec<f32>| -> (u32, bool) {
+                let codes = centre_of(order[at].1);
+                // <A, centre> and |centre|^2 past each level, as the scan decodes the centre
+                let (mut along, mut centre) = (0f32, 0f32);
+                for j in (0..parts.len()).rev() {
+                    let span = ends[j]..ends[j + 1];
+                    let (a, c) = along_centre(&codes[span.clone()], &wq[span.clone()], &s2[span]);
+                    (along, centre) = (along + a, centre + c);
+                    parts[j] = (along, centre);
+                }
+                let (mut own, mut strong) = (u32::MAX, false);
+                for (&i, &(along, centre)) in leaning_levels.iter().zip(&parts) {
+                    // (cos >= LEAN_FROM, found without a root)
+                    let (along, centre, share) = (along as f64, centre as f64, levels_tail(tail, i));
+                    if along > 0.0 && along * along >= LEAN_FROM * LEAN_FROM * unread[i] * unread[i] * centre && unread[i] > 0.0 && centre > 0.0 {
+                        strong = true;
                         let s = leaning(share, along / (unread[i] * centre.sqrt()));
                         if s > share {
                             if own == u32::MAX {
-                                own = (leant_levels.len() / nl) as u32;
-                                leant_levels.extend(ql.iter().cloned());
+                                own = (lean_rests.len() / nl) as u32;
+                                lean_rests.extend(ql.iter().map(|q| q.rest));
                             }
-                            leant_levels[own as usize * nl + i].rest = up(s * unread[i]);
+                            lean_rests[own as usize * nl + i] = up(s * unread[i]);
                         }
                     }
                 }
-                leant_at.push(own);
+                (own, strong)
+            };
+            // The seeds first, nearest first, as `order` has them.
+            order.iter().take(LEAN_QUIET).for_each(|&(_, list)| prefetch_span(centre_of(list)));
+            let mut quiet = 0;
+            while near < seeds && quiet < LEAN_QUIET {
+                if let Some(&(_, ahead)) = order.get(near + LEAN_QUIET) {
+                    prefetch_span(centre_of(ahead));
+                }
+                let (own, strong) = weigh(near, &mut lean_rests);
+                lean_of.push(own);
+                quiet = if strong { 0 } else { quiet + 1 };
+                near += 1;
+            }
+            if near == seeds && seeds < order.len() && quiet < LEAN_QUIET {
+                // Past them `order` is in the order the lists are stored: on from there nearest first,
+                // a few dozen lists at a time, found by selecting (as many lists of one tight cluster
+                // as there are seeds, or more, all lean).
+                lean_of.resize(order.len(), u32::MAX);
+                let mut rest: Vec<(i32, u32)> = (seeds..order.len()).map(|at| (key(order[at].0), at as u32)).collect();
+                let mut from = 0;
+                while from < rest.len() && quiet < LEAN_QUIET {
+                    let chunk = &mut rest[from..];
+                    let take = chunk.len().min(4 * LEAN_QUIET);
+                    if take < chunk.len() {
+                        chunk.select_nth_unstable(take - 1);
+                    }
+                    let chunk = &mut chunk[..take];
+                    chunk.sort_unstable();
+                    chunk.iter().take(LEAN_QUIET).for_each(|&(_, at)| prefetch_span(centre_of(order[at as usize].1)));
+                    for i in 0..take {
+                        if let Some(&(_, ahead)) = chunk.get(i + LEAN_QUIET) {
+                            prefetch_span(centre_of(order[ahead as usize].1));
+                        }
+                        let at = chunk[i].1 as usize;
+                        let (own, strong) = weigh(at, &mut lean_rests);
+                        lean_of[at] = own;
+                        quiet = if strong { 0 } else { quiet + 1 };
+                        if quiet == LEAN_QUIET {
+                            break;
+                        }
+                    }
+                    from += take;
+                }
+                near = order.len();
+            }
+            if lean_rests.is_empty() {
+                near = 0; // (none leans: the search is the plain one)
             }
         }
-        // (the levels of the list at this place in `order`, if it has levels of its own)
-        let own_levels = |at: usize| -> Option<&[QLevel]> { leant_at.get(at).filter(|&&own| own != u32::MAX).map(|&own| &leant_levels[own as usize * nl..][..nl]) };
-        let leans = |at: usize| own_levels(at).is_some();
+        let deep = near > 0 && leaning_levels.last().is_some_and(|&i| i > 0); // (whether a level past the first can lean)
+        // (per batch, its leaning lists, as their place in `order` and their set of the query's
+        // levels in `lq`, whose rows are read with it in their batch as before; per store, the rows
+        // of those lists and their set)
+        let (mut lq, mut batch_lean, mut bent) = (Vec::<Vec<QLevel>>::new(), Vec::<(usize, usize)>::new(), Vec::<(Range<usize>, usize)>::new());
 
         // Under a sparse filter, the rows it keeps of every list to be read, found before any is
         // read, so that each row can be asked for well before it is scored, lists ahead: a list
@@ -1521,7 +1630,7 @@ impl Segment<'_> {
             let half = (upper - lower) / 4.0; // the bounds' half-width on <A, B>
             if half > 0.0 { hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { hedge }
         };
-        let (mut next, mut runs) = (0, Vec::<Range<usize>>::new());
+        let (mut next, mut runs, mut plain) = (0, Vec::<Range<usize>>::new(), Vec::<Range<usize>>::new());
         // A search that guesses reads the first level of about a share of the rows it sweeps at
         // most (`SEED_PAST_SHARE`, `PAST_SHARE`), in two rounds, the nearest lists and the rest.
         // Until a round's sketches have let through more than its share, nothing is kept beside
@@ -1552,7 +1661,18 @@ impl Segment<'_> {
                 next += 1;
             }
             let q0 = &ql[0];
-            let leaning_here = (start..next).any(leans);
+            batch_lean.clear();
+            for at in start..next.min(near) {
+                if lean_of[at] != u32::MAX {
+                    let k = batch_lean.len();
+                    if lq.len() == k {
+                        lq.push(ql.clone());
+                    }
+                    let own = &lean_rests[lean_of[at] as usize * nl..][..nl];
+                    lq[k].iter_mut().zip(own).for_each(|(q, &rest)| q.rest = rest);
+                    batch_lean.push((at, k));
+                }
+            }
             if probes < lists && !sparse && set(&heap) && sketch.as_ref().map_or(self.levels[0].codes.len(), |(s, _)| s.blocks.len()) > READ_AHEAD_FROM {
                 // The lists of a partial search lie scattered through a segment too large to sit in
                 // cache, and nothing tells the machine where the scan goes next: ask now for the
@@ -1572,31 +1692,25 @@ impl Segment<'_> {
             for (s, &(levels, off, ids, include, via)) in stores.iter().enumerate().filter_map(|(s, store)| store.as_ref().map(|store| (s, store))) {
                 let first = &levels[0];
                 let mut sketched = false; // (whether these rows are read past their sketches)
-                // The rows of the batch's lists whose centres lean, and the levels they are read with.
-                let mut bent: Vec<(Range<usize>, &[QLevel])> = if !leaning_here { Vec::new() } else {
-                    (start..next).filter_map(|at| own_levels(at).map(|own| (off[order[at].1] as usize..off[order[at].1 + 1] as usize, own))).filter(|(rows, _)| !rows.is_empty()).collect()
-                };
-                // (by where their rows start, which do not overlap: a row's list is found by halving)
-                bent.sort_unstable_by_key(|(rows, _)| rows.start);
-                let q_of = |r: usize| -> &[QLevel] {
-                    let at = bent.partition_point(|(rows, _)| rows.start <= r);
-                    match at.checked_sub(1).map(|at| &bent[at]) {
-                        Some((rows, own)) if r < rows.end => own,
-                        _ => &ql[..],
-                    }
-                };
+                // The rows of the batch's leaning lists and their sets, as each is read
+                // (`leaned!(at, rows)`: the set of the list at that place in `order`, if it leans).
+                bent.clear();
+                macro_rules! leaned {
+                    ($at:expr, $rows:expr) => {{
+                        let at = $at;
+                        batch_lean.iter().find(|&&(a, _)| a == at).map(|&(_, k)| {
+                            bent.push(($rows, k));
+                            k
+                        })
+                    }};
+                }
                 runs.clear();
-                let mut alone = false; // (whether the last run is a list with levels of its own)
-                for (at, &(_, list)) in order[start..next].iter().enumerate() {
+                for &(_, list) in &order[start..next] {
                     let rows = off[list] as usize..off[list + 1] as usize;
-                    let own = !bent.is_empty() && leans(start + at);
                     match runs.last_mut() {
-                        Some(last) if last.end == rows.start && !alone && !own => last.end = rows.end, // stored side by side: one run
+                        Some(last) if last.end == rows.start => last.end = rows.end, // stored side by side: one run
                         _ if rows.is_empty() => {}
-                        _ => {
-                            runs.push(rows);
-                            alone = own;
-                        }
+                        _ => runs.push(rows),
                     }
                 }
                 alive.clear();
@@ -1605,7 +1719,9 @@ impl Segment<'_> {
                     let (from, to) = (picked[start], picked[start + 1]);
                     included.get(from + SPARSE_AHEAD..(to + SPARSE_AHEAD).min(included.len())).unwrap_or(&[]).iter().for_each(|&r| prefetch(first, r));
                     let deeper = levels.get(1);
-                    let q0 = own_levels(start).map_or(q0, |own| &own[0]);
+                    let list = order[start].1;
+                    let leaning = leaned!(start, off[list] as usize..off[list + 1] as usize);
+                    let q0 = leaning.map_or(q0, |k| &lq[k][0]);
                     first_rows(first, &included[from..to], q0, &mut |r, ub, known| {
                         touch_row(first, r);
                         if ub >= cut {
@@ -1717,14 +1833,27 @@ impl Segment<'_> {
                                 beyond = Some((s, r)); // ruled out with proof: a row to close the result with
                             }
                         };
-                        if bent.is_empty() {
+                        if batch_lean.is_empty() {
                             first_rows(first, past, q0, &mut each);
                         } else {
                             // (the rows of each list in turn, with the list's levels: they were let
-                            // through list by list)
-                            for rows in past.chunk_by(|&a, &b| std::ptr::eq(q_of(a), q_of(b))) {
-                                first_rows(first, rows, &q_of(rows[0])[0], &mut each);
+                            // through list by list, in the batch's order)
+                            // (past[from..at] wait to be read with the query's own levels)
+                            let (mut from, mut at) = (0, 0);
+                            for (place, &(_, list)) in order[start..next].iter().enumerate() {
+                                let rows = off[list] as usize..off[list + 1] as usize;
+                                let n = past[at..].iter().take_while(|r| rows.contains(r)).count();
+                                if n > 0 {
+                                    if let Some(k) = leaned!(start + place, rows) {
+                                        first_rows(first, &past[from..at], q0, &mut each);
+                                        first_rows(first, &past[at..at + n], &lq[k][0], &mut each);
+                                        from = at + n;
+                                    }
+                                    at += n;
+                                }
                             }
+                            assert!(at == past.len());
+                            first_rows(first, &past[from..], q0, &mut each);
                         }
                     } else {
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
@@ -1736,13 +1865,29 @@ impl Segment<'_> {
                                 }
                             }
                         };
-                        if bent.is_empty() {
+                        if batch_lean.is_empty() {
                             first_level(first, &runs, q0, cut, &mut keep);
                         } else {
-                            // (a list with levels of its own is a run of its own)
-                            for run in runs.iter() {
-                                first_level(first, std::slice::from_ref(run), &q_of(run.start)[0], cut, &mut keep);
+                            // (the runs as above, but a list whose centre leans on its own, with its
+                            // levels; `plain` the runs waiting to be read with the query's)
+                            plain.clear();
+                            for (place, &(_, list)) in order[start..next].iter().enumerate() {
+                                let rows = off[list] as usize..off[list + 1] as usize;
+                                if rows.is_empty() {
+                                    continue;
+                                }
+                                if let Some(k) = leaned!(start + place, rows.clone()) {
+                                    first_level(first, &plain, q0, cut, &mut keep);
+                                    first_level(first, std::slice::from_ref(&rows), &lq[k][0], cut, &mut keep);
+                                    plain.clear();
+                                } else {
+                                    match plain.last_mut() {
+                                        Some(last) if last.end == rows.start => last.end = rows.end,
+                                        _ => plain.push(rows),
+                                    }
+                                }
                             }
+                            first_level(first, &plain, q0, cut, &mut keep);
                         }
                         if beyond.is_none() && cut > f32::NEG_INFINITY {
                             // a row of these lists that is ruled out with proof, to close the result with
@@ -1751,6 +1896,16 @@ impl Segment<'_> {
                     }
                 }
                 *swept += runs.iter().map(|r| r.len() as u64).sum::<u64>();
+                // (a row's levels: its list's set if it leans, else the query's; the lists by where
+                // their rows start, which do not overlap, so a row's list is found by halving)
+                bent.sort_unstable_by_key(|(rows, _)| rows.start);
+                let q_of = |r: usize| -> &[QLevel] {
+                    let at = bent.partition_point(|(rows, _)| rows.start <= r);
+                    match at.checked_sub(1).map(|at| &bent[at]) {
+                        Some((rows, k)) if r < rows.end => &lq[*k][..],
+                        _ => &ql[..],
+                    }
+                };
                 *outlasted += alive.len() as u64;
                 let mut from = 1; // the level each of `alive` goes on from
                 if !set(&heap) {
@@ -1758,10 +1913,11 @@ impl Segment<'_> {
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
-                    if bent.is_empty() {
+                    if bent.is_empty() || !deep {
                         next_level(&levels[1], &ql[1], cut, alive);
                     } else {
-                        next_level_each(&levels[1], |r| &q_of(r)[1], cut, alive);
+                        let most = bent.iter().fold(ql[1].rest, |m, &(_, k)| m.max(lq[k][1].rest));
+                        next_level_leaning(&levels[1], &ql[1], most, |r| q_of(r)[1].rest, cut, alive);
                     }
                     from = 2;
                 }
@@ -1782,7 +1938,7 @@ impl Segment<'_> {
                         }
                         continue;
                     }
-                    for (l, q) in levels.iter().zip(q_of(r)).skip(from) {
+                    for (l, q) in levels.iter().zip(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] }).skip(from) {
                         touch_row(l, r);
                         let w = l.hi - l.lo;
                         let [l1, err, rho, half] = l.meta[r];
@@ -2144,6 +2300,38 @@ mod tests {
         }
     }
 
+    /// Reading a level at the largest `rest` and cutting each row at its own keeps the rows, to
+    /// the bits, that reading each row with its own set of the query's levels does.
+    fn next_level_leaning_matches<const P: usize>(seed: u64, two: bool) {
+        let mut next = rng(seed);
+        let n = 100;
+        let (codes, meta) = rows_of(&mut next, n, 16 * P);
+        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let q = query_level(&mut next, 16 * P, two);
+        // (a third of the rows' lists lean, each by its own amount)
+        let rests: Vec<f32> = (0..n).map(|_| if next() % 3 == 0 { q.rest + unit(&mut next) } else { q.rest }).collect();
+        let most = rests.iter().fold(q.rest, |m, &r| m.max(r));
+        let own = |r: usize| QLevel { rest: rests[r], ..q.clone() };
+        for len in LENGTHS {
+            let alive: Vec<(f32, usize, f32)> = (0..len).map(|_| (0.0, (next() % n as u64) as usize, unit(&mut next) * 4.0 - 2.0)).collect();
+            let dots = |r: usize| (dot(&codes[r * 16 * P..][..16 * P], &q.w), if two { dot(&codes[r * 16 * P..][..16 * P], &q.fine) } else { 0 });
+            let mut ubs: Vec<f32> = alive.iter().map(|&(_, r, known)| grow(&l, &own(r), r, known, dots(r).0, dots(r).1).0).collect();
+            ubs.sort_by(f32::total_cmp);
+            let cut = ubs.get(len / 2).copied().unwrap_or(0.0);
+            let bits = |a: &[(f32, usize, f32)]| a.iter().map(|&(u, r, k)| (u.to_bits(), r, k.to_bits())).collect::<Vec<_>>();
+            let mut want = Vec::new();
+            for &(_, r, known) in &alive {
+                let (ub, known) = grow(&l, &own(r), r, known, dots(r).0, dots(r).1);
+                if ub >= cut {
+                    want.push((ub, r, known));
+                }
+            }
+            let mut got = alive.clone();
+            next_level_leaning(&l, &q, most, |r| rests[r], cut, &mut got);
+            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, two terms: {two}");
+        }
+    }
+
     /// Each kernel ranks centres to the same bits as the plain formula, any number of centres.
     fn rank_matches<const P: usize>(seed: u64, _two: bool) {
         let mut next = rng(seed);
@@ -2176,6 +2364,7 @@ mod tests {
         each!(first_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24);
         each!(first_rows_match: 1 2 3 4 5 6 7 8 10 12 16 24);
         each!(next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32);
+        each!(next_level_leaning_matches: 1 2 4 8 24);
         each!(rank_matches: 1 2 3 4 5 6 7 8);
     }
 
