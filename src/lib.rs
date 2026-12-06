@@ -13,11 +13,13 @@
 //! reads a segment from bytes the host owns, and names rows by the host's ids.
 
 mod build;
+mod model;
 mod fold;
 mod scan;
 
 pub use build::{build, build_rows, build_to, BuildOptions, Rows};
 pub use fold::{Fold, Source};
+pub use model::{Model, Reencoder};
 pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tail, Tolerance};
 #[cfg(feature = "pages")]
 pub use scan::touched;

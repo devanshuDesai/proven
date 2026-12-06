@@ -70,7 +70,7 @@ fn check(cancel: Option<&AtomicBool>) -> io::Result<()> {
     if stopped(cancel) { Err(io::Error::new(io::ErrorKind::Interrupted, "the build was cancelled")) } else { Ok(()) }
 }
 
-const BLOCK: usize = 4096; // rows rotated at a time
+pub(crate) const BLOCK: usize = 4096; // rows rotated at a time
 const KM_DIMS: usize = 128; // leading rotated coordinates the partition is trained on
 const KM_ITERS: usize = 10;
 const ROWS_PER_LIST: usize = 64;
@@ -144,7 +144,7 @@ impl Rows for Slice<'_> {
 
 /// `rows` of `x` as f64, scaled to unit length for cosine, minus `mean` if given; an error if one
 /// is not finite. `v` holds a row as it is read.
-fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut Vec<f64>) -> io::Result<()> {
+pub(crate) fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut Vec<f64>) -> io::Result<()> {
     out.clear();
     for r in rows {
         x.row(r, v);
@@ -167,7 +167,7 @@ fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric
 /// `x` (rows x d, row-major) times the transpose of `b` (k x d, row-major), into `out` (rows x k).
 macro_rules! times_transposed {
     ($name:ident, $t:ty) => {
-        fn $name(x: &[$t], b: &[$t], d: usize, out: &mut [$t]) {
+        pub(crate) fn $name(x: &[$t], b: &[$t], d: usize, out: &mut [$t]) {
             let (rows, k) = (x.len() / d, b.len() / d);
             matmul(MatMut::from_row_major_slice_mut(out, rows, k), Accum::Replace, MatRef::from_row_major_slice(x, rows, d), MatRef::from_row_major_slice(b, k, d).transpose(), 1.0, Par::rayon(0));
         }
