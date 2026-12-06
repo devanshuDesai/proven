@@ -303,3 +303,40 @@ fn refuses_levels_it_cannot_read() {
         assert!(build(&rows, d, &ids, &options(Metric::L2, &levels, &bits)).is_err(), "levels {levels:?} of {bits:?} bits");
     }
 }
+
+/// `four_bit_tail`: the last two levels made one block, half of it (rounded down to 32) at 4 bits.
+/// Byte for byte the build given those levels and bits, and exact; fewer than three levels, or a
+/// block under 64 coordinates, stay int8 (the format before 4-bit levels).
+#[test]
+fn a_four_bit_tail_is_the_build_of_its_levels() {
+    let (rows, queries) = (data(3000, 128, 129, 1.0), data(20, 128, 131, 1.0));
+    let ids: Vec<u64> = (0..3000).collect();
+    for metric in [Metric::L2, Metric::Cosine] {
+        for (levels, want_levels, want_bits) in [
+            (vec![32, 32, 64], vec![32, 64, 32], vec![8, 8, 4]),
+            (vec![16, 16, 32, 64], vec![16, 16, 64, 32], vec![8, 8, 8, 4]),
+            (vec![32, 96], vec![32, 96], vec![8, 8]),
+            (vec![16, 16, 16], vec![16, 16, 16], vec![8, 8, 8]),
+        ] {
+            let what = format!("{metric:?}, levels {levels:?} with a 4-bit tail");
+            let mut o = options(metric, &levels, &[]);
+            o.four_bit_tail = true;
+            let made = build(&rows, 128, &ids, &o).unwrap();
+            let want = build(&rows, 128, &ids, &options(metric, &want_levels, &want_bits)).unwrap();
+            assert!(made == want, "not the build of levels {want_levels:?} of {want_bits:?} bits ({what})");
+            let magic: &[u8] = if want_bits.contains(&4) { b"PROVEN05" } else { b"PROVEN04" };
+            assert_eq!(&made[..8], magic, "{what}");
+            check(&rows, 128, &o, &queries, &what);
+        }
+        // the levels the build picks: 16, 16, 32, 64 with every coordinate coded (`rest` 0), and
+        // as `rest` cuts them by default
+        let mut o = options(metric, &[], &[]);
+        (o.four_bit_tail, o.rest) = (true, 0.0);
+        let made = build(&rows, 128, &ids, &o).unwrap();
+        let mut want = options(metric, &[16, 16, 64, 32], &[8, 8, 8, 4]);
+        want.rest = 0.0;
+        assert!(made == build(&rows, 128, &ids, &want).unwrap(), "{metric:?}: the picked levels with a 4-bit tail");
+        o.rest = BuildOptions::default().rest;
+        check(&rows, 128, &o, &queries, &format!("{metric:?}, picked and cut levels with a 4-bit tail"));
+    }
+}

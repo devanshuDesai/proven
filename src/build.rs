@@ -32,6 +32,12 @@ pub struct BuildOptions {
     /// half the bytes, and a code that is off by more, which its stored error norm still bounds
     /// (so wider bounds, not wrong ones). Its width must be a multiple of 32.
     pub bits: Vec<usize>,
+    /// When `bits` is empty: make the last two levels (as given, or as picked and cut by `rest`)
+    /// one block, and split it into a level of int8 codes and one of 4-bit codes of half its width
+    /// (rounded down to 32). On Cohere's 768 dimensions that is levels of 128, 192 and 192 at 8, 8
+    /// and 4 bits: 512 bytes a row against 608, with the same recall (see the README). Fewer than
+    /// three levels, or a block under 64 coordinates, keep every level at 8. Off by default.
+    pub four_bit_tail: bool,
     /// The share of rows also stored under a second list: the rows that lie where a search coming
     /// for them is most likely to read the wrong list first. A search of some lists reads the
     /// copies too; a search of every list never does. 0, the default, stores none: on 100k rows
@@ -62,7 +68,7 @@ pub struct BuildOptions {
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), copies: 0.0, sketch: None, rest: 0.006, cancel: None }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, cancel: None }
     }
 }
 
@@ -113,6 +119,24 @@ fn default_levels(dp: usize) -> Vec<usize> {
         covered += w;
     }
     levels
+}
+
+/// `BuildOptions::four_bit_tail`: the last two of `levels` made one block of an int8 level and a
+/// 4-bit level of half the block (rounded down to 32), or `levels` all int8 when there are fewer
+/// than three or the block is under 64 coordinates. Widths stay multiples of 16, and the 4-bit
+/// level's a multiple of 32.
+pub(crate) fn four_bit_tail(levels: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let m = levels.len();
+    let block = if m >= 3 { levels[m - 2] + levels[m - 1] } else { 0 };
+    let four = block / 2 / 32 * 32;
+    if four == 0 {
+        return (levels.to_vec(), vec![8; m]);
+    }
+    let mut out = levels[..m - 2].to_vec();
+    out.extend([block - four, four]);
+    let mut bits = vec![8; m];
+    bits[m - 1] = 4;
+    (out, bits)
 }
 
 /// The rows a build reads, one at a time: a slice of floats (`build`), or the host's own storage
@@ -609,6 +633,9 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
         }).filter(|&(w, _)| w > 0).collect();
         (levels, bits) = kept.into_iter().unzip();
     }
+    if o.four_bit_tail && o.bits.is_empty() {
+        (levels, bits) = four_bit_tail(&levels);
+    }
     // dp: the rotated coordinates that are coded. (All of them, rounded up to 16, unless some were left out above.)
     let dp: usize = levels.iter().sum();
     let cd = KM_DIMS.min(dp);
@@ -880,5 +907,23 @@ impl<'m> Coder<'m> {
         (self.words[16], self.words[17], self.words[18], self.words[19]) = (self.kappa.to_bits(), bmax.to_bits(), n2 as u64, sk as u64);
         out[..8 * self.words.len()].copy_from_slice(bytes_of(&self.words));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod four_bit_tail_tests {
+    use super::four_bit_tail;
+
+    #[test]
+    fn splits_the_last_two_levels() {
+        // Cohere's 768 dimensions, cut by `rest` to 512 coordinates: the study's 128, 192, 192 of 8, 8, 4
+        assert_eq!(four_bit_tail(&[128, 128, 256]), (vec![128, 192, 192], vec![8, 8, 4]));
+        assert_eq!(four_bit_tail(&[128, 128, 256, 256]), (vec![128, 128, 256, 256], vec![8, 8, 8, 4]));
+        assert_eq!(four_bit_tail(&[256, 256, 512]), (vec![256, 384, 384], vec![8, 8, 4]));
+        // a block whose half is not a multiple of 32: the 4-bit level rounds down
+        assert_eq!(four_bit_tail(&[16, 16, 32, 48]), (vec![16, 16, 48, 32], vec![8, 8, 8, 4]));
+        // two levels, or a block under 64: all int8
+        assert_eq!(four_bit_tail(&[128, 128]), (vec![128, 128], vec![8, 8]));
+        assert_eq!(four_bit_tail(&[16, 16, 16]), (vec![16, 16, 16], vec![8, 8, 8]));
     }
 }
