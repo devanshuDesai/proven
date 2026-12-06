@@ -4,7 +4,7 @@
 //! rotated coordinates, what each code got wrong, the norms of the uncovered coordinates, and how
 //! far the stored basis is from orthonormal.
 
-use crate::{Metric, FIXED, MAGIC, MAX_LEVELS};
+use crate::{pack4, Metric, FIXED, MAGIC, MAGIC_04, MAX_LEVELS};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rayon::prelude::*;
@@ -26,6 +26,12 @@ pub struct BuildOptions {
     pub levels: Vec<usize>,
     /// The int8 range covers this many standard deviations of each rotated coordinate.
     pub clip: f32,
+    /// Bits of each level's codes, 8 or 4, one per level of `levels` (as given, or as they are
+    /// picked); empty keeps every level at 8. The first level is always 8: every row's is read.
+    /// A 4-bit level keeps two coordinates a byte, on a step `CLIP4` standard deviations over 7:
+    /// half the bytes, and a code that is off by more, which its stored error norm still bounds
+    /// (so wider bounds, not wrong ones). Its width must be a multiple of 32.
+    pub bits: Vec<usize>,
     /// The share of rows also stored under a second list: the rows that lie where a search coming
     /// for them is most likely to read the wrong list first. A search of some lists reads the
     /// copies too; a search of every list never does. 0, the default, stores none: on 100k rows
@@ -56,7 +62,7 @@ pub struct BuildOptions {
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, copies: 0.0, sketch: None, rest: 0.006, cancel: None }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), copies: 0.0, sketch: None, rest: 0.006, cancel: None }
     }
 }
 
@@ -85,6 +91,8 @@ const ALONG: f32 = 4.0; // how much more a second list's residual counts along t
 /// passed their sketch (0.9932 in 0.407 ms, kernel); with 384 bits, 15% past them, 1.8% passed
 /// (0.9930 in 0.311 ms), and 512 bits lost recall (0.9914). Cohere's have 16.5% past 192.
 const SKETCH_REST: f64 = 0.18;
+/// The standard deviations of a coordinate that a 4-bit code's range (-7..=7) covers.
+pub(crate) const CLIP4: f32 = 2.6;
 
 fn invalid(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
@@ -419,10 +427,12 @@ pub(crate) fn uncoded(y: &[f64], norm2: f64, kappa: f64, moved: f64) -> f64 {
     (norm2 - (1.0 - kappa) * seen * seen).max(0.0) * (1.0 + 1e-9)
 }
 
-/// What one row keeps: its codes for every level, then per level (l1, err, rho), and |row - mean|^2 / 2
-/// (`norm2` over two: the norm before rotation, which is the one the distance identity uses).
-/// rho, what lies past a level, takes in the coordinates that have no codes (`uncoded`).
-pub(crate) fn encode(y: &[f64], norm2: f64, kappa: f64, moved: f64, step: &[f32], levels: &[usize], codes: &mut [i8], numbers: &mut [f32]) {
+/// What one row keeps: its codes for every level (int8, or -7..=7 for a level of 4 bits, one a
+/// coordinate: not packed), then per level (l1, err, rho), and |row - mean|^2 / 2 (`norm2` over
+/// two: the norm before rotation, which is the one the distance identity uses). rho, what lies
+/// past a level, takes in the coordinates that have no codes (`uncoded`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode(y: &[f64], norm2: f64, kappa: f64, moved: f64, step: &[f32], levels: &[usize], bits: &[usize], codes: &mut [i8], numbers: &mut [f32]) {
     // A norm as an f32 that is not below it: the f64 sum and square root are within a few 1e-16 of
     // exact, the cast rounds to nearest, and one step up covers both.
     let up = |sum_of_squares: f64| ((sum_of_squares.sqrt() * (1.0 + 1e-12)) as f32).next_up();
@@ -438,8 +448,9 @@ pub(crate) fn encode(y: &[f64], norm2: f64, kappa: f64, moved: f64, step: &[f32]
     let mut lo = 0;
     for (i, &w) in levels.iter().enumerate() {
         let (mut e2, mut l1) = (0f64, 0u32);
+        let most = if bits[i] == 4 { 7.0 } else { 127.0 };
         for j in lo..lo + w {
-            let c = (y[j] / step[j] as f64).round().clamp(-127.0, 127.0);
+            let c = (y[j] / step[j] as f64).round().clamp(-most, most);
             codes[j] = c as i8;
             let e = y[j] - c * step[j] as f64;
             e2 += e * e;
@@ -492,18 +503,24 @@ pub(crate) fn bytes_of<T>(v: &[T]) -> &[u8] {
 /// then each array at a 64-byte boundary. `head` is the first eight words; the sections are the
 /// mean, basis, steps, the centres' codes and numbers, the lists' offsets, the ids, each level's
 /// codes and numbers; the copies' offsets, ids, own rows, codes and numbers; the sketches' offsets
-/// and blocks (`sketch_bytes` of them). Words 16 to 23 are the caller's to fill.
-pub(crate) fn layout(head: [u64; 8], levels: &[usize], n: usize, n2: usize, sketch_bytes: usize) -> (Vec<u64>, usize) {
+/// and blocks (`sketch_bytes` of them). The magic is `layout`'s to pick (`head`'s first word is
+/// not read): with a level of 4 bits it is `MAGIC` and a level's word is its width with its bits
+/// above bit 32; without, it is `MAGIC_04` and a level's word its width alone, as before 4-bit
+/// levels. Words 16 to 23 are the caller's to fill.
+pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize) -> (Vec<u64>, usize) {
     let (d, dp, lists, cd) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize);
+    let row = |i: usize| levels[i] * bits[i] / 8; // code bytes a row
     // (bytes, elements) of each section
     let mut sizes = vec![(4 * d, d), (4 * dp * d, dp * d), (4 * dp, dp), (lists * cd, lists * cd), (16 * lists, lists), (8 * (lists + 1), lists + 1), (8 * n, n)];
-    levels.iter().for_each(|&w| sizes.extend([(n * w, n * w), (16 * n, n)])); // codes, then the rows' four numbers
+    (0..levels.len()).for_each(|i| sizes.extend([(n * row(i), n * row(i)), (16 * n, n)])); // codes, then the rows' four numbers
     sizes.extend([(8 * (lists + 1), lists + 1), (8 * n2, n2), (4 * n2, n2)]);
-    levels.iter().for_each(|&w| sizes.extend([(n2 * w, n2 * w), (16 * n2, n2)]));
+    (0..levels.len()).for_each(|i| sizes.extend([(n2 * row(i), n2 * row(i)), (16 * n2, n2)]));
     sizes.extend([(8 * (lists + 1), lists + 1), (sketch_bytes, sketch_bytes)]);
     let mut words = vec![0u64; FIXED + 2 * sizes.len()];
     words[..8].copy_from_slice(&head);
-    levels.iter().enumerate().for_each(|(i, &w)| words[8 + i] = w as u64);
+    let four = bits.iter().any(|&b| b != 8);
+    words[0] = if four { MAGIC } else { MAGIC_04 };
+    levels.iter().zip(bits).enumerate().for_each(|(i, (&w, &b))| words[8 + i] = if four { w as u64 | (b as u64) << 32 } else { w as u64 });
     let mut at = (8 * words.len()).next_multiple_of(64);
     for (i, &(bytes, len)) in sizes.iter().enumerate() {
         (words[FIXED + 2 * i], words[FIXED + 2 * i + 1]) = (at as u64, len as u64);
@@ -540,6 +557,10 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     let mut levels = if o.levels.is_empty() { default_levels(full) } else { o.levels.clone() };
     if levels.is_empty() || levels.len() > MAX_LEVELS || levels.iter().sum::<usize>() > full || levels.iter().any(|w| w % 16 != 0 || *w == 0) || !FIRST_PIECES.contains(&(levels[0] / 16)) {
         return Err(invalid(format!("levels {levels:?} are not multiples of 16 covering at most {full} coordinates (first level: one of {FIRST_PIECES:?} x 16)")));
+    }
+    let mut bits = if o.bits.is_empty() { vec![8; levels.len()] } else { o.bits.clone() };
+    if bits.len() != levels.len() || bits[0] != 8 || bits.iter().zip(&levels).any(|(&b, &w)| !(b == 8 || (b == 4 && w % 32 == 0))) {
+        return Err(invalid(format!("bits {bits:?} are not one per level of {levels:?}, each 8 or 4 (4 only past the first level, on a width that is a multiple of 32)")));
     }
     let lists = if o.lists == 0 { (n / ROWS_PER_LIST).max(1) } else { o.lists }.min(n);
     let cancel = o.cancel.as_deref();
@@ -579,7 +600,14 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
         let enough = order.iter().position(|&e| { left -= s[e].max(0.0); left <= o.rest as f64 * all }).map_or(d, |i| i + 1);
         let coded = enough.next_multiple_of(16).clamp(levels[0].max(KM_DIMS.min(full)), full);
         let mut at = 0;
-        levels = levels.iter().map(|&w| { let kept = w.min(coded - at); at += kept; kept }).filter(|&w| w > 0).collect();
+        // (a level of 4 bits cut short keeps a multiple of 32: one more piece of 16 if that fits, else 8 bits)
+        let kept: Vec<(usize, usize)> = levels.iter().zip(&bits).map(|(&w, &b)| {
+            let mut kept = w.min(coded.saturating_sub(at));
+            let b = if b == 4 && kept % 32 != 0 { if kept + 16 <= w && at + kept + 16 <= full { kept += 16; 4 } else { 8 } } else { b };
+            at += kept;
+            (kept, b)
+        }).filter(|&(w, _)| w > 0).collect();
+        (levels, bits) = kept.into_iter().unzip();
     }
     // dp: the rotated coordinates that are coded. (All of them, rounded up to 16, unless some were left out above.)
     let dp: usize = levels.iter().sum();
@@ -587,11 +615,14 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     // The basis as stored: row i is the i-th principal direction; rows past d are zero padding.
     let mut basis = vec![0f32; dp * d];
     let mut step = vec![1f32; dp];
+    let four: Vec<bool> = levels.iter().zip(&bits).flat_map(|(&w, &b)| std::iter::repeat_n(b == 4, w)).collect();
     for (i, &e) in order.iter().enumerate().take(dp) {
         for j in 0..d {
             basis[i * d + j] = u[(j, e)] as f32;
         }
-        step[i] = (s[e].max(0.0).sqrt() as f32 * o.clip / 127.0).max(f32::MIN_POSITIVE);
+        // (as before 4-bit levels, the sigma times the clip, then over the largest code: an int8 level's steps are those builds wrote)
+        let (clip, most) = if four[i] { (CLIP4, 7.0) } else { (o.clip, 127.0) };
+        step[i] = (s[e].max(0.0).sqrt() as f32 * clip / most).max(f32::MIN_POSITIVE);
     }
     let sk = match o.sketch {
         Some(0) => 0,
@@ -670,7 +701,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     // The bytes are laid out before the rows are encoded, so each row is written once, where it stays.
     let nl = levels.len();
     let small: [&[u8]; 6] = [bytes_of(&mean), bytes_of(&basis), bytes_of(&step), bytes_of(&cent_codes), bytes_of(&cent_meta), bytes_of(&off)];
-    let (words, len) = layout([MAGIC, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, n, n2, blocks * block_bytes);
+    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes);
     let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
     let start = |section: usize| words[FIXED + 2 * section] as usize;
     let mut made = make(len)?;
@@ -683,7 +714,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
 
     // Pass 2: rotate again and encode each row straight into its place in list order.
-    let mut coder = Coder::new(words, o.metric, kappa, &mean, basis64, &step, levels, decoded, &cent_meta, &off, &sk_off, sk, cancel);
+    let mut coder = Coder::new(words, o.metric, kappa, &mean, basis64, &step, levels, bits, decoded, &cent_meta, &off, &sk_off, sk, cancel);
     let at = |r: usize| Placed { place: place[r], list: list[r] as usize, id: ids[r], copy: (copy_at[r] != u32::MAX).then_some(copy_at[r] as usize) };
     coder.add(input, 0..n, at, out)?;
     coder.finish(n2, out)?;
@@ -711,6 +742,8 @@ pub(crate) struct Coder<'m> {
     basis64: Vec<f64>,
     step: &'m [f32],
     levels: Vec<usize>,
+    /// Bits of each level's codes (8, or 4: two coordinates a byte).
+    bits: Vec<usize>,
     decoded: Vec<f32>,
     cent_meta: &'m [[f32; 4]],
     off: &'m [u64],
@@ -729,9 +762,9 @@ impl<'m> Coder<'m> {
     /// `words`: the segment's header and section table (`layout`); the rest, its model: `decoded`
     /// the centres as the scan decodes them, `off` and `sk_off` the lists' rows and sketch blocks.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(words: Vec<u64>, metric: Metric, kappa: f64, mean: &'m [f32], basis64: Vec<f64>, step: &'m [f32], levels: Vec<usize>, decoded: Vec<f32>, cent_meta: &'m [[f32; 4]], off: &'m [u64], sk_off: &'m [u64], sk: usize, cancel: Option<&'m AtomicBool>) -> Coder<'m> {
+    pub(crate) fn new(words: Vec<u64>, metric: Metric, kappa: f64, mean: &'m [f32], basis64: Vec<f64>, step: &'m [f32], levels: Vec<usize>, bits: Vec<usize>, decoded: Vec<f32>, cent_meta: &'m [[f32; 4]], off: &'m [u64], sk_off: &'m [u64], sk: usize, cancel: Option<&'m AtomicBool>) -> Coder<'m> {
         let n = *off.last().unwrap() as usize;
-        Coder { words, metric, kappa, mean, basis64, step, levels, decoded, cent_meta, off, sk_off, sk, cancel, plain: false, bmax: 0.0, given: 0, sk_numbers: vec![[0f32; 4]; if sk > 0 { n } else { 0 }] }
+        Coder { words, metric, kappa, mean, basis64, step, levels, bits, decoded, cent_meta, off, sk_off, sk, cancel, plain: false, bmax: 0.0, given: 0, sk_numbers: vec![[0f32; 4]; if sk > 0 { n } else { 0 }] }
     }
 
     /// Floats of a row.
@@ -768,8 +801,8 @@ impl<'m> Coder<'m> {
             } else {
                 times_transposed_f64(&buf, &self.basis64, d, y);
             }
-            let (kappa, step, levels) = (self.kappa, self.step, &self.levels);
-            (y.par_chunks_exact(dp), &norms, row_codes.par_chunks_exact_mut(dp), row_numbers.par_chunks_exact_mut(3 * nl + 1)).into_par_iter().for_each(|(y, &n2, c, m)| encode(y, n2, kappa, 0.0, step, levels, c, m));
+            let (kappa, step, levels, bits) = (self.kappa, self.step, &self.levels, &self.bits);
+            (y.par_chunks_exact(dp), &norms, row_codes.par_chunks_exact_mut(dp), row_numbers.par_chunks_exact_mut(3 * nl + 1)).into_par_iter().for_each(|(y, &n2, c, m)| encode(y, n2, kappa, 0.0, step, levels, bits, c, m));
             if sk > 0 {
                 let (decoded, cent_meta) = (&self.decoded, self.cent_meta);
                 (y.par_chunks_exact(dp), &norms, &placed, row_bits.par_chunks_exact_mut(sk / 8), &mut row_sketch[..rs.len()]).into_par_iter().for_each(|(y, &n2, pl, bits, numbers)| {
@@ -790,12 +823,20 @@ impl<'m> Coder<'m> {
                     out[self.start(copies_at + 1) + 8 * p2..][..8].copy_from_slice(&pl.id.to_ne_bytes());
                 }
                 let mut lo = 0;
-                for (li, &w) in self.levels.iter().enumerate() {
+                for (li, (&w, &b)) in self.levels.iter().zip(&self.bits).enumerate() {
                     let numbers = [m[3 * li], m[3 * li + 1], m[3 * li + 2], m[3 * nl]];
-                    out[self.start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
+                    let row = w * b / 8;
+                    let put = |out: &mut [u8], at: usize| {
+                        if b == 4 {
+                            pack4(&c[lo..lo + w], &mut out[at..][..row]);
+                        } else {
+                            out[at..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
+                        }
+                    };
+                    put(out, self.start(7 + 2 * li) + p * row);
                     out[self.start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&numbers));
                     if let Some(p2) = pl.copy {
-                        out[self.start(copies_at + 3 + 2 * li) + p2 * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
+                        put(out, self.start(copies_at + 3 + 2 * li) + p2 * row);
                         out[self.start(copies_at + 4 + 2 * li) + 16 * p2..][..16].copy_from_slice(bytes_of(&numbers));
                     }
                     lo += w;

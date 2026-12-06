@@ -36,8 +36,9 @@ pub struct Model<'a> {
 /// The words of a segment of no rows with `seg`'s model, and that segment's length.
 fn empty_layout(seg: &Segment) -> (Vec<u64>, usize) {
     let levels: Vec<usize> = seg.levels.iter().map(|l| l.hi - l.lo).collect();
+    let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
     let dp = levels.iter().sum::<usize>() as u64;
-    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, 0, 0, 0);
+    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0);
     let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
     let units = seg.sketch.as_ref().map_or([0f32; 4], |s| s.units);
     (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), seg.bmax.to_bits(), 0, sk as u64);
@@ -117,7 +118,7 @@ impl<'a> Segment<'a> {
 
 /// `seg`'s model as a segment of `n` rows whose row sections are empty, its lists' offsets `off`.
 fn hollow<'a>(seg: &Segment<'a>, n: usize, sk_off: &'a [u64], off: &'a [u64]) -> Segment<'a> {
-    let level = |l: &Level<'a>| Level { lo: l.lo, hi: l.hi, codes: &[], meta: &[] };
+    let level = |l: &Level<'a>| Level { lo: l.lo, hi: l.hi, bits: l.bits, codes: &[], meta: &[] };
     Segment {
         n,
         d: seg.d,
@@ -129,7 +130,7 @@ fn hollow<'a>(seg: &Segment<'a>, n: usize, sk_off: &'a [u64], off: &'a [u64]) ->
         mean: seg.mean,
         basis: seg.basis,
         step: seg.step,
-        cent: Level { lo: seg.cent.lo, hi: seg.cent.hi, codes: seg.cent.codes, meta: seg.cent.meta },
+        cent: Level { lo: seg.cent.lo, hi: seg.cent.hi, bits: seg.cent.bits, codes: seg.cent.codes, meta: seg.cent.meta },
         off,
         ids: &[],
         copies: Copies { levels: Vec::new(), off: seg.copies.off, ids: &[], src: &[] },
@@ -211,8 +212,9 @@ impl<'a> Model<'a> {
     /// Bytes of the segment `reencoder` makes.
     pub fn segment_len(&self) -> usize {
         let levels: Vec<usize> = self.seg.levels.iter().map(|l| l.hi - l.lo).collect();
+        let bits: Vec<usize> = self.seg.levels.iter().map(|l| l.bits).collect();
         let sk = self.seg.sketch.as_ref().map_or(0, |s| s.dims);
-        layout(self.head(), &levels, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128)).1
+        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128)).1
     }
 
     fn head(&self) -> [u64; 8] {
@@ -230,9 +232,10 @@ impl<'a> Model<'a> {
             return Err(bad("the rows or the buffer do not fit the model"));
         }
         let levels: Vec<usize> = seg.levels.iter().map(|l| l.hi - l.lo).collect();
+        let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
         let nl = levels.len();
         let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
-        let (words, len) = layout(self.head(), &levels, n, 0, self.sk_off[lists] as usize * (2 * sk + 128));
+        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128));
         let start = |section: usize| words[FIXED + 2 * section] as usize;
         let out = &mut out[..len];
         let small: [&[u8]; 6] = [bytes_of(seg.mean), bytes_of(seg.basis), bytes_of(seg.step), bytes_of(seg.cent.codes), bytes_of(seg.cent.meta), bytes_of(&self.off)];
@@ -247,7 +250,7 @@ impl<'a> Model<'a> {
         let cd = seg.cd;
         let decoded = seg.cent.codes.iter().enumerate().map(|(i, &c)| c as f32 * seg.step[i % cd]).collect();
         let basis64 = seg.basis.iter().map(|&v| v as f64).collect();
-        let coder = Coder::new(words, seg.metric, seg.kappa, seg.mean, basis64, seg.step, levels, decoded, seg.cent.meta, &self.off, &self.sk_off, sk, None);
+        let coder = Coder::new(words, seg.metric, seg.kappa, seg.mean, basis64, seg.step, levels, bits, decoded, seg.cent.meta, &self.off, &self.sk_off, sk, None);
         Ok(Reencoder { coder, out, ids, list_of, present: vec![0u64; n.div_ceil(64)] })
     }
 

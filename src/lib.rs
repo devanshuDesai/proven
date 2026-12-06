@@ -26,7 +26,13 @@ pub use scan::touched;
 
 use std::io;
 
-const MAGIC: u64 = u64::from_le_bytes(*b"PROVEN04");
+/// Segments with a level of 4-bit codes: a level's header word carries its codes' bits beside its
+/// width. Readers of the format before refuse them by this word.
+const MAGIC: u64 = u64::from_le_bytes(*b"PROVEN05");
+/// Segments whose levels are all int8: the format before 4-bit levels, its header word for a level
+/// its width alone, laid out as `MAGIC`'s with every level at 8 bits. Builds with no level of 4
+/// bits still write it, byte for byte as before, so readers of that format still read them.
+const MAGIC_04: u64 = u64::from_le_bytes(*b"PROVEN04");
 /// Header words before the section table.
 const FIXED: usize = 24;
 const MAX_LEVELS: usize = 8;
@@ -97,11 +103,50 @@ pub(crate) struct Copies<'a> {
 pub(crate) struct Level<'a> {
     pub lo: usize,
     pub hi: usize,
-    pub codes: &'a [i8], // rows x (hi - lo), in list order
+    /// Bits a code: 8 (an int8 a coordinate) or 4 (two coordinates a byte, see `Level::nibble`).
+    /// The first level, and the centres, are always 8.
+    pub bits: usize,
+    pub codes: &'a [i8], // rows x `bytes()`, in list order
     /// Per row: the sum of |code|; |rotated[lo..hi] - step * code| rounded up; |rotated[hi..]|
     /// rounded up; and |row - mean|^2 / 2 rounded down (the same in every level, kept beside the
     /// rest so a row costs one cache line).
     pub meta: &'a [[f32; 4]],
+}
+
+impl Level<'_> {
+    /// Bytes of codes a row: its width for int8 codes, half of it for 4-bit ones.
+    #[inline(always)]
+    pub fn bytes(&self) -> usize {
+        (self.hi - self.lo) * self.bits / 8
+    }
+}
+
+/// How a level of 4-bit codes packs them: byte i of a row's w / 2 holds the code of coordinate i
+/// in its low four bits and that of coordinate i + w / 2 in its high four, each as code + 8 (codes
+/// run from -7 to 7; a nibble of 0, -8, is never written but is read as such). Each half of the
+/// coordinates is then the low or high nibbles of a run of bytes, in order: a kernel takes a run of
+/// bytes apart with one mask and one shift, and the query's weights need no reordering.
+pub(crate) const NIBBLE: i32 = 8;
+
+/// Packs `codes` (a level's, w of them, -8..=7) as `NIBBLE` says into `out` (w / 2 bytes).
+pub(crate) fn pack4(codes: &[i8], out: &mut [u8]) {
+    let h = codes.len() / 2;
+    assert!(codes.len() % 2 == 0 && out.len() == h && codes.iter().all(|&c| (-8..=7).contains(&c)));
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = ((codes[i] as i32 + NIBBLE) as u8) | (((codes[h + i] as i32 + NIBBLE) as u8) << 4);
+    }
+}
+
+/// The codes `pack4` packed into `packed` (w / 2 bytes), into `out` (w of them).
+#[inline(always)]
+pub(crate) fn unpack4(packed: &[i8], out: &mut [i8]) {
+    let h = packed.len();
+    assert!(out.len() == 2 * h);
+    for (i, &b) in packed.iter().enumerate() {
+        let b = b as u8;
+        out[i] = ((b & 15) as i32 - NIBBLE) as i8;
+        out[h + i] = ((b >> 4) as i32 - NIBBLE) as i8;
+    }
 }
 
 fn bad(what: &str) -> io::Error {
@@ -124,7 +169,7 @@ fn view<'a, T>(bytes: &'a [u8], table: &[u64], section: usize) -> io::Result<&'a
 /// host that stores the segment in pieces reads to name its rows without reading the rest.
 pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
     let word = |i: usize| head.get(8 * i..8 * i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(|| bad("too short"));
-    if word(0)? as u64 != MAGIC {
+    if word(0)? as u64 != MAGIC && word(0)? as u64 != MAGIC_04 {
         return Err(bad("not a segment"));
     }
     Ok((word(FIXED + 12)?, word(FIXED + 13)?))
@@ -143,7 +188,7 @@ impl<'a> Segment<'a> {
         }
         // SAFETY: at least FIXED aligned words (checked above).
         let h = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), FIXED) };
-        if h[0] != MAGIC {
+        if h[0] != MAGIC && h[0] != MAGIC_04 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a proven segment, or one from another format version"));
         }
         let (n, d, dp, lists, cd, nlevels) = (h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize, h[5] as usize, h[6] as usize);
@@ -162,14 +207,19 @@ impl<'a> Segment<'a> {
         // SAFETY: the table's words are inside the buffer (checked above) and aligned.
         let t = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>().add(FIXED), 2 * sections) };
         let (mean, basis, step) = (view::<f32>(bytes, t, 0)?, view::<f32>(bytes, t, 1)?, view::<f32>(bytes, t, 2)?);
-        let cent = Level { lo: 0, hi: cd, codes: view(bytes, t, 3)?, meta: view(bytes, t, 4)? };
+        let cent = Level { lo: 0, hi: cd, bits: 8, codes: view(bytes, t, 3)?, meta: view(bytes, t, 4)? };
         let (off, ids) = (view::<u64>(bytes, t, 5)?, view::<u64>(bytes, t, 6)?);
         let mut levels = Vec::with_capacity(nlevels);
-        let mut lo = 0;
+        let mut lo: usize = 0;
         for i in 0..nlevels {
-            let hi = lo + h[8 + i] as usize;
-            let level = Level { lo, hi, codes: view(bytes, t, 7 + 2 * i)?, meta: view(bytes, t, 8 + 2 * i)? };
-            if (hi - lo) % 16 != 0 || hi == lo || level.codes.len() != n * (hi - lo) || level.meta.len() != n {
+            // (in a segment of the earlier format the word is the width alone: 8 bits)
+            let (width, bits) = if h[0] == MAGIC_04 { (h[8 + i], 8) } else { (h[8 + i] & 0xffff_ffff, (h[8 + i] >> 32) as usize) };
+            let hi = lo.checked_add(width as usize).ok_or_else(|| bad("a level's width"))?;
+            if !(bits == 8 || (bits == 4 && i > 0 && (hi - lo) % 32 == 0)) {
+                return Err(bad("a level's codes are neither int8 nor 4-bit pairs past the first level"));
+            }
+            let level = Level { lo, hi, bits, codes: view(bytes, t, 7 + 2 * i)?, meta: view(bytes, t, 8 + 2 * i)? };
+            if (hi - lo) % 16 != 0 || hi == lo || n.checked_mul(level.bytes()) != Some(level.codes.len()) || level.meta.len() != n {
                 return Err(bad("a level's arrays do not fit the row count"));
             }
             levels.push(level);
@@ -179,13 +229,13 @@ impl<'a> Segment<'a> {
         let at = 7 + 2 * nlevels;
         let mut copies = Copies { levels: Vec::with_capacity(nlevels), off: view(bytes, t, at)?, ids: view(bytes, t, at + 1)?, src: view(bytes, t, at + 2)? };
         for (i, l) in levels.iter().enumerate() {
-            let level = Level { lo: l.lo, hi: l.hi, codes: view(bytes, t, at + 3 + 2 * i)?, meta: view(bytes, t, at + 4 + 2 * i)? };
-            if level.codes.len() != n2 * (l.hi - l.lo) || level.meta.len() != n2 {
+            let level = Level { lo: l.lo, hi: l.hi, bits: l.bits, codes: view(bytes, t, at + 3 + 2 * i)?, meta: view(bytes, t, at + 4 + 2 * i)? };
+            if n2.checked_mul(l.bytes()) != Some(level.codes.len()) || level.meta.len() != n2 {
                 return Err(bad("a level's copies do not fit their count"));
             }
             copies.levels.push(level);
         }
-        if copies.off.len() != lists + 1 || copies.ids.len() != n2 || copies.src.len() != n2 || copies.off[0] != 0 || copies.off[lists] != n2 as u64 || copies.off.windows(2).any(|w| w[0] > w[1]) || copies.src.iter().any(|&r| r as usize >= n) {
+        if lists.checked_add(1) != Some(copies.off.len()) || copies.ids.len() != n2 || copies.src.len() != n2 || copies.off[0] != 0 || copies.off[lists] != n2 as u64 || copies.off.windows(2).any(|w| w[0] > w[1]) || copies.src.iter().any(|&r| r as usize >= n) {
             return Err(bad("the copies do not fit the header"));
         }
         let (sk, at) = (h[19] as usize, at + 3 + 2 * nlevels);

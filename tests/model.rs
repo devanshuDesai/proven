@@ -73,10 +73,15 @@ struct Built {
 }
 
 fn built(n: usize, d: usize, metric: Metric, seed: u64) -> Built {
+    built_with(n, d, metric, seed, Vec::new(), Vec::new())
+}
+
+fn built_with(n: usize, d: usize, metric: Metric, seed: u64, levels: Vec<usize>, bits: Vec<usize>) -> Built {
     let rows = data(n, d, seed);
     let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 5).collect();
     let mut o = BuildOptions::default();
     o.metric = metric;
+    (o.levels, o.bits) = (levels, bits);
     let seg = aligned(&build(&rows, d, &ids, &o).unwrap());
     Built { rows, d, ids, seg, metric }
 }
@@ -253,4 +258,37 @@ fn a_model_of_another_version_is_refused() {
     words[at] += 1;
     let err = Model::from_bytes(bytes(&words)).err().expect("a later version is refused");
     assert!(err.to_string().contains("version"), "{err}");
+}
+
+/// K1 to K3 on segments with 4-bit levels (PROVEN05): the model keeps each level's bits, the
+/// re-encoding packs them as the build does, byte for byte, and it stays exact.
+#[test]
+fn k1_to_k3_with_four_bit_levels() {
+    for (n, d, metric, levels, bits) in [(30_000, 128, Metric::L2, vec![32, 32, 64], vec![8, 8, 4]), (20_000, 160, Metric::Cosine, vec![32, 64, 64], vec![8, 4, 4])] {
+        let b = built_with(n, d, metric, 3 + d as u64, levels, bits.clone());
+        assert!(&bytes(&b.seg)[..8] == b"PROVEN05", "the build kept a 4-bit level");
+        let model_words = b.model_words();
+        let model = Model::from_bytes(bytes(&model_words)).unwrap();
+        let in_order: Vec<u32> = (0..n as u32).collect();
+        let mut shuffled = in_order.clone();
+        let mut rng = Rng(5);
+        for i in (1..n).rev() {
+            shuffled.swap(i, rng.below(i + 1));
+        }
+        let len = model.segment_len();
+        for (threads, order, group) in [(1, &in_order, 4096), (4, &shuffled, 777)] {
+            let (again, _) = reencode(&b, &model, threads, order, group, false, None);
+            assert!(bytes(&again)[..len] == bytes(&b.seg)[..len], "{bits:?}, {threads} threads: the bytes differ from the build's");
+        }
+        let fresh = data(2_000, d, 77);
+        for v in fresh.chunks_exact(d) {
+            assert_eq!(b.segment().encode(v), model.encode(v), "Model::encode differs from Segment::encode");
+        }
+        let order: Vec<u32> = (0..n as u32).filter(|p| p % 29 != 3).collect();
+        let (again, present) = reencode(&b, &model, 2, &order, 5000, true, None);
+        let seg_ids = b.segment().ids().to_vec();
+        let alive: Vec<u64> = (0..n).filter(|&p| present[p / 64] >> (p % 64) & 1 == 1).map(|p| seg_ids[p]).collect();
+        let f = folded(&again, &present);
+        exact(&Segment::from_bytes(bytes(&f)).unwrap(), &b.rows, d, metric, &alive, &data(40, d, 4321)).unwrap();
+    }
 }
