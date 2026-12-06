@@ -841,12 +841,70 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
         let into = |s: usize| asked.iter().any(|&(p, _)| by_row[s].0 <= p && p < by_row[s].1);
         let levels = seg.shape().0;
         assert!(d == 64 || levels == 4, "{d} dimensions: {levels} levels, not the four asked for");
-        if levels >= 4 {
-            assert!(into(0) && into(6) && into(7), "with {levels} levels, no row was asked for ahead at the fourth, or for its id");
-        }
-        if seg.sketch_bytes() > 0 {
-            let first = by_row.len() - 2;
-            assert!(into(first) && into(first + 1), "rows have sketches, and none was asked for ahead at the first level");
+        if seg.records().is_some() {
+            // (rows with sketches keep their levels in records: the ids, the copies' ids, the records)
+            assert!(seg.sketch_bytes() > 0 && seg.first_level_past_sketches().is_empty());
+            assert!(into(0) && into(2), "rows in records, and none was asked for ahead, or its id");
+        } else {
+            if levels >= 4 {
+                assert!(into(0) && into(6) && into(7), "with {levels} levels, no row was asked for ahead at the fourth, or for its id");
+            }
+            if seg.sketch_bytes() > 0 {
+                let first = by_row.len() - 2;
+                assert!(into(first) && into(first + 1), "rows have sketches, and none was asked for ahead at the first level");
+            }
         }
     }
 }
+
+/// Rows kept in records (a row's levels together) and in sections (a level's rows together) give
+/// the same answers, bit for bit, at every setting: exact, some lists, a share below 1, a filter,
+/// rows added since the build, and once folded. A fold, and a segment made again from its model,
+/// keep records. The records' bytes are the sections' bytes, moved.
+#[test]
+fn records_and_sections_give_the_same_answers() {
+    for (d, levels, four) in [(64, vec![], false), (256, vec![64; 4], false), (256, vec![64, 64, 128], true)] {
+        let (n, built) = (6000, 4500);
+        let rows = data(n, d, 57, 1.0);
+        let ids: Vec<u64> = (0..n as u64).map(|i| 3 * i + 1).collect();
+        let segs: Vec<Vec<u64>> = [true, false].iter().map(|&records| {
+            let mut o = BuildOptions::default();
+            (o.levels, o.four_bit_tail, o.records, o.metric) = (levels.clone(), four, records, Metric::Cosine);
+            aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap())
+        }).collect();
+        let (a, b) = (segment(&segs[0]), segment(&segs[1]));
+        assert!(a.sketch_bytes() > 0, "the default sketches at {d} dimensions");
+        assert!(a.records().is_some() && b.records().is_none(), "records as asked");
+        let rec = a.records().unwrap().len() / built;
+        assert!(rec * built == a.records().unwrap().len() && rec % 16 == 0 && rec >= 16 * a.shape().0 + a.shape().1 / 2, "a record a row ({rec} bytes)");
+        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| a.encode(v).unwrap()).collect();
+        let extra = proven::Extra::new(&a, n - built, |i| added(&encoded[i], ids[built + i]));
+        let also = [(&extra, None)];
+        let filter: Vec<u64> = (0..built.div_ceil(64)).map(|i| 0x5555_5555_5555_5555u64.rotate_left(i as u32)).collect();
+        let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let mut scratch = Scratch::default();
+        for q in rows.chunks_exact(d).step_by(173) {
+            for (probes, tail) in [(0, 1.0), (2, 1.0), (a.lists() / 4, 1.0), (2, 0.5), (a.lists() / 4, 0.35)] {
+                for f in [None, Some(&filter[..])] {
+                    let x = key(a.search_also(q, 10, probes, Tolerance::default(), f, tail, &also, &mut scratch));
+                    let y = key(b.search_also(q, 10, probes, Tolerance::default(), f, tail, &also, &mut scratch));
+                    assert_eq!(x, y, "records and sections differ at {probes} lists, share {tail}, filter {} ({d} dimensions)", f.is_some());
+                }
+            }
+        }
+        // folded, each with the added rows: both into records, the same bytes
+        let fold = |s: &Segment| {
+            let extra = proven::Extra::new(s, n - built, |i| added(&encoded[i], ids[built + i]));
+            let f = s.fold(None, &[(&extra, None)]);
+            let mut bytes = vec![0u8; f.len()];
+            f.write(&mut bytes);
+            bytes
+        };
+        let (fa, fb) = (fold(&a), fold(&b));
+        assert!(fa == fb, "a fold of records and one of sections differ ({d} dimensions)");
+        let folded = aligned(&fa);
+        let f = segment(&folded);
+        assert!(f.records().is_some() && f.rows() == n);
+    }
+}
+

@@ -110,9 +110,8 @@ fn touch<T>(_bytes: &[T]) {
 fn touch_row(_l: &Level, _r: usize) {
     #[cfg(feature = "pages")]
     {
-        let w = _l.bytes();
-        touch(&_l.codes[_r * w..][..w]);
-        touch(&_l.meta[_r.._r + 1]);
+        touch(_l.row(_r));
+        touch(std::slice::from_ref(_l.num(_r)));
     }
 }
 
@@ -348,7 +347,7 @@ impl Extra {
     }
 
     fn levels<'a>(&'a self, seg: &Segment) -> Vec<Level<'a>> {
-        seg.levels.iter().zip(&self.codes).zip(&self.meta).map(|((l, codes), meta)| Level { lo: l.lo, hi: l.hi, bits: l.bits, codes, meta }).collect()
+        seg.levels.iter().zip(&self.codes).zip(&self.meta).map(|((l, codes), meta)| Level::dense(l.lo, l.hi, l.bits, codes, meta)).collect()
     }
 }
 
@@ -784,8 +783,7 @@ fn dot_row4(codes: &[i8], w: &[i8], bias: i32) -> i32 {
 /// the level's bits.
 #[inline(always)]
 fn level_dots(l: &Level, q: &QLevel, r: usize) -> (i32, i32) {
-    let b = l.bytes();
-    let codes = &l.codes[r * b..][..b];
+    let codes = l.row(r);
     if l.bits == 4 {
         (dot_row4(codes, &q.w, q.bias), if q.fine.is_empty() { 0 } else { dot_row4(codes, &q.fine, q.fine_bias) })
     } else {
@@ -805,8 +803,7 @@ fn level_sums(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_
     }
     let mut unpacked = Vec::new();
     for (l, o) in levels.iter().zip(out.iter_mut()) {
-        let (width, b) = (l.hi - l.lo, l.bytes());
-        let codes = &l.codes[r * b..][..b];
+        let (width, codes) = (l.hi - l.lo, l.row(r));
         *o = if l.bits == 4 {
             unpacked.resize(width, 0);
             unpack4(codes, &mut unpacked);
@@ -903,8 +900,7 @@ fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
 #[inline(always)]
 fn first_of(l: &Level, q: &QLevel, r: usize, rest: f32) -> (f32, f32) {
     debug_assert!(l.bits == 8, "the first level is int8");
-    let (w, [l1, err, rho, half]) = (l.hi - l.lo, l.meta[r]);
-    let codes = &l.codes[r * w..][..w];
+    let ([l1, err, rho, half], codes) = (*l.num(r), l.row(r));
     let known = q.scale * dot(codes, &q.w) as f32;
     let known = if q.fine.is_empty() { known } else { fma(known, q.fine_scale, dot(codes, &q.fine) as f32) };
     let known = fma(fma(known, q.half, l1), q.norm, err);
@@ -944,7 +940,7 @@ fn first_rows(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize
 /// are done as its last four, the ones already reported left out.
 #[inline(always)]
 fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P);
+    assert!(q.w.len() == 16 * P && l.bytes() == 16 * P);
     #[cfg(target_arch = "x86_64")]
     if x86::first_level::<P>(x86::isa(), l, runs, q, cut, keep) {
         return;
@@ -957,12 +953,13 @@ fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, c
         (w, vdupq_n_f32(q.scale), vdupq_n_f32(q.half), vdupq_n_f32(q.norm), vdupq_n_f32(q.rest), vdupq_n_f32(cut))
     };
     for run in runs {
-        assert!(run.start <= run.end && run.end <= l.meta.len());
+        assert!(run.start <= run.end && run.end <= l.n);
 
         #[allow(unused_mut)]
         let mut r = run.start; // rows below r are done
         #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-        while r < run.end && run.len() >= 4 && q.fine.is_empty() {
+        // (four rows side by side: rows in records go one at a time below)
+        while r < run.end && run.len() >= 4 && q.fine.is_empty() && l.dense_rows() {
             let g = r.min(run.end - 4); // the four rows g..g + 4 are in the run
             // SAFETY: rows g..g + 4 exist: 16 P bytes of codes and four floats each.
             unsafe {
@@ -1025,7 +1022,7 @@ fn next_level_with(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize,
 /// with the weights and with the fine weights (not read if the level has none).
 #[inline(always)]
 fn grow(l: &Level, q: &QLevel, r: usize, known: f32, dot: i32, fine: i32) -> (f32, f32) {
-    let [l1, err, rho, half] = l.meta[r];
+    let [l1, err, rho, half] = *l.num(r);
     let known = fma(known, q.scale, dot as f32);
     let known = if q.fine.is_empty() { known } else { fma(known, q.fine_scale, fine as f32) };
     let known = fma(fma(known, q.half, l1), q.norm, err);
@@ -1036,15 +1033,15 @@ fn grow(l: &Level, q: &QLevel, r: usize, known: f32, dot: i32, fine: i32) -> (f3
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
     use std::arch::aarch64::*;
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P);
+    assert!(q.w.len() == 16 * P && l.bytes() == 16 * P);
     // SAFETY: the weights hold 16 P bytes.
     let w: [int8x16_t; P] = std::array::from_fn(|p| unsafe { vld1q_s8(q.w.as_ptr().add(16 * p)) });
     next_level_with(l, q, cut, alive, |r| {
-        assert!(r < l.meta.len());
+        assert!(r < l.n);
         // (one dot product: `next_level` sends a level with fine weights elsewhere)
         // SAFETY: the codes hold 16 P bytes for each of the level's rows, and r is one of them.
         unsafe {
-            let row = l.codes.as_ptr().add(r * 16 * P);
+            let row = l.codes.as_ptr().add(r * l.stride);
             let (mut s0, mut s1) = (vdupq_n_s32(0), vdupq_n_s32(0));
             for p in (0..P).step_by(2) {
                 s0 = vdotq_s32(s0, vld1q_s8(row.add(16 * p)), w[p]);
@@ -1095,7 +1092,7 @@ fn next_level_leaning(l: &Level, q: &QLevel, most: f32, rest_of: impl Fn(usize) 
     q.rest = most;
     next_level(l, &q, cut, alive);
     alive.retain_mut(|a| {
-        let [_, _, rho, half] = l.meta[a.1];
+        let [_, _, rho, half] = *l.num(a.1);
         a.0 = fma(a.2, rest_of(a.1), rho) - half;
         a.0 >= cut
     });
@@ -1132,9 +1129,8 @@ fn along_centre(codes: &[i8], w: &[f32], s2: &[f32]) -> (f32, f32) {
 /// Hands `advise` (`Scratch::advise`) a level's row, its codes and its numbers: what the search
 /// reads of the row next.
 fn advise_row(l: &Level, r: usize, advise: fn(&[u8])) {
-    let w = l.bytes();
-    advise(crate::build::bytes_of(&l.codes[r * w..(r + 1) * w]));
-    advise(crate::build::bytes_of(&l.meta[r..r + 1]));
+    advise(crate::build::bytes_of(l.row(r)));
+    advise(crate::build::bytes_of(std::slice::from_ref(l.num(r))));
 }
 
 /// Asks for the cache lines of a level's row before they are needed.
@@ -1144,7 +1140,7 @@ fn prefetch(l: &Level, r: usize) {
     // SAFETY: prfm only hints; the addresses are inside the level's arrays.
     unsafe {
         let w = l.bytes();
-        let (c, m) = (l.codes.as_ptr().add(r * w), l.meta.as_ptr().add(r));
+        let (c, m) = (l.row(r).as_ptr(), l.num(r) as *const [f32; 4]);
         let mut o = 0;
         while o < w {
             std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) c.add(o), options(nostack, preserves_flags, readonly));
@@ -1155,7 +1151,7 @@ fn prefetch(l: &Level, r: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         let w = l.bytes();
-        let (c, m) = (l.codes[r * w..][..w].as_ptr(), &l.meta[r]);
+        let (c, m) = (l.row(r).as_ptr(), l.num(r));
         (0..w).step_by(64).for_each(|o| x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(c.wrapping_add(o).cast()));
         x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>((m as *const [f32; 4]).cast());
     }
@@ -1169,9 +1165,17 @@ fn prefetch(l: &Level, r: usize) {
 /// for it to catch on.)
 #[inline(always)]
 fn prefetch_rows(l: &Level, rows: Range<usize>) {
-    let w = l.bytes();
-    prefetch_span(&l.codes[rows.start * w..rows.end * w]);
-    prefetch_span(&l.meta[rows]);
+    if l.dense_rows() {
+        let w = l.bytes();
+        prefetch_span(&l.codes[rows.start * w..rows.end * w]);
+        prefetch_span(&l.meta[rows]);
+    } else {
+        // (rows in records: each row's numbers and codes of this level, not the whole records)
+        rows.for_each(|r| {
+            prefetch_span(l.row(r));
+            prefetch_span(std::slice::from_ref(l.num(r)));
+        });
+    }
 }
 
 /// Asks for what a slice holds, a cache line at a time, into the second-level cache.
@@ -1692,14 +1696,14 @@ impl Segment<'_> {
             let mut sums = [0f32; crate::MAX_LEVELS];
             level_sums(levels, r, &weights32, &mut sums);
             for ((l, q), sum) in levels.iter().zip(&ql).zip(sums) {
-                let err = l.meta[r][1] as f64;
+                let err = l.num(r)[1] as f64;
                 est += sum as f64;
                 // the code's error, and the f32 sum's: a share of sum |c w| <= |A_level| |decoded| <= |A_level| (bmax + err)
                 slack += q.norm as f64 * (err + q.precise * (bmax + err));
             }
             // what no level codes: at most |a_out| times the last level's rho, which is |b_out|
-            slack += out2.sqrt() * levels[levels.len() - 1].meta[r][2] as f64;
-            let half = levels[0].meta[r][3];
+            slack += out2.sqrt() * levels[levels.len() - 1].num(r)[2] as f64;
+            let half = levels[0].num(r)[3];
             // (`half` was rounded down from the nearest f32, so two steps up is above the true value.)
             (
                 ((an2 + 2.0 * half as f64 - 2.0 * (est + slack)) * (1.0 - tol.relative) - tol.absolute).max(0.0),
@@ -1714,7 +1718,7 @@ impl Segment<'_> {
         // of it (two deviations are all of it on 6,000 rows of 16 dimensions and rank 3, where the
         // hedge alone left 14% of the neighbours out at any number of lists).
         let spread = |levels: &[Level], r: usize, lower: f64, upper: f64| -> f64 {
-            let var: f64 = levels.iter().zip(&noise).map(|(l, f)| f * (l.meta[r][1] as f64).powi(2)).sum();
+            let var: f64 = levels.iter().zip(&noise).map(|(l, f)| f * (l.num(r)[1] as f64).powi(2)).sum();
             let half = (upper - lower) / 4.0; // the bounds' half-width on <A, B>
             if half > 0.0 { hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { hedge }
         };
@@ -1959,10 +1963,11 @@ impl Segment<'_> {
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
                         if let Some(advise) = mapped_advice.filter(|_| s == 0 && self.sketch.is_some()) {
                             // (the first level, read row by row where rows have sketches: these lists whole)
-                            let w = first.bytes();
-                            for rows in runs.iter() {
-                                advise(crate::build::bytes_of(&first.codes[rows.start * w..rows.end * w]));
-                                advise(crate::build::bytes_of(&first.meta[rows.clone()]));
+                            for rows in runs.iter().filter(|rows| !rows.is_empty()) {
+                                // (rows in records: the records whole, which hold the first level)
+                                let last = rows.end - 1;
+                                advise(crate::build::bytes_of(&first.codes[rows.start * first.stride..last * first.stride + first.bytes()]));
+                                advise(crate::build::bytes_of(&first.meta[rows.start * first.mstride..=last * first.mstride]));
                             }
                         }
                         let mut keep = |r: usize, ub: f32, known: f32| {
@@ -2059,7 +2064,7 @@ impl Segment<'_> {
                     let (l, deeper) = (&levels[from], &levels[from + 1]);
                     for &(_, r, known) in alive.iter().filter(|a| a.0 >= cut) {
                         let q = &(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] })[from];
-                        let [l1, err, rho, half] = l.meta[r];
+                        let [l1, err, rho, half] = *l.num(r);
                         let (dot, fine) = level_dots(l, q, r);
                         let known = known
                             + if q.fine.is_empty() {
@@ -2086,7 +2091,7 @@ impl Segment<'_> {
                     }
                     for (l, q) in levels.iter().zip(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] }).skip(from) {
                         touch_row(l, r);
-                        let [l1, err, rho, half] = l.meta[r];
+                        let [l1, err, rho, half] = *l.num(r);
                         let (dot, fine) = level_dots(l, q, r);
                         known += if q.fine.is_empty() {
                             q.scale * dot as f32 + q.half * l1 + q.norm * err
@@ -2334,6 +2339,28 @@ mod tests {
         (codes, meta)
     }
 
+    /// A level's rows moved into records `pad` bytes longer than they need (the numbers first, then
+    /// the codes, as `MAGIC_06` keeps them): the records as fours of floats, and their stride.
+    fn in_records(codes: &[i8], meta: &[[f32; 4]], b: usize, pad: usize) -> (Vec<[f32; 4]>, usize) {
+        let (n, rec) = (meta.len(), (16 + b + pad).next_multiple_of(16));
+        let mut buf = vec![[0f32; 4]; n * rec / 16];
+        for (r, m) in meta.iter().enumerate() {
+            buf[r * rec / 16] = *m;
+            // SAFETY: the records' floats viewed as their bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 16) };
+            bytes[r * rec + 16..][..b].copy_from_slice(crate::build::bytes_of(&codes[r * b..][..b]));
+        }
+        (buf, rec)
+    }
+
+    /// The level whose rows `in_records` moved.
+    fn records_level(buf: &[[f32; 4]], hi: usize, bits: usize, n: usize, rec: usize) -> Level<'_> {
+        let b = hi * bits / 8;
+        // SAFETY: the records' floats viewed as bytes.
+        let bytes: &[i8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<i8>(), buf.len() * 16) };
+        Level { lo: 0, hi, bits, codes: &bytes[16..][..(n - 1) * rec + b], meta: &buf[..(n - 1) * rec / 16 + 1], n, stride: rec, mstride: rec / 16 }
+    }
+
     /// A level's query: one set of weights, or two (`fine`, on a grid a few hundred times finer).
     fn query_level(next: &mut impl FnMut() -> u64, w: usize, two: bool) -> QLevel {
         let scale = 1e-4 + unit(next) * 1e-3;
@@ -2366,7 +2393,7 @@ mod tests {
         let mut next = rng(seed);
         let n = LENGTHS.iter().map(|l| l + 2).sum::<usize>();
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
+        let l = Level::dense(0, 16 * P, 8, &codes, &meta);
         let q = query_level(&mut next, 16 * P, two);
         let mut runs = Vec::new();
         LENGTHS.iter().fold(1, |at, &len| {
@@ -2393,6 +2420,18 @@ mod tests {
             assert!(x86::first_level::<P>(isa, &l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
             assert_eq!(want, got, "P = {P}, {isa:?}, two terms: {two}");
         }
+        // the same rows in records
+        let (buf, rec) = in_records(&codes, &meta, 16 * P, 48);
+        let s = records_level(&buf, 16 * P, 8, n, rec);
+        got.clear();
+        first_level_c::<P>(&s, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+        assert_eq!(want, got, "P = {P}, two terms: {two}, in records");
+        #[cfg(target_arch = "x86_64")]
+        for isa in kernels() {
+            got.clear();
+            assert!(x86::first_level::<P>(isa, &s, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+            assert_eq!(want, got, "P = {P}, {isa:?}, two terms: {two}, in records");
+        }
     }
 
     /// Each kernel for rows taken here and there gives exactly what `first_of` gives, row by row.
@@ -2400,7 +2439,7 @@ mod tests {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
+        let l = Level::dense(0, 16 * P, 8, &codes, &meta);
         let q = query_level(&mut next, 16 * P, two);
         for len in LENGTHS {
             let rows: Vec<usize> = (0..len).map(|_| (next() % n as u64) as usize).collect();
@@ -2414,6 +2453,18 @@ mod tests {
                 assert!(x86::first_rows::<P>(isa, &l, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
                 assert_eq!(want, got, "P = {P}, {len} rows, {isa:?}, two terms: {two}");
             }
+            // the same rows in records
+            let (buf, rec) = in_records(&codes, &meta, 16 * P, 16);
+            let s = records_level(&buf, 16 * P, 8, n, rec);
+            got.clear();
+            first_rows(&s, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+            assert_eq!(want, got, "P = {P}, {len} rows, two terms: {two}, in records");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                got.clear();
+                assert!(x86::first_rows::<P>(isa, &s, &rows, &q, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+                assert_eq!(want, got, "P = {P}, {len} rows, {isa:?}, two terms: {two}, in records");
+            }
         }
     }
 
@@ -2422,7 +2473,7 @@ mod tests {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
+        let l = Level::dense(0, 16 * P, 8, &codes, &meta);
         let q = query_level(&mut next, 16 * P, two);
         for len in LENGTHS {
             let alive: Vec<(f32, usize, f32)> = (0..len).map(|_| (0.0, (next() % n as u64) as usize, unit(&mut next) * 4.0 - 2.0)).collect();
@@ -2442,6 +2493,18 @@ mod tests {
                 assert!(x86::next_level::<P>(isa, &l, &q, cut, &mut got));
                 assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}");
             }
+            // the same rows in records
+            let (buf, rec) = in_records(&codes, &meta, l.bytes(), 32);
+            let s = records_level(&buf, 16 * P, l.bits, n, rec);
+            let mut got = alive.clone();
+            next_level(&s, &q, cut, &mut got);
+            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, two terms: {two}, in records");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                let mut got = alive.clone();
+                assert!(x86::next_level::<P>(isa, &s, &q, cut, &mut got));
+                assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}, in records");
+            }
         }
     }
 
@@ -2451,7 +2514,7 @@ mod tests {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
+        let l = Level::dense(0, 16 * P, 8, &codes, &meta);
         let q = query_level(&mut next, 16 * P, two);
         // (a third of the rows' lists lean, each by its own amount)
         let rests: Vec<f32> = (0..n).map(|_| if next() % 3 == 0 { q.rest + unit(&mut next) } else { q.rest }).collect();
@@ -2482,7 +2545,7 @@ mod tests {
         let mut next = rng(seed);
         for len in LENGTHS {
             let (codes, meta) = rows_of(&mut next, len, 16 * P);
-            let cent = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
+            let cent = Level::dense(0, 16 * P, 8, &codes, &meta);
             let (w, scale): (Vec<i8>, f32) = ((0..16 * P).map(|_| weight(&mut next)).collect(), unit(&mut next) * 1e-2);
             let want: Vec<u32> = (0..len).map(|i| (scale * dot(&codes[i * 16 * P..][..16 * P], &w) as f32 - meta[i][3]).to_bits()).collect();
             let mut out = vec![0f32; len];
@@ -2543,7 +2606,7 @@ mod tests {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows4_of(&mut next, n, P);
-        let l = Level { lo: 0, hi: 16 * P, bits: 4, codes: &codes, meta: &meta };
+        let l = Level::dense(0, 16 * P, 4, &codes, &meta);
         let q = QLevel { bias: 0, fine_bias: 0, ..query_level(&mut next, 16 * P, two) };
         let q = QLevel { bias: nibble_bias(&q.w), fine_bias: nibble_bias(&q.fine), ..q };
         let mut unpacked = vec![0i8; n * 16 * P];
@@ -2570,6 +2633,18 @@ mod tests {
                 let mut got = alive.clone();
                 assert!(x86::next_level::<P>(isa, &l, &q, cut, &mut got));
                 assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}");
+            }
+            // the same rows in records
+            let (buf, rec) = in_records(&codes, &meta, l.bytes(), 32);
+            let s = records_level(&buf, 16 * P, l.bits, n, rec);
+            let mut got = alive.clone();
+            next_level(&s, &q, cut, &mut got);
+            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, two terms: {two}, in records");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                let mut got = alive.clone();
+                assert!(x86::next_level::<P>(isa, &s, &q, cut, &mut got));
+                assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}, in records");
             }
         }
     }
@@ -2647,11 +2722,11 @@ mod tests {
                     (lo - w, lo, (0..n * w).map(|_| code(&mut next)).collect(), vec![[0f32; 4]; n])
                 })
                 .collect();
-            let levels: Vec<Level> = parts.iter().map(|(lo, hi, codes, meta)| Level { lo: *lo, hi: *hi, bits: 8, codes, meta }).collect();
+            let levels: Vec<Level> = parts.iter().map(|(lo, hi, codes, meta)| Level::dense(*lo, *hi, 8, codes, meta)).collect();
             for _ in 0..20 {
                 let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
                 for r in 0..n {
-                    let want: Vec<u32> = levels.iter().map(|l| dot_codes(&l.codes[r * (l.hi - l.lo)..][..l.hi - l.lo], &weights[l.lo..l.hi]).to_bits()).collect();
+                    let want: Vec<u32> = levels.iter().map(|l| dot_codes(l.row(r), &weights[l.lo..l.hi]).to_bits()).collect();
                     let mut got = [f32::NAN; crate::MAX_LEVELS];
                     level_sums(&levels, r, &weights, &mut got);
                     assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {widths:?}");
@@ -2683,7 +2758,29 @@ mod tests {
                     (lo - w, lo, bits, codes, stored, vec![[0f32; 4]; n])
                 })
                 .collect();
-            let levels: Vec<Level> = parts.iter().map(|(lo, hi, bits, _, stored, meta)| Level { lo: *lo, hi: *hi, bits: *bits, codes: stored, meta }).collect();
+            let levels: Vec<Level> = parts.iter().map(|(lo, hi, bits, _, stored, meta)| Level::dense(*lo, *hi, *bits, stored, meta)).collect();
+            // the same rows in records: each row's numbers for every level, then its codes
+            let rec = crate::record_bytes(levels.iter().map(|l| l.bytes()));
+            let mut buf = vec![[0f32; 4]; n * rec / 16];
+            {
+                // SAFETY: the records' floats viewed as their bytes.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 16) };
+                for r in 0..n {
+                    let mut at = r * rec + 16 * levels.len();
+                    for l in &levels {
+                        bytes[at..][..l.bytes()].copy_from_slice(crate::build::bytes_of(l.row(r)));
+                        at += l.bytes();
+                    }
+                }
+            }
+            // SAFETY: as above.
+            let all: &[i8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<i8>(), buf.len() * 16) };
+            let mut code_at = 16 * levels.len();
+            let in_records: Vec<Level> = levels.iter().enumerate().map(|(i, l)| {
+                let codes = &all[code_at..][..(n - 1) * rec + l.bytes()];
+                code_at += l.bytes();
+                Level { lo: l.lo, hi: l.hi, bits: l.bits, codes, meta: &buf[i..][..(n - 1) * rec / 16 + 1], n, stride: rec, mstride: rec / 16 }
+            }).collect();
             for _ in 0..20 {
                 let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
                 for r in 0..n {
@@ -2696,7 +2793,11 @@ mod tests {
                         let mut got = [f32::NAN; crate::MAX_LEVELS];
                         assert!(x86::level_sums(isa, &levels, r, &weights, &mut got));
                         assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {shape:?}, {isa:?}");
+                        assert!(x86::level_sums(isa, &in_records, r, &weights, &mut got));
+                        assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {shape:?}, {isa:?}, in records");
                     }
+                    level_sums(&in_records, r, &weights, &mut got);
+                    assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {shape:?}, in records");
                 }
             }
         }

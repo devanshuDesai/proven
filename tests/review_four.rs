@@ -396,7 +396,7 @@ fn fuzz_case(seed: u64, dig: &mut u64, all8: bool) -> Result<String, String> {
     let words = aligned(&bytes);
     let seg = Segment::from_bytes(as_bytes(&words)).map_err(|e| format!("{what}: the build does not open: {e}"))?;
     let four = bits.contains(&4);
-    let magic = if four { *b"PROVEN05" } else { *b"PROVEN04" };
+    let magic = if seg.sketch_bytes() > 0 && o.records { *b"PROVEN06" } else if four { *b"PROVEN05" } else { *b"PROVEN04" };
     if words[0] != u64::from_le_bytes(magic) {
         return Err(format!("{what}: magic {:x}", words[0]));
     }
@@ -1036,11 +1036,17 @@ fn nibbles_of_minus_eight_are_read_without_a_panic() {
     let n = seg.rows();
     let nl = words[6] as usize;
     let mut bad = words.clone();
+    // (rows in records, PROVEN06: a row's codes of a level every record; else a section a level)
+    let records = words[0] == u64::from_le_bytes(*b"PROVEN06");
+    let rec: usize = (0..nl).map(|i| 16 + ((words[8 + i] & 0xffff_ffff) * (words[8 + i] >> 32) / 8) as usize).sum();
     for i in 1..nl {
         let (at, len) = (words[24 + 2 * (7 + 2 * i)] as usize, words[24 + 2 * (7 + 2 * i) + 1] as usize);
-        assert_eq!(len, n * 16, "a 4-bit level of 32 coordinates keeps 16 bytes a row");
-        let b: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(bad.as_mut_ptr().cast::<u8>().add(at), len) };
-        b.iter_mut().enumerate().for_each(|(j, x)| *x = if j % 3 == 0 { 0 } else { 0xf0 });
+        assert_eq!(len, if records { n } else { n * 16 }, "a 4-bit level of 32 coordinates keeps 16 bytes a row");
+        for r in 0..n {
+            let row_at = if records { at + r * rec } else { at + 16 * r };
+            let b: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(bad.as_mut_ptr().cast::<u8>().add(row_at), 16) };
+            b.iter_mut().enumerate().for_each(|(j, x)| *x = if (16 * r + j) % 3 == 0 { 0 } else { 0xf0 });
+        }
     }
     let seg = segment(&bad);
     search_survives(&seg, d).unwrap();
@@ -1116,7 +1122,8 @@ fn the_candidate_default_layout_is_exact() {
         let o = options(metric, &[128, 192, 192], &[8, 8, 4]);
         let built = 3500;
         let words = aligned(&build(&rows[..built * d], d, &(0..built as u64).collect::<Vec<_>>(), &o).unwrap());
-        assert_eq!(words[0], u64::from_le_bytes(*b"PROVEN05"));
+        // (rows with sketches: in records)
+        assert_eq!(words[0], u64::from_le_bytes(*b"PROVEN06"));
         let seg = segment(&words);
         let qs = queries_of(&mut rng, &rows[..built * d], d, 0, 12);
         let mut dig = 0;

@@ -33,6 +33,11 @@ const MAGIC: u64 = u64::from_le_bytes(*b"PROVEN05");
 /// its width alone, laid out as `MAGIC`'s with every level at 8 bits. Builds with no level of 4
 /// bits still write it, byte for byte as before, so readers of that format still read them.
 const MAGIC_04: u64 = u64::from_le_bytes(*b"PROVEN04");
+/// Segments whose rows lie in records: each row's numbers for every level, then its codes for
+/// every level, side by side (see `layout`), where the other formats keep a section a level. A
+/// search reads the levels of a row past its sketch from one page, not a page a level. Level words
+/// are `MAGIC`'s. Builds with sketches write it.
+const MAGIC_06: u64 = u64::from_le_bytes(*b"PROVEN06");
 /// Header words before the section table.
 const FIXED: usize = 24;
 const MAX_LEVELS: usize = 8;
@@ -106,18 +111,49 @@ pub(crate) struct Level<'a> {
     /// Bits a code: 8 (an int8 a coordinate) or 4 (two coordinates a byte, see `Level::nibble`).
     /// The first level, and the centres, are always 8.
     pub bits: usize,
-    pub codes: &'a [i8], // rows x `bytes()`, in list order
+    /// Row r's codes are `codes[r * stride..][..bytes()]`, in list order.
+    pub codes: &'a [i8],
     /// Per row: the sum of |code|; |rotated[lo..hi] - step * code| rounded up; |rotated[hi..]|
     /// rounded up; and |row - mean|^2 / 2 rounded down (the same in every level, kept beside the
-    /// rest so a row costs one cache line).
+    /// rest so a row costs one cache line). Row r's are `meta[r * mstride]`.
     pub meta: &'a [[f32; 4]],
+    /// Rows.
+    pub n: usize,
+    /// Bytes from a row's codes to the next row's: `bytes()` where the level's codes lie in a
+    /// section of their own, a row's record where a row's levels lie together (`MAGIC_06`).
+    pub stride: usize,
+    /// The same for the numbers, in fours of floats: 1, or a record's sixteenths.
+    pub mstride: usize,
 }
 
-impl Level<'_> {
+impl<'a> Level<'a> {
+    /// A level whose codes and numbers lie in sections of their own, row after row.
+    pub(crate) fn dense(lo: usize, hi: usize, bits: usize, codes: &'a [i8], meta: &'a [[f32; 4]]) -> Level<'a> {
+        Level { lo, hi, bits, codes, meta, n: meta.len(), stride: (hi - lo) * bits / 8, mstride: 1 }
+    }
+
     /// Bytes of codes a row: its width for int8 codes, half of it for 4-bit ones.
     #[inline(always)]
     pub fn bytes(&self) -> usize {
         (self.hi - self.lo) * self.bits / 8
+    }
+
+    /// Row r's codes.
+    #[inline(always)]
+    pub fn row(&self, r: usize) -> &'a [i8] {
+        &self.codes[r * self.stride..][..self.bytes()]
+    }
+
+    /// Row r's numbers.
+    #[inline(always)]
+    pub fn num(&self, r: usize) -> &'a [f32; 4] {
+        &self.meta[r * self.mstride]
+    }
+
+    /// Whether row after row lie side by side (no record between them).
+    #[inline(always)]
+    pub fn dense_rows(&self) -> bool {
+        self.stride == self.bytes() && self.mstride == 1
     }
 }
 
@@ -149,6 +185,12 @@ pub(crate) fn unpack4(packed: &[i8], out: &mut [i8]) {
     }
 }
 
+/// Bytes of a row's record (`MAGIC_06`) whose levels keep `code_bytes` bytes of codes each: four
+/// floats of numbers a level, then the codes, rounded up to 16 bytes.
+pub(crate) fn record_bytes(code_bytes: impl Iterator<Item = usize>) -> usize {
+    code_bytes.map(|w| 16 + w).sum::<usize>().next_multiple_of(16)
+}
+
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("proven segment: {what}"))
 }
@@ -165,11 +207,28 @@ fn view<'a, T>(bytes: &'a [u8], table: &[u64], section: usize) -> io::Result<&'a
     Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(off).cast::<T>(), len) })
 }
 
+/// A strided view of a level's codes or numbers in records: `n` rows (the section's count), row r's
+/// `each` elements of T at the section's offset plus `r * stride` bytes. Checked for bounds and
+/// alignment.
+fn strided<'a, T>(bytes: &'a [u8], table: &[u64], section: usize, stride: usize, each: usize) -> io::Result<&'a [T]> {
+    let (off, n) = (table[2 * section] as usize, table[2 * section + 1] as usize);
+    if stride % size_of::<T>() != 0 || each * size_of::<T>() > stride {
+        return Err(bad("a record's stride"));
+    }
+    let len = if n == 0 { 0 } else { (n - 1).checked_mul(stride / size_of::<T>()).and_then(|x| x.checked_add(each)).ok_or_else(|| bad("section length"))? };
+    let end = len.checked_mul(size_of::<T>()).and_then(|x| x.checked_add(off)).ok_or_else(|| bad("section offset"))?;
+    if end > bytes.len() || (bytes.as_ptr() as usize + off) % align_of::<T>() != 0 {
+        return Err(bad("records out of bounds or misaligned"));
+    }
+    // SAFETY: in bounds and aligned (checked above); T is plain data valid for any bit pattern.
+    Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(off).cast::<T>(), len) })
+}
+
 /// Where a segment's ids lie, (byte offset, count), from its first `HEAD_BYTES` bytes alone: what a
 /// host that stores the segment in pieces reads to name its rows without reading the rest.
 pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
     let word = |i: usize| head.get(8 * i..8 * i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(|| bad("too short"));
-    if word(0)? as u64 != MAGIC && word(0)? as u64 != MAGIC_04 {
+    if ![MAGIC, MAGIC_04, MAGIC_06].contains(&(word(0)? as u64)) {
         return Err(bad("not a segment"));
     }
     Ok((word(FIXED + 12)?, word(FIXED + 13)?))
@@ -188,7 +247,7 @@ impl<'a> Segment<'a> {
         }
         // SAFETY: at least FIXED aligned words (checked above).
         let h = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), FIXED) };
-        if h[0] != MAGIC && h[0] != MAGIC_04 {
+        if ![MAGIC, MAGIC_04, MAGIC_06].contains(&h[0]) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a proven segment, or one from another format version"));
         }
         let (n, d, dp, lists, cd, nlevels) = (h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize, h[5] as usize, h[6] as usize);
@@ -207,29 +266,52 @@ impl<'a> Segment<'a> {
         // SAFETY: the table's words are inside the buffer (checked above) and aligned.
         let t = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>().add(FIXED), 2 * sections) };
         let (mean, basis, step) = (view::<f32>(bytes, t, 0)?, view::<f32>(bytes, t, 1)?, view::<f32>(bytes, t, 2)?);
-        let cent = Level { lo: 0, hi: cd, bits: 8, codes: view(bytes, t, 3)?, meta: view(bytes, t, 4)? };
+        let cent = Level::dense(0, cd, 8, view(bytes, t, 3)?, view(bytes, t, 4)?);
         let (off, ids) = (view::<u64>(bytes, t, 5)?, view::<u64>(bytes, t, 6)?);
         let mut levels = Vec::with_capacity(nlevels);
         let mut lo: usize = 0;
+        let mut shape = Vec::with_capacity(nlevels);
         for i in 0..nlevels {
             // (in a segment of the earlier format the word is the width alone: 8 bits)
             let (width, bits) = if h[0] == MAGIC_04 { (h[8 + i], 8) } else { (h[8 + i] & 0xffff_ffff, (h[8 + i] >> 32) as usize) };
             let hi = lo.checked_add(width as usize).ok_or_else(|| bad("a level's width"))?;
-            if !(bits == 8 || (bits == 4 && i > 0 && (hi - lo) % 32 == 0)) {
+            if !(bits == 8 || (bits == 4 && i > 0 && (hi - lo) % 32 == 0)) || (hi - lo) % 16 != 0 || hi == lo {
                 return Err(bad("a level's codes are neither int8 nor 4-bit pairs past the first level"));
             }
-            let level = Level { lo, hi, bits, codes: view(bytes, t, 7 + 2 * i)?, meta: view(bytes, t, 8 + 2 * i)? };
-            if (hi - lo) % 16 != 0 || hi == lo || n.checked_mul(level.bytes()) != Some(level.codes.len()) || level.meta.len() != n {
-                return Err(bad("a level's arrays do not fit the row count"));
-            }
-            levels.push(level);
+            shape.push((lo, hi, bits));
             lo = hi;
+        }
+        if h[0] == MAGIC_06 {
+            // A row's record: its numbers for every level, then its codes for every level.
+            let rec = record_bytes(shape.iter().map(|&(lo, hi, bits)| (hi - lo) * bits / 8));
+            let region = t[2 * 8] as usize; // (level 0's numbers open the first record)
+            let mut code_at = region + 16 * nlevels;
+            for (i, &(lo, hi, bits)) in shape.iter().enumerate() {
+                let w = (hi - lo) * bits / 8;
+                let level = Level { lo, hi, bits, codes: strided(bytes, t, 7 + 2 * i, rec, w)?, meta: strided(bytes, t, 8 + 2 * i, rec, 1)?, n, stride: rec, mstride: rec / 16 };
+                if t[2 * (7 + 2 * i)] as usize != code_at || t[2 * (8 + 2 * i)] as usize != region + 16 * i || t[2 * (7 + 2 * i) + 1] as usize != n || t[2 * (8 + 2 * i) + 1] as usize != n {
+                    return Err(bad("a level's place in the records"));
+                }
+                code_at += w;
+                levels.push(level);
+            }
+            if n.checked_mul(rec).and_then(|x| x.checked_add(region)).is_none_or(|end| end > bytes.len()) {
+                return Err(bad("records out of bounds"));
+            }
+        } else {
+            for (i, &(lo, hi, bits)) in shape.iter().enumerate() {
+                let level = Level::dense(lo, hi, bits, view(bytes, t, 7 + 2 * i)?, view(bytes, t, 8 + 2 * i)?);
+                if n.checked_mul(level.bytes()) != Some(level.codes.len()) || level.meta.len() != n {
+                    return Err(bad("a level's arrays do not fit the row count"));
+                }
+                levels.push(level);
+            }
         }
         let n2 = h[18] as usize;
         let at = 7 + 2 * nlevels;
         let mut copies = Copies { levels: Vec::with_capacity(nlevels), off: view(bytes, t, at)?, ids: view(bytes, t, at + 1)?, src: view(bytes, t, at + 2)? };
         for (i, l) in levels.iter().enumerate() {
-            let level = Level { lo: l.lo, hi: l.hi, bits: l.bits, codes: view(bytes, t, at + 3 + 2 * i)?, meta: view(bytes, t, at + 4 + 2 * i)? };
+            let level = Level::dense(l.lo, l.hi, l.bits, view(bytes, t, at + 3 + 2 * i)?, view(bytes, t, at + 4 + 2 * i)?);
             if n2.checked_mul(l.bytes()) != Some(level.codes.len()) || level.meta.len() != n2 {
                 return Err(bad("a level's copies do not fit their count"));
             }
@@ -255,7 +337,10 @@ impl<'a> Segment<'a> {
     /// feature (for telling which rows a search read).
     #[cfg(feature = "pages")]
     pub fn level_bytes(&self) -> Vec<(&[u8], &[u8])> {
-        self.levels.iter().map(|l| (crate::build::bytes_of(l.codes), crate::build::bytes_of(l.meta))).collect()
+        match self.records() {
+            Some(records) => vec![(records, &[][..])],
+            None => self.levels.iter().map(|l| (crate::build::bytes_of(l.codes), crate::build::bytes_of(l.meta))).collect(),
+        }
     }
 
     /// The bytes a search reads a row at a time rather than list by list: every level's codes and
@@ -265,13 +350,34 @@ impl<'a> Segment<'a> {
     /// search will not read, which would also push the lists' first levels out of memory. A search
     /// that asks for rows ahead (`Scratch::advise`) asks only for bytes of these and of
     /// `first_level_past_sketches`.
+    ///
+    /// Where a row's levels lie together in a record (segments with sketches), every row is read
+    /// past its sketch, row by row: the records are all read at random, and a list read whole is
+    /// asked for as a range by a search that asks.
     pub fn read_by_row(&self) -> Vec<&[u8]> {
         let mut out = vec![crate::build::bytes_of(self.ids), crate::build::bytes_of(self.copies.ids)];
-        for l in self.levels.iter().skip(1).chain(self.copies.levels.iter().skip(1)) {
+        if let Some(records) = self.records() {
+            out.push(records);
+        }
+        let own = if self.records().is_some() { &[][..] } else { &self.levels[1.min(self.levels.len())..] };
+        for l in own.iter().chain(self.copies.levels.iter().skip(1)) {
             out.push(crate::build::bytes_of(l.codes));
             out.push(crate::build::bytes_of(l.meta));
         }
         out
+    }
+
+    /// The rows' records, where a row's levels lie together (`MAGIC_06`): every row's numbers and
+    /// codes, row after row.
+    pub fn records(&self) -> Option<&'a [u8]> {
+        let l = &self.levels[0];
+        if l.dense_rows() {
+            return None;
+        }
+        // (level 0's numbers open a record)
+        let start = l.meta.as_ptr().cast::<u8>();
+        // SAFETY: the records are one run of n records from level 0's numbers (checked by `from_bytes`).
+        Some(unsafe { std::slice::from_raw_parts(start, self.n * l.stride) })
     }
 
     /// Where the rows have sketches, the rows' first level, its codes and its numbers (else
@@ -284,8 +390,9 @@ impl<'a> Segment<'a> {
     /// system's read-ahead.
     pub fn first_level_past_sketches(&self) -> Vec<&[u8]> {
         match self.sketch {
-            Some(_) => vec![crate::build::bytes_of(self.levels[0].codes), crate::build::bytes_of(self.levels[0].meta)],
-            None => Vec::new(),
+            // (records: already in `read_by_row`)
+            Some(_) if self.records().is_none() => vec![crate::build::bytes_of(self.levels[0].codes), crate::build::bytes_of(self.levels[0].meta)],
+            _ => Vec::new(),
         }
     }
 

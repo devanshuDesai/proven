@@ -266,7 +266,9 @@ fn a_model_of_another_version_is_refused() {
 fn k1_to_k3_with_four_bit_levels() {
     for (n, d, metric, levels, bits) in [(30_000, 128, Metric::L2, vec![32, 32, 64], vec![8, 8, 4]), (20_000, 160, Metric::Cosine, vec![32, 64, 64], vec![8, 4, 4])] {
         let b = built_with(n, d, metric, 3 + d as u64, levels, bits.clone());
-        assert!(&bytes(&b.seg)[..8] == b"PROVEN05", "the build kept a 4-bit level");
+        // (rows with sketches lie in records, PROVEN06, whose level words carry their bits)
+        let seg_words = &b.seg;
+        assert!(&bytes(seg_words)[..8] == b"PROVEN06" && (0..bits.len()).all(|i| (seg_words[8 + i] >> 32) as usize == bits[i]), "the build kept a 4-bit level");
         let model_words = b.model_words();
         let model = Model::from_bytes(bytes(&model_words)).unwrap();
         let in_order: Vec<u32> = (0..n as u32).collect();

@@ -4,7 +4,7 @@
 //! rotated coordinates, what each code got wrong, the norms of the uncovered coordinates, and how
 //! far the stored basis is from orthonormal.
 
-use crate::{pack4, Metric, FIXED, MAGIC, MAGIC_04, MAX_LEVELS};
+use crate::{pack4, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAX_LEVELS};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rayon::prelude::*;
@@ -70,11 +70,17 @@ pub struct BuildOptions {
     /// set the build returns an error of kind `Interrupted`, whether it has called `make` or not.
     /// The eigendecomposition of the covariance is the one step not divided.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Where rows have sketches, keep each row's levels together in a record (`MAGIC_06`) rather
+    /// than a section a level. A search reads the levels of a row past its sketch, so a row it
+    /// reads then costs one page, not one a level, when the segment is not all in memory; the
+    /// arithmetic and the answers are the same. On by default; a fold, and a segment made again
+    /// from its model, always keep records where there are sketches.
+    pub records: bool,
 }
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true }
     }
 }
 
@@ -539,29 +545,81 @@ pub(crate) fn bytes_of<T>(v: &[T]) -> &[u8] {
 /// mean, basis, steps, the centres' codes and numbers, the lists' offsets, the ids, each level's
 /// codes and numbers; the copies' offsets, ids, own rows, codes and numbers; the sketches' offsets
 /// and blocks (`sketch_bytes` of them). The magic is `layout`'s to pick (`head`'s first word is
-/// not read): with a level of 4 bits it is `MAGIC` and a level's word is its width with its bits
-/// above bit 32; without, it is `MAGIC_04` and a level's word its width alone, as before 4-bit
-/// levels. Words 16 to 23 are the caller's to fill.
-pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize) -> (Vec<u64>, usize) {
-    let (d, dp, lists, cd) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize);
+/// not read): with `records`, `MAGIC_06`; else with a level of 4 bits `MAGIC`; else `MAGIC_04`. In
+/// `MAGIC` and `MAGIC_06` a level's word is its width with its bits above bit 32; in `MAGIC_04`
+/// its width alone, as before 4-bit levels. Words 16 to 23 are the caller's to fill.
+///
+/// With `records` the rows' levels lie in one run of records, a row's after the row before's (see
+/// `record_bytes`): its numbers for every level, then its codes for every level. Each level's two
+/// sections then say where row 0's codes and numbers are, and that there are `n` rows; the step
+/// from a row's to the next's is a record. The copies keep a section a level.
+pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, records: bool) -> (Vec<u64>, usize) {
+    let (d, dp, lists, cd, nl) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize, levels.len());
     let row = |i: usize| levels[i] * bits[i] / 8; // code bytes a row
-    // (bytes, elements) of each section
-    let mut sizes = vec![(4 * d, d), (4 * dp * d, dp * d), (4 * dp, dp), (lists * cd, lists * cd), (16 * lists, lists), (8 * (lists + 1), lists + 1), (8 * n, n)];
-    (0..levels.len()).for_each(|i| sizes.extend([(n * row(i), n * row(i)), (16 * n, n)])); // codes, then the rows' four numbers
-    sizes.extend([(8 * (lists + 1), lists + 1), (8 * n2, n2), (4 * n2, n2)]);
-    (0..levels.len()).for_each(|i| sizes.extend([(n2 * row(i), n2 * row(i)), (16 * n2, n2)]));
-    sizes.extend([(8 * (lists + 1), lists + 1), (sketch_bytes, sketch_bytes)]);
-    let mut words = vec![0u64; FIXED + 2 * sizes.len()];
+    let sections = 12 + 4 * nl;
+    let mut words = vec![0u64; FIXED + 2 * sections];
     words[..8].copy_from_slice(&head);
     let four = bits.iter().any(|&b| b != 8);
-    words[0] = if four { MAGIC } else { MAGIC_04 };
-    levels.iter().zip(bits).enumerate().for_each(|(i, (&w, &b))| words[8 + i] = if four { w as u64 | (b as u64) << 32 } else { w as u64 });
+    words[0] = if records { MAGIC_06 } else if four { MAGIC } else { MAGIC_04 };
+    levels.iter().zip(bits).enumerate().for_each(|(i, (&w, &b))| words[8 + i] = if four || records { w as u64 | (b as u64) << 32 } else { w as u64 });
     let mut at = (8 * words.len()).next_multiple_of(64);
-    for (i, &(bytes, len)) in sizes.iter().enumerate() {
-        (words[FIXED + 2 * i], words[FIXED + 2 * i + 1]) = (at as u64, len as u64);
-        at = (at + bytes).next_multiple_of(64);
+    let mut next = 0; // the next section
+    // the next section: its bytes and elements
+    fn put_at(words: &mut [u64], at: &mut usize, next: &mut usize, bytes: usize, len: usize) {
+        (words[FIXED + 2 * *next], words[FIXED + 2 * *next + 1]) = (*at as u64, len as u64);
+        *at = (*at + bytes).next_multiple_of(64);
+        *next += 1;
     }
+    macro_rules! put {
+        ($words:expr, $bytes:expr, $len:expr) => {
+            put_at($words, &mut at, &mut next, $bytes, $len)
+        };
+    }
+    for (bytes, len) in [(4 * d, d), (4 * dp * d, dp * d), (4 * dp, dp), (lists * cd, lists * cd), (16 * lists, lists), (8 * (lists + 1), lists + 1), (8 * n, n)] {
+        put!(&mut words, bytes, len);
+    }
+    if records {
+        let (region, rec) = (at, crate::record_bytes((0..nl).map(row)));
+        let mut code_at = region + 16 * nl;
+        for i in 0..nl {
+            (words[FIXED + 2 * (7 + 2 * i)], words[FIXED + 2 * (7 + 2 * i) + 1]) = (code_at as u64, n as u64);
+            (words[FIXED + 2 * (8 + 2 * i)], words[FIXED + 2 * (8 + 2 * i) + 1]) = ((region + 16 * i) as u64, n as u64);
+            code_at += row(i);
+        }
+        at = (region + n * rec).next_multiple_of(64);
+        next += 2 * nl;
+    } else {
+        (0..nl).for_each(|i| {
+            put!(&mut words, n * row(i), n * row(i)); // codes
+            put!(&mut words, 16 * n, n); // the rows' four numbers
+        });
+    }
+    for (bytes, len) in [(8 * (lists + 1), lists + 1), (8 * n2, n2), (4 * n2, n2)] {
+        put!(&mut words, bytes, len);
+    }
+    (0..nl).for_each(|i| {
+        put!(&mut words, n2 * row(i), n2 * row(i));
+        put!(&mut words, 16 * n2, n2);
+    });
+    put!(&mut words, 8 * (lists + 1), lists + 1);
+    put!(&mut words, sketch_bytes, sketch_bytes);
+    assert_eq!(next, sections);
     (words, at)
+}
+
+/// Where a segment laid out by `layout` keeps row p's codes and numbers of level `li`: byte
+/// offsets in its bytes.
+#[inline(always)]
+pub(crate) fn row_at(words: &[u64], li: usize, p: usize) -> (usize, usize) {
+    let nl = words[6] as usize;
+    let (codes, numbers) = (words[FIXED + 2 * (7 + 2 * li)] as usize, words[FIXED + 2 * (8 + 2 * li)] as usize);
+    if words[0] == MAGIC_06 {
+        let rec = crate::record_bytes((0..nl).map(|i| ((words[8 + i] & 0xffff_ffff) * (words[8 + i] >> 32) / 8) as usize));
+        (codes + p * rec, numbers + p * rec)
+    } else {
+        let w = (words[8 + li] & 0xffff_ffff) as usize * if words[0] == MAGIC_04 { 8 } else { (words[8 + li] >> 32) as usize } / 8;
+        (codes + p * w, numbers + 16 * p)
+    }
 }
 
 /// Builds a segment over `vectors` (`ids.len()` rows of `d` floats, row-major); row i is named `ids[i]`.
@@ -751,7 +809,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     // The bytes are laid out before the rows are encoded, so each row is written once, where it stays.
     let nl = levels.len();
     let small: [&[u8]; 6] = [bytes_of(&mean), bytes_of(&basis), bytes_of(&step), bytes_of(&cent_codes), bytes_of(&cent_meta), bytes_of(&off)];
-    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes);
+    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes, o.records && sk > 0);
     let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
     let start = |section: usize| words[FIXED + 2 * section] as usize;
     let mut made = make(len)?;
@@ -942,8 +1000,9 @@ impl<'m> Coder<'m> {
                             out[at..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
                         }
                     };
-                    put(out, self.start(7 + 2 * li) + p * row);
-                    out[self.start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&numbers));
+                    let (codes_at, numbers_at) = row_at(&self.words, li, p);
+                    put(out, codes_at);
+                    out[numbers_at..][..16].copy_from_slice(bytes_of(&numbers));
                     if let Some(p2) = pl.copy {
                         put(out, self.start(copies_at + 3 + 2 * li) + p2 * row);
                         out[self.start(copies_at + 4 + 2 * li) + 16 * p2..][..16].copy_from_slice(bytes_of(&numbers));

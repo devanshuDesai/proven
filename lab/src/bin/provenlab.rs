@@ -77,6 +77,7 @@ fn main() {
     o.sketch = opt("--sketch", "auto").parse().ok(); // a number of coordinates, 0 for none; anything else lets the build choose
     o.levels = opt("--levels", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     o.order = opt("--order", "1") != "0";
+    o.records = opt("--records", "1") != "0";
     o.bits = opt("--bits", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     let ids: Vec<u64> = (0..n as u64).collect();
     let t = Instant::now();

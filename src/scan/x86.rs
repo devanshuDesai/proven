@@ -312,19 +312,19 @@ unsafe fn numbers_of(meta: [*const [f32; 4]; 4]) -> [__m128; 4] {
 /// as its last four, the ones already reported left out; runs shorter than four go a row at a time.
 #[inline(always)]
 unsafe fn first_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && TWO == !q.fine.is_empty());
+    assert!(q.w.len() == 16 * P && l.bytes() == 16 * P && TWO == !q.fine.is_empty());
     let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
     let (scale, fine_scale, half, norm, rest, cuts) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.fine_scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest), _mm_set1_ps(cut));
     for run in runs {
-        assert!(run.start <= run.end && run.end <= l.meta.len());
+        assert!(run.start <= run.end && run.end <= l.n);
         let mut r = run.start; // rows below r are done
         while r < run.end && run.len() >= 4 {
             let g = r.min(run.end - 4); // the four rows g..g + 4 are in the run
             // SAFETY (the caller's, and): rows g..g + 4 exist, 16 P bytes of codes and four floats each.
-            let rows: [*const i8; 4] = std::array::from_fn(|i| l.codes.as_ptr().add((g + i) * 16 * P));
+            let rows: [*const i8; 4] = std::array::from_fn(|i| l.codes.as_ptr().add((g + i) * l.stride));
             let known = _mm_mul_ps(scale, _mm_cvtepi32_ps(k.dots4(rows)));
             let known = if TWO { fma4(known, fine_scale, _mm_cvtepi32_ps(fine.dots4(rows))) } else { known };
-            let [l1, err, rho, halves] = numbers4(l.meta.as_ptr().add(g));
+            let [l1, err, rho, halves] = if l.mstride == 1 { numbers4(l.meta.as_ptr().add(g)) } else { numbers_of(std::array::from_fn(|i| l.meta.as_ptr().add((g + i) * l.mstride))) };
             let known = fma4(fma4(known, half, l1), norm, err);
             let ub = _mm_sub_ps(fma4(known, rest, rho), halves);
             let pass = _mm_movemask_ps(_mm_cmpge_ps(ub, cuts));
@@ -376,17 +376,17 @@ pub(super) fn first_level<const P: usize>(isa: Isa, l: &Level, runs: &[Range<usi
 /// group's numbers gathered and transposed, the arithmetic `first_level_with`'s.
 #[inline(always)]
 unsafe fn first_rows_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && rows.iter().all(|&r| r < l.meta.len()) && TWO == !q.fine.is_empty());
+    assert!(q.w.len() == 16 * P && l.bytes() == 16 * P && rows.iter().all(|&r| r < l.n) && TWO == !q.fine.is_empty());
     let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
     let (scale, fine_scale, half, norm, rest) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.fine_scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest));
     for group in rows.chunks(4) {
         let m = group.len();
         let g: [usize; 4] = std::array::from_fn(|j| group[j.min(m - 1)]);
         // SAFETY (the caller's, and): each row is one of the level's (asserted): 16 P bytes of codes and four floats.
-        let codes = g.map(|r| l.codes.as_ptr().add(r * 16 * P));
+        let codes = g.map(|r| l.codes.as_ptr().add(r * l.stride));
         let known = _mm_mul_ps(scale, _mm_cvtepi32_ps(k.dots4(codes)));
         let known = if TWO { fma4(known, fine_scale, _mm_cvtepi32_ps(fine.dots4(codes))) } else { known };
-        let [l1, err, rho, halves] = numbers_of(g.map(|r| l.meta.as_ptr().add(r)));
+        let [l1, err, rho, halves] = numbers_of(g.map(|r| l.meta.as_ptr().add(r * l.mstride)));
         let known = fma4(fma4(known, half, l1), norm, err);
         let ub = _mm_sub_ps(fma4(known, rest, rho), halves);
         let (mut u, mut kn) = ([0f32; 4], [0f32; 4]);
@@ -470,15 +470,15 @@ pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32,
 /// its own last row) and each survivor then grown by `grow` as the plain loop grows it.
 #[inline(always)]
 unsafe fn next_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    assert!(q.w.len() == 16 * P && l.hi - l.lo == 16 * P && l.bytes() == K::ROW && l.codes.len() == l.meta.len() * K::ROW && TWO == !q.fine.is_empty());
+    assert!(q.w.len() == 16 * P && l.hi - l.lo == 16 * P && l.bytes() == K::ROW && TWO == !q.fine.is_empty());
     let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
     let (n, mut kept, mut i) = (alive.len(), 0, 0);
     while i < n {
         let m = (n - i).min(4);
         let group: [(f32, usize, f32); 4] = std::array::from_fn(|j| alive[i + j.min(m - 1)]);
-        assert!(group.iter().all(|a| a.1 < l.meta.len()));
+        assert!(group.iter().all(|a| a.1 < l.n));
         // SAFETY: each row is one of the level's (asserted): `ROW` bytes of codes.
-        let codes = group.map(|a| l.codes.as_ptr().add(a.1 * K::ROW));
+        let codes = group.map(|a| l.codes.as_ptr().add(a.1 * l.stride));
         let (mut dots, mut fines) = ([0i32; 4], [0i32; 4]);
         _mm_storeu_si128(dots.as_mut_ptr().cast(), k.dots4(codes));
         if TWO {
@@ -958,7 +958,7 @@ unsafe fn level_sums_avx512(levels: &[Level], r: usize, w: &[f32], out: &mut [f3
     let (mut codes, mut weights, mut steps, mut four, mut half) = ([std::ptr::null::<i8>(); 8], [std::ptr::null::<f32>(); 8], [0usize; 8], [false; 8], [0usize; 8]);
     for (j, l) in levels.iter().enumerate() {
         let b = l.bytes();
-        (codes[j], weights[j], steps[j], four[j], half[j]) = (l.codes[r * b..][..b].as_ptr(), w[l.lo..l.hi].as_ptr(), (l.hi - l.lo) / 16, l.bits == 4, b);
+        (codes[j], weights[j], steps[j], four[j], half[j]) = (l.row(r).as_ptr(), w[l.lo..l.hi].as_ptr(), (l.hi - l.lo) / 16, l.bits == 4, b);
     }
     let mut s = [_mm512_setzero_ps(); 8];
     for i in 0..steps.iter().copied().max().unwrap_or(0) {
@@ -1011,7 +1011,7 @@ unsafe fn level_sums_avx512(levels: &[Level], r: usize, w: &[f32], out: &mut [f3
 unsafe fn level_sums_avx2(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) {
     for (l, o) in levels.iter().zip(out.iter_mut()) {
         let (width, b) = (l.hi - l.lo, l.bytes());
-        let (codes, w) = (&l.codes[r * b..][..b], &w[l.lo..l.hi]);
+        let (codes, w) = (l.row(r), &w[l.lo..l.hi]);
         let (mut lo, mut hi) = (_mm256_setzero_ps(), _mm256_setzero_ps());
         // SAFETY: as in `level_sums_avx512`, eight at a time.
         for i in (0..width).step_by(16) {
