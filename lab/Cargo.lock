@@ -974,6 +974,7 @@ version = "0.0.0"
 dependencies = [
  "memmap2",
  "proven",
+ "rayon",
 ]
 
 [[package]]

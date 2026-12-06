@@ -59,6 +59,12 @@ pub struct BuildOptions {
     /// and a third less rotation. 0 codes every coordinate. Ignored when `levels` is given: they
     /// then say how many coordinates are coded (fewer than the dimension is allowed).
     pub rest: f32,
+    /// Store each list's rows near each other in space near each other in the segment
+    /// (`order_lists`), not in the order they were given. A search reads, of each list it
+    /// sweeps, the levels of the rows near the query only, so these then share pages: fewer of
+    /// them to read when the segment is not all in memory, and fewer cache lines when it is. It
+    /// changes no answer. On by default.
+    pub order: bool,
     /// A flag the host sets to stop the build: it is read between blocks of rows and between the
     /// partition's steps (several times a second on embeddings of 768 dimensions), and once it is
     /// set the build returns an error of kind `Interrupted`, whether it has called `make` or not.
@@ -68,7 +74,7 @@ pub struct BuildOptions {
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, cancel: None }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None }
     }
 }
 
@@ -90,6 +96,11 @@ const FLAT_LISTS: usize = 1024; // up to here k-means compares every row with ev
 const NEAR_GROUPS: usize = 24; // past it, a row is compared with the centres of this many groups
 const ROUNDS: usize = 6; // of Lloyd's steps over all the lists after the groups are split
 const SECOND_LISTS: usize = 16; // lists, nearest a row's own, that its second copy may go to
+/// `order_lists` splits a list's rows until a part has at most this many (a 4 KiB page holds 32
+/// rows of a 128-coordinate level).
+const ORDER_LEAF: usize = 16;
+/// Steps of power iteration for the direction each split is made along.
+const ORDER_STEPS: usize = 3;
 const ALONG: f32 = 4.0; // how much more a second list's residual counts along the first's (SOAR's lambda)
 /// The share of the rows' variance a sketch may leave past its coordinates. What lies past them
 /// is what a sketch cannot see, and its allowance grows with it: on OpenAI's embeddings a third of
@@ -695,6 +706,8 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     let cent_meta: Vec<[f32; 4]> = cent.chunks_exact(cd).map(|c| [0.0, 0.0, 0.0, c.iter().map(|v| v * v).sum::<f32>() / 2.0]).collect();
     // (as the scan decodes them: what the rows' sketches are taken about)
     let decoded: Vec<f32> = cent_codes.iter().enumerate().map(|(i, &c)| c as f32 * step[i % cd]).collect();
+    let within = o.order.then(|| order_lists(&x, &list, lists, cancel));
+    check(cancel)?;
     drop(lead);
     let mut off = vec![0u64; lists + 1];
     list.iter().for_each(|&l| off[l as usize + 1] += 1);
@@ -703,14 +716,24 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     let mut sk_off = vec![0u64; lists + 1];
     (0..lists).for_each(|i| sk_off[i + 1] = sk_off[i] + if sk > 0 { (off[i + 1] - off[i]).div_ceil(16) } else { 0 });
     let (blocks, block_bytes) = (sk_off[lists] as usize, 2 * sk + 128);
-    let mut next = off.clone();
-    let place: Vec<usize> = list
-        .iter()
-        .map(|&l| {
-            next[l as usize] += 1;
-            next[l as usize] as usize - 1
-        })
-        .collect();
+    let place: Vec<usize> = match within {
+        Some(within) => {
+            let mut place = vec![0usize; n];
+            for (l, rows) in within.iter().enumerate() {
+                rows.iter().enumerate().for_each(|(j, &r)| place[r as usize] = off[l] as usize + j);
+            }
+            place
+        }
+        None => {
+            let mut next = off.clone();
+            list.iter()
+                .map(|&l| {
+                    next[l as usize] += 1;
+                    next[l as usize] as usize - 1
+                })
+                .collect()
+        }
+    };
     // The copies, laid out as the rows are: by (second) list. `src` is each copy's own row.
     let n2 = second.len();
     let mut off2 = vec![0u64; lists + 1];
@@ -746,6 +769,65 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     coder.add(input, 0..n, at, out)?;
     coder.finish(n2, out)?;
     Ok(made)
+}
+
+/// Each list's rows, in the order `BuildOptions::order` stores them: split at the median of their
+/// projection on the direction they spread most along (a few steps of power iteration on their
+/// leading coordinates as coded, about their mean), each half split the same way, until a part
+/// has at most `ORDER_LEAF` rows. Rows a query is near lie near each other in the list then, so
+/// the deeper levels a search reads of them share pages. (Plain f32 loops summed in a fixed order,
+/// ties broken by row: the same order on every machine.)
+fn order_lists(x: &Lead, list: &[u32], lists: usize, cancel: Option<&AtomicBool>) -> Vec<Vec<u32>> {
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); lists];
+    list.iter().enumerate().for_each(|(r, &l)| members[l as usize].push(r as u32));
+    let cd = x.step.len();
+    members.par_iter_mut().for_each(|rows| {
+        if rows.len() <= ORDER_LEAF || stopped(cancel) {
+            return;
+        }
+        let v = x.gather(rows.iter().map(|&r| r as usize));
+        let mut at: Vec<u32> = (0..rows.len() as u32).collect();
+        split_rows(&v, cd, &mut at);
+        *rows = at.iter().map(|&i| rows[i as usize]).collect();
+    });
+    members
+}
+
+/// `order_lists`' step: orders `at` (rows of `v`, `cd` coordinates each) by their projection on
+/// their main direction, then each half the same way.
+fn split_rows(v: &[f32], cd: usize, at: &mut [u32]) {
+    let m = at.len();
+    if m <= ORDER_LEAF {
+        return;
+    }
+    let row = |i: u32| &v[i as usize * cd..][..cd];
+    let mut mean = vec![0f32; cd];
+    at.iter().for_each(|&i| mean.iter_mut().zip(row(i)).for_each(|(s, &x)| *s += x));
+    mean.iter_mut().for_each(|s| *s /= m as f32);
+    let along = |r: &[f32], u: &[f32]| -> f32 { r.iter().zip(&mean).zip(u).map(|((&x, &c), &d)| (x - c) * d).sum() };
+    let far2 = |i: u32| -> f32 { row(i).iter().zip(&mean).map(|(&x, &c)| (x - c) * (x - c)).sum() };
+    // (from the row farthest from the mean)
+    let far = at.iter().copied().fold((f32::NEG_INFINITY, 0u32), |best, i| { let f = far2(i); if f > best.0 { (f, i) } else { best } }).1;
+    let mut u: Vec<f32> = row(far).iter().zip(&mean).map(|(&x, &c)| x - c).collect();
+    for _ in 0..ORDER_STEPS {
+        let mut w = vec![0f32; cd];
+        for &i in at.iter() {
+            let r = row(i);
+            let p = along(r, &u);
+            w.iter_mut().zip(r).zip(&mean).for_each(|((s, &x), &c)| *s += p * (x - c));
+        }
+        let norm = w.iter().map(|s| s * s).sum::<f32>().sqrt();
+        if !(norm > 0.0 && norm.is_finite()) {
+            break; // (the rows are alike)
+        }
+        u = w.into_iter().map(|s| s / norm).collect();
+    }
+    let mut keys: Vec<(f32, u32)> = at.iter().map(|&i| (along(row(i), &u), i)).collect();
+    keys.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    at.iter_mut().zip(&keys).for_each(|(a, k)| *a = k.1);
+    let (lo, hi) = at.split_at_mut(m / 2);
+    split_rows(v, cd, lo);
+    split_rows(v, cd, hi);
 }
 
 /// Where `Coder::add` writes a row: its place (in list order), its list, its id, and the place of

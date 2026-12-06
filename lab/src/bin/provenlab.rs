@@ -2,13 +2,14 @@
 //! the returned rows the way a host would, and compare with the ground truth.
 //!
 //! With the `pages` feature, `--pages FILE` writes the segment's 8 KiB pages each query of the
-//! first pass read, a line a query: probes, query number, pages.
+//! first pass read, a line a query: probes, query number, pages. `--page-bytes 4096` counts the
+//! pages of a map of the segment's file instead.
 //!
 //! With `--dims N` the rows and queries are cut to their first N coordinates and scaled to unit
 //! length (a prefix of the embedding, as an index that codes fewer coordinates sees it), and
 //! `--gt FILE` gives their true neighbours (i32, gt_k per query, as gt.i32).
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--save FILE | --load FILE]
+//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--order 1] [--save FILE | --load FILE]
 
 use memmap2::Mmap;
 use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
@@ -75,6 +76,7 @@ fn main() {
     o.rest = opt("--rest", "0.006").parse().unwrap();
     o.sketch = opt("--sketch", "auto").parse().ok(); // a number of coordinates, 0 for none; anything else lets the build choose
     o.levels = opt("--levels", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+    o.order = opt("--order", "1") != "0";
     o.bits = opt("--bits", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     let ids: Vec<u64> = (0..n as u64).collect();
     let t = Instant::now();
@@ -116,6 +118,9 @@ fn main() {
     let hedge: f64 = opt("--hedge", "0.4").parse().unwrap();
     #[cfg(feature = "pages")]
     let mut page_file = args.iter().position(|a| a == "--pages").map(|i| std::io::BufWriter::new(File::create(&args[i + 1]).unwrap()));
+    // (--rows FILE: per query and level, the rows whose codes the search read: probes, query, level, rows)
+    #[cfg(feature = "pages")]
+    let mut row_file = args.iter().position(|a| a == "--rows").map(|i| std::io::BufWriter::new(File::create(&args[i + 1]).unwrap()));
     let passes: usize = opt("--passes", "1").parse().unwrap();
     for probes in opt("--probes", "0").split(',').map(|s| s.parse::<usize>().unwrap()) {
         let (mut ms, mut found, mut same, mut fetched, mut work) = (vec![f64::INFINITY; nq], 0, 0, 0, (0u64, 0u64));
@@ -136,9 +141,21 @@ fn main() {
                 let after = counters();
                 #[cfg(feature = "pages")]
                 {
-                    // the segment's 8 KiB pages this search read (with --pages, written out a line a query)
+                    // the segment's pages (8 KiB, or --page-bytes) this search read (with --pages, written out a line a query)
                     let (base_at, len) = (bytes.as_ptr() as usize, bytes.len());
-                    let mut pages: Vec<usize> = proven::touched().into_iter().filter(|&(a, _)| a >= base_at && a < base_at + len).flat_map(|(a, l)| (a - base_at) / 8192..=(a - base_at + l.max(1) - 1) / 8192).collect();
+                    let pb: usize = opt("--page-bytes", "8192").parse().unwrap();
+                    let touched = proven::touched();
+                    if let (0, Some(f)) = (pass, row_file.as_mut()) {
+                        use std::io::Write;
+                        for (l, (codes, _)) in seg.level_bytes().iter().enumerate() {
+                            let (at, w) = (codes.as_ptr() as usize, codes.len() / n);
+                            let mut rows: Vec<usize> = touched.iter().filter(|&&(a, _)| a >= at && a < at + codes.len()).map(|&(a, _)| (a - at) / w).collect();
+                            rows.sort_unstable();
+                            rows.dedup();
+                            writeln!(f, "{probes} {qi} {l} {}", rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+                        }
+                    }
+                    let mut pages: Vec<usize> = touched.into_iter().filter(|&(a, _)| a >= base_at && a < base_at + len).flat_map(|(a, l)| (a - base_at) / pb..=(a - base_at + l.max(1) - 1) / pb).collect();
                     pages.sort_unstable();
                     pages.dedup();
                     if let (0, Some(f)) = (pass, page_file.as_mut()) {

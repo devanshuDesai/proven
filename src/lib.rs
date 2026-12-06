@@ -256,6 +256,13 @@ impl<'a> Segment<'a> {
     /// is a map of a file can tell the system that these are read at random (`MADV_RANDOM`): a page
     /// of them not in memory then costs one page read, not a read-ahead window of neighbours the
     /// search will not read, which would also push the lists' first levels out of memory.
+    /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`
+    /// feature (for telling which rows a search read).
+    #[cfg(feature = "pages")]
+    pub fn level_bytes(&self) -> Vec<(&[u8], &[u8])> {
+        self.levels.iter().map(|l| (crate::build::bytes_of(l.codes), crate::build::bytes_of(l.meta))).collect()
+    }
+
     pub fn read_by_row(&self) -> Vec<&[u8]> {
         let mut out = vec![crate::build::bytes_of(self.ids), crate::build::bytes_of(self.copies.ids)];
         for l in self.levels.iter().skip(1).chain(self.copies.levels.iter().skip(1)) {
