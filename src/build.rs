@@ -670,7 +670,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     // The bytes are laid out before the rows are encoded, so each row is written once, where it stays.
     let nl = levels.len();
     let small: [&[u8]; 6] = [bytes_of(&mean), bytes_of(&basis), bytes_of(&step), bytes_of(&cent_codes), bytes_of(&cent_meta), bytes_of(&off)];
-    let (mut words, len) = layout([MAGIC, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, n, n2, blocks * block_bytes);
+    let (words, len) = layout([MAGIC, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, n, n2, blocks * block_bytes);
     let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
     let start = |section: usize| words[FIXED + 2 * section] as usize;
     let mut made = make(len)?;
@@ -683,76 +683,161 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
 
     // Pass 2: rotate again and encode each row straight into its place in list order.
-    let mut bmax = 0f64;
-    let (mut row_codes, mut row_numbers) = (vec![0i8; BLOCK * dp], vec![0f32; BLOCK * (3 * nl + 1)]);
-    let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
-    let mut sk_numbers = vec![[0f32; 4]; if sk > 0 { n } else { 0 }]; // by place, until their largest are known
-    for s in (0..n).step_by(BLOCK) {
-        check(cancel)?;
-        let rows = s..(s + BLOCK).min(n);
-        block(input, rows.clone(), o.metric, Some(&mean), &mut v, &mut buf)?;
-        let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
-        bmax = norms.iter().fold(bmax, |m, n2| m.max(n2.sqrt()));
-        let y = &mut rot[..rows.len() * dp];
-        times_transposed_f64(&buf, &basis64, d, y);
-        (y.par_chunks_exact(dp), &norms, row_codes.par_chunks_exact_mut(dp), row_numbers.par_chunks_exact_mut(3 * nl + 1)).into_par_iter().for_each(|(y, &n2, c, m)| encode(y, n2, kappa, 0.0, &step, &levels, c, m));
-        if sk > 0 {
-            (y.par_chunks_exact(dp), &norms, &list[rows.clone()], row_bits.par_chunks_exact_mut(sk / 8), &mut row_sketch[..rows.len()]).into_par_iter().for_each(|(y, &n2, &l, bits, numbers)| {
-                *numbers = sketch(y, n2, kappa, &decoded[l as usize * cd..][..cd], cent_meta[l as usize][3], sk, bits);
-            });
-        }
-        for (i, r) in rows.enumerate() {
-            let (p, c, m) = (place[r], &row_codes[i * dp..][..dp], &row_numbers[i * (3 * nl + 1)..][..3 * nl + 1]);
-            if sk > 0 {
-                // byte v of the block holds, for its sixteen rows in turn, their bits of coordinates 8v..8v + 8
-                let (l, at) = (list[r] as usize, p - off[list[r] as usize] as usize);
-                let block = start(sketch_at + 1) + (sk_off[l] as usize + at / 16) * block_bytes;
-                (0..sk / 8).for_each(|v| out[block + 16 * v + at % 16] = row_bits[i * (sk / 8) + v]);
-                sk_numbers[p] = row_sketch[i];
-            }
-            out[start(6) + 8 * p..][..8].copy_from_slice(&ids[r].to_ne_bytes());
-            let p2 = copy_at[r];
-            if p2 != u32::MAX {
-                out[start(copies_at + 1) + 8 * p2 as usize..][..8].copy_from_slice(&ids[r].to_ne_bytes());
-            }
-            let mut lo = 0;
-            for (li, &w) in levels.iter().enumerate() {
-                let numbers = [m[3 * li], m[3 * li + 1], m[3 * li + 2], m[3 * nl]];
-                out[start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
-                out[start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&numbers));
-                if p2 != u32::MAX {
-                    out[start(copies_at + 3 + 2 * li) + p2 as usize * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
-                    out[start(copies_at + 4 + 2 * li) + 16 * p2 as usize..][..16].copy_from_slice(bytes_of(&numbers));
-                }
-                lo += w;
-            }
-        }
+    let mut coder = Coder::new(words, o.metric, kappa, &mean, basis64, &step, levels, decoded, &cent_meta, &off, &sk_off, sk, cancel);
+    let at = |r: usize| Placed { place: place[r], list: list[r] as usize, id: ids[r], copy: (copy_at[r] != u32::MAX).then_some(copy_at[r] as usize) };
+    coder.add(input, 0..n, at, out)?;
+    coder.finish(n2, out)?;
+    Ok(made)
+}
+
+/// Where `Coder::add` writes a row: its place (in list order), its list, its id, and the place of
+/// its second copy, if it has one.
+pub(crate) struct Placed {
+    pub(crate) place: usize,
+    pub(crate) list: usize,
+    pub(crate) id: u64,
+    pub(crate) copy: Option<usize>,
+}
+
+/// The build's second pass, which a segment made again from its model (`model::Reencoder`) runs
+/// too: rows rotated in f64 (GEMM), encoded and sketched, each written straight into its place
+/// (and its copy's); then what depends on every row (the sketches' units and numbers, the largest
+/// distance from the mean, the header). Rows may come in any order and groups.
+pub(crate) struct Coder<'m> {
+    words: Vec<u64>,
+    metric: Metric,
+    kappa: f64,
+    mean: &'m [f32],
+    basis64: Vec<f64>,
+    step: &'m [f32],
+    levels: Vec<usize>,
+    decoded: Vec<f32>,
+    cent_meta: &'m [[f32; 4]],
+    off: &'m [u64],
+    sk_off: &'m [u64],
+    sk: usize,
+    cancel: Option<&'m AtomicBool>,
+    /// Rotate by a plain loop instead of the GEMM (another order of summation, as another CPU's
+    /// GEMM may use): a test of what that changes.
+    pub(crate) plain: bool,
+    bmax: f64,
+    given: usize,
+    sk_numbers: Vec<[f32; 4]>, // by place, until their largest are known
+}
+
+impl<'m> Coder<'m> {
+    /// `words`: the segment's header and section table (`layout`); the rest, its model: `decoded`
+    /// the centres as the scan decodes them, `off` and `sk_off` the lists' rows and sketch blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(words: Vec<u64>, metric: Metric, kappa: f64, mean: &'m [f32], basis64: Vec<f64>, step: &'m [f32], levels: Vec<usize>, decoded: Vec<f32>, cent_meta: &'m [[f32; 4]], off: &'m [u64], sk_off: &'m [u64], sk: usize, cancel: Option<&'m AtomicBool>) -> Coder<'m> {
+        let n = *off.last().unwrap() as usize;
+        Coder { words, metric, kappa, mean, basis64, step, levels, decoded, cent_meta, off, sk_off, sk, cancel, plain: false, bmax: 0.0, given: 0, sk_numbers: vec![[0f32; 4]; if sk > 0 { n } else { 0 }] }
     }
 
-    if !(1e-12..=1e12).contains(&bmax) {
-        return Err(invalid(format!("the rows lie within {bmax:e} of their mean; the bounds need that between 1e-12 and 1e12 (rescale the vectors)")));
+    /// Floats of a row.
+    pub(crate) fn dims(&self) -> usize {
+        self.mean.len()
     }
-    if sk > 0 {
-        // The sketches' numbers as 16-bit multiples of a unit each (their largest over 65535, or
-        // 32767 for base, which has a sign): after a block's bits, sixteen kappa, then base, eps, rho.
-        // eps and rho only ever widen an allowance, so they round up.
-        let top = |i: usize| sk_numbers.iter().fold(0f32, |m, v| m.max(v[i].abs())).max(f32::MIN_POSITIVE) as f64;
-        let units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
-        for l in 0..lists {
-            let len = (off[l + 1] - off[l]) as usize;
-            for at in 0..len.div_ceil(16) * 16 {
-                let slot = start(sketch_at + 1) + (sk_off[l] as usize + at / 16) * block_bytes + 2 * sk + 2 * (at % 16);
-                // (a lane past the list's last row: nothing, as far below any bar as base goes)
-                let raw = sk_numbers.get(off[l] as usize + at).filter(|_| at < len).map_or([0, i16::MIN as u16, 0, 0], |v| {
-                    let unit = |i: usize| v[i] as f64 / units[i];
-                    [unit(0).round() as u16, unit(1).round() as i16 as u16, unit(2).ceil() as u16, unit(3).ceil() as u16]
-                });
-                (0..4).for_each(|i| out[slot + 32 * i..][..2].copy_from_slice(&raw[i].to_ne_bytes()));
+
+    fn start(&self, section: usize) -> usize {
+        self.words[FIXED + 2 * section] as usize
+    }
+
+    /// Encodes `input`'s rows `rows`, row r where `at(r)` says, into `out` (the segment's bytes).
+    pub(crate) fn add<R: Rows + ?Sized>(&mut self, input: &R, rows: std::ops::Range<usize>, at: impl Fn(usize) -> Placed, out: &mut [u8]) -> io::Result<()> {
+        let (d, dp, nl, sk) = (self.mean.len(), self.levels.iter().sum::<usize>(), self.levels.len(), self.sk);
+        let cd = self.decoded.len() / self.cent_meta.len().max(1);
+        let (copies_at, sketch_at, block_bytes) = (7 + 2 * nl, 10 + 4 * nl, 2 * sk + 128);
+        let (mut buf, mut v, mut rot) = (Vec::with_capacity(BLOCK * d), vec![0f32; d], vec![0f64; BLOCK * dp]);
+        let (mut row_codes, mut row_numbers) = (vec![0i8; BLOCK * dp], vec![0f32; BLOCK * (3 * nl + 1)]);
+        let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
+        for s in rows.clone().step_by(BLOCK) {
+            check(self.cancel)?;
+            let rs = s..(s + BLOCK).min(rows.end);
+            block(input, rs.clone(), self.metric, Some(self.mean), &mut v, &mut buf)?;
+            let placed: Vec<Placed> = rs.clone().map(&at).collect();
+            let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
+            self.bmax = norms.iter().fold(self.bmax, |m, n2| m.max(n2.sqrt()));
+            let y = &mut rot[..rs.len() * dp];
+            if self.plain {
+                for (yr, xr) in y.chunks_exact_mut(dp).zip(buf.chunks_exact(d)) {
+                    for (k, o) in yr.iter_mut().enumerate() {
+                        *o = xr.iter().zip(&self.basis64[k * d..][..d]).fold(0.0, |a, (x, b)| a + x * b);
+                    }
+                }
+            } else {
+                times_transposed_f64(&buf, &self.basis64, d, y);
             }
+            let (kappa, step, levels) = (self.kappa, self.step, &self.levels);
+            (y.par_chunks_exact(dp), &norms, row_codes.par_chunks_exact_mut(dp), row_numbers.par_chunks_exact_mut(3 * nl + 1)).into_par_iter().for_each(|(y, &n2, c, m)| encode(y, n2, kappa, 0.0, step, levels, c, m));
+            if sk > 0 {
+                let (decoded, cent_meta) = (&self.decoded, self.cent_meta);
+                (y.par_chunks_exact(dp), &norms, &placed, row_bits.par_chunks_exact_mut(sk / 8), &mut row_sketch[..rs.len()]).into_par_iter().for_each(|(y, &n2, pl, bits, numbers)| {
+                    *numbers = sketch(y, n2, kappa, &decoded[pl.list * cd..][..cd], cent_meta[pl.list][3], sk, bits);
+                });
+            }
+            for (i, pl) in placed.iter().enumerate() {
+                let (p, c, m) = (pl.place, &row_codes[i * dp..][..dp], &row_numbers[i * (3 * nl + 1)..][..3 * nl + 1]);
+                if sk > 0 {
+                    // byte v of the block holds, for its sixteen rows in turn, their bits of coordinates 8v..8v + 8
+                    let at = p - self.off[pl.list] as usize;
+                    let block = self.start(sketch_at + 1) + (self.sk_off[pl.list] as usize + at / 16) * block_bytes;
+                    (0..sk / 8).for_each(|v| out[block + 16 * v + at % 16] = row_bits[i * (sk / 8) + v]);
+                    self.sk_numbers[p] = row_sketch[i];
+                }
+                out[self.start(6) + 8 * p..][..8].copy_from_slice(&pl.id.to_ne_bytes());
+                if let Some(p2) = pl.copy {
+                    out[self.start(copies_at + 1) + 8 * p2..][..8].copy_from_slice(&pl.id.to_ne_bytes());
+                }
+                let mut lo = 0;
+                for (li, &w) in self.levels.iter().enumerate() {
+                    let numbers = [m[3 * li], m[3 * li + 1], m[3 * li + 2], m[3 * nl]];
+                    out[self.start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
+                    out[self.start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&numbers));
+                    if let Some(p2) = pl.copy {
+                        out[self.start(copies_at + 3 + 2 * li) + p2 * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
+                        out[self.start(copies_at + 4 + 2 * li) + 16 * p2..][..16].copy_from_slice(bytes_of(&numbers));
+                    }
+                    lo += w;
+                }
+            }
+            self.given += rs.len();
         }
-        (0..4).for_each(|i| words[20 + i] = units[i].to_bits());
+        Ok(())
     }
-    (words[16], words[17], words[18], words[19]) = (kappa.to_bits(), bmax.to_bits(), n2 as u64, sk as u64);
-    out[..8 * words.len()].copy_from_slice(bytes_of(&words));
-    Ok(made)
+
+    /// Writes what depends on every row given (rows never given count for nothing) and the
+    /// header, with `n2` second copies.
+    pub(crate) fn finish(mut self, n2: usize, out: &mut [u8]) -> io::Result<()> {
+        let bmax = self.bmax;
+        if self.given > 0 && !(1e-12..=1e12).contains(&bmax) {
+            return Err(invalid(format!("the rows lie within {bmax:e} of their mean; the bounds need that between 1e-12 and 1e12 (rescale the vectors)")));
+        }
+        let (sk, lists, nl) = (self.sk, self.off.len() - 1, self.levels.len());
+        if sk > 0 {
+            // The sketches' numbers as 16-bit multiples of a unit each (their largest over 65535, or
+            // 32767 for base, which has a sign): after a block's bits, sixteen kappa, then base, eps, rho.
+            // eps and rho only ever widen an allowance, so they round up.
+            let (blocks_at, block_bytes) = (self.start(10 + 4 * nl + 1), 2 * sk + 128);
+            let top = |i: usize| self.sk_numbers.iter().fold(0f32, |m, v| m.max(v[i].abs())).max(f32::MIN_POSITIVE) as f64;
+            let units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
+            let off = self.off;
+            for l in 0..lists {
+                let len = (off[l + 1] - off[l]) as usize;
+                for at in 0..len.div_ceil(16) * 16 {
+                    let slot = blocks_at + (self.sk_off[l] as usize + at / 16) * block_bytes + 2 * sk + 2 * (at % 16);
+                    // (a lane past the list's last row: nothing, as far below any bar as base goes)
+                    let raw = self.sk_numbers.get(off[l] as usize + at).filter(|_| at < len).map_or([0, i16::MIN as u16, 0, 0], |v| {
+                        let unit = |i: usize| v[i] as f64 / units[i];
+                        [unit(0).round() as u16, unit(1).round() as i16 as u16, unit(2).ceil() as u16, unit(3).ceil() as u16]
+                    });
+                    (0..4).for_each(|i| out[slot + 32 * i..][..2].copy_from_slice(&raw[i].to_ne_bytes()));
+                }
+            }
+            (0..4).for_each(|i| self.words[20 + i] = units[i].to_bits());
+        }
+        (self.words[16], self.words[17], self.words[18], self.words[19]) = (self.kappa.to_bits(), bmax.to_bits(), n2 as u64, sk as u64);
+        out[..8 * self.words.len()].copy_from_slice(bytes_of(&self.words));
+        Ok(())
+    }
 }

@@ -240,3 +240,17 @@ fn k3_model_encode_is_segment_encode() {
     let (right, _) = reencode(&b, &model, 2, &order, 4096, false, None);
     exact(&Segment::from_bytes(bytes(&right)).unwrap(), &b.rows, 96, Metric::L2, &alive, &q).unwrap();
 }
+
+#[test]
+fn a_model_of_another_version_is_refused() {
+    let b = built(3_000, 32, Metric::L2, 3);
+    let mut words = b.model_words();
+    let raw = bytes(&words);
+    let tag = raw.windows(8).position(|w| w == b"PRVMODEL").expect("the model's tail");
+    assert!(Model::from_bytes(raw).is_ok());
+    let at = (tag + 8) / 8;
+    assert_eq!(words[at], proven::MODEL_VERSION);
+    words[at] += 1;
+    let err = Model::from_bytes(bytes(&words)).err().expect("a later version is refused");
+    assert!(err.to_string().contains("version"), "{err}");
+}

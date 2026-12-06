@@ -6,17 +6,24 @@
 //! rows added later without the segment (`Model::encode`).
 //!
 //! The model's bytes (`Segment::write_model`) are a segment of no rows (every row section empty,
-//! every list empty), so `Segment::from_bytes` checks them, followed by a tail: a tag, the rows,
-//! and the real offsets of the lists and of their sketch blocks.
+//! every list empty), so `Segment::from_bytes` checks them, its header saying all a segment's
+//! header says (format, levels, metric), followed by a tail: a tag, the tail's version and length,
+//! the rows, and the real offsets of the lists and of their sketch blocks. A later version may
+//! add fields after these (`MODEL_VERSION`); a reader refuses a version it does not know.
+//!
+//! Making the rows again is the build's own second pass (`build::Coder`), not a copy of it.
 
-use crate::build::{block, bytes_of, encode, layout, sketch, times_transposed_f64, Rows, BLOCK};
+use crate::build::{bytes_of, layout, Coder, Placed, Rows};
 use crate::scan::Encoded;
 use crate::{bad, Copies, Level, Metric, Segment, Sketch, FIXED, MAGIC};
-use rayon::prelude::*;
 use std::io;
 
 /// Begins a model's tail.
-const TAIL: u64 = u64::from_le_bytes(*b"PRVMODL1");
+const TAIL: u64 = u64::from_le_bytes(*b"PRVMODEL");
+/// The version of the model's tail this kernel writes (and the latest it reads).
+pub const MODEL_VERSION: u64 = 1;
+/// Words of a version 1 tail before the lists' offsets: tag, version, the tail's bytes, rows.
+const TAIL_HEAD: usize = 4;
 
 /// A segment's model, read from bytes (`Model::from_bytes`) or viewed in a segment (`Segment::model`).
 pub struct Model<'a> {
@@ -41,7 +48,7 @@ fn empty_layout(seg: &Segment) -> (Vec<u64>, usize) {
 impl<'a> Segment<'a> {
     /// Bytes of this segment's model (`write_model`).
     pub fn model_len(&self) -> usize {
-        empty_layout(self).1 + 16 + 16 * (self.lists() + 1)
+        empty_layout(self).1 + 8 * TAIL_HEAD + 16 * (self.lists() + 1)
     }
 
     /// Writes this segment's model to `out` (`model_len` bytes, zeroed). An error for a segment
@@ -60,11 +67,14 @@ impl<'a> Segment<'a> {
         // (the lists' offsets, the copies' and the sketches' are all zeros in a segment of no rows)
         out[..8 * words.len()].copy_from_slice(bytes_of(&words));
         let sk_off: Vec<u64> = self.sketch.as_ref().map_or(vec![0u64; lists + 1], |s| s.off.to_vec());
+        let tail_len = 8 * TAIL_HEAD + 16 * (lists + 1);
         let tail = &mut out[len..];
-        tail[..8].copy_from_slice(&TAIL.to_ne_bytes());
-        tail[8..16].copy_from_slice(&(self.n as u64).to_ne_bytes());
-        tail[16..][..8 * (lists + 1)].copy_from_slice(bytes_of(self.off));
-        tail[16 + 8 * (lists + 1)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
+        for (i, w) in [TAIL, MODEL_VERSION, tail_len as u64, self.n as u64].into_iter().enumerate() {
+            tail[8 * i..][..8].copy_from_slice(&w.to_ne_bytes());
+        }
+        let at = 8 * TAIL_HEAD;
+        tail[at..][..8 * (lists + 1)].copy_from_slice(bytes_of(self.off));
+        tail[at + 8 * (lists + 1)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
         Ok(())
     }
 
@@ -137,14 +147,19 @@ impl<'a> Model<'a> {
         }
         let (_, len) = empty_layout(&empty);
         let lists = empty.lists();
-        let tail = bytes.get(len..len + 16 + 16 * (lists + 1)).ok_or_else(|| bad("a model's tail is missing"))?;
-        let word = |i: usize| u64::from_ne_bytes(tail[8 * i..8 * i + 8].try_into().unwrap());
-        if word(0) != TAIL {
+        let head = bytes.get(len..len + 8 * TAIL_HEAD).ok_or_else(|| bad("a model's tail is missing"))?;
+        let head_word = |i: usize| u64::from_ne_bytes(head[8 * i..8 * i + 8].try_into().unwrap());
+        if head_word(0) != TAIL {
             return Err(bad("a model's tail is damaged"));
         }
-        let n = word(1) as usize;
-        let off: Vec<u64> = (0..=lists).map(|i| word(2 + i)).collect();
-        let sk_off: Vec<u64> = (0..=lists).map(|i| word(3 + lists + i)).collect();
+        if head_word(1) != MODEL_VERSION {
+            return Err(bad(&format!("a model of version {} (this kernel reads version {MODEL_VERSION})", head_word(1))));
+        }
+        let tail = bytes.get(len..len + head_word(2) as usize).filter(|t| t.len() >= 8 * TAIL_HEAD + 16 * (lists + 1)).ok_or_else(|| bad("a model's tail is cut short"))?;
+        let word = |i: usize| u64::from_ne_bytes(tail[8 * i..8 * i + 8].try_into().unwrap());
+        let n = word(3) as usize;
+        let off: Vec<u64> = (0..=lists).map(|i| word(TAIL_HEAD + i)).collect();
+        let sk_off: Vec<u64> = (0..=lists).map(|i| word(TAIL_HEAD + 1 + lists + i)).collect();
         let sk = empty.sketch.as_ref().map_or(0, |s| s.dims);
         if off[0] != 0 || off[lists] != n as u64 || off.windows(2).any(|w| w[0] > w[1]) || (sk > 0 && (sk_off[0] != 0 || (0..lists).any(|i| sk_off[i + 1] != sk_off[i] + (off[i + 1] - off[i]).div_ceil(16)))) {
             return Err(bad("a model's lists do not fit its rows"));
@@ -209,44 +224,31 @@ impl<'a> Model<'a> {
     /// `ids` (in place order): rows are given to `Reencoder::add` in any order and groups, then
     /// `finish` writes what depends on all of them. A row never given is written as zeros: the
     /// segment is then sound only once a fold leaves it out (`Reencoder::present`).
-    pub fn reencoder<'m>(&'m self, ids: &'m [u64], out: &'m mut [u8]) -> io::Result<Reencoder<'m, 'a>> {
-        let (n, lists) = (self.seg.n, self.lists());
+    pub fn reencoder<'m>(&'m self, ids: &'m [u64], out: &'m mut [u8]) -> io::Result<Reencoder<'m>> {
+        let (n, lists, seg) = (self.seg.n, self.lists(), &self.seg);
         if ids.len() != n || out.len() < self.segment_len() {
             return Err(bad("the rows or the buffer do not fit the model"));
         }
-        let levels: Vec<usize> = self.seg.levels.iter().map(|l| l.hi - l.lo).collect();
-        let (nl, dp) = (levels.len(), levels.iter().sum::<usize>());
-        let sk = self.seg.sketch.as_ref().map_or(0, |s| s.dims);
+        let levels: Vec<usize> = seg.levels.iter().map(|l| l.hi - l.lo).collect();
+        let nl = levels.len();
+        let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
         let (words, len) = layout(self.head(), &levels, n, 0, self.sk_off[lists] as usize * (2 * sk + 128));
         let start = |section: usize| words[FIXED + 2 * section] as usize;
         let out = &mut out[..len];
-        let small: [&[u8]; 6] = [bytes_of(self.seg.mean), bytes_of(self.seg.basis), bytes_of(self.seg.step), bytes_of(self.seg.cent.codes), bytes_of(self.seg.cent.meta), bytes_of(&self.off)];
+        let small: [&[u8]; 6] = [bytes_of(seg.mean), bytes_of(seg.basis), bytes_of(seg.step), bytes_of(seg.cent.codes), bytes_of(seg.cent.meta), bytes_of(&self.off)];
         for (i, b) in small.iter().enumerate() {
             out[start(i)..][..b.len()].copy_from_slice(b);
         }
         let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
         out[start(copies_at)..][..8 * (lists + 1)].fill(0);
         out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&self.sk_off));
-        out[start(6)..][..8 * n].copy_from_slice(bytes_of(ids));
         let mut list_of = vec![0u32; n];
         (0..lists).for_each(|l| list_of[self.off[l] as usize..self.off[l + 1] as usize].fill(l as u32));
-        let cd = self.seg.cd;
-        Ok(Reencoder {
-            model: self,
-            out,
-            words,
-            levels,
-            nl,
-            dp,
-            sk,
-            basis64: self.seg.basis.iter().map(|&v| v as f64).collect(),
-            decoded: self.seg.cent.codes.iter().enumerate().map(|(i, &c)| c as f32 * self.seg.step[i % cd]).collect(),
-            list_of,
-            sk_numbers: vec![[0f32; 4]; if sk > 0 { n } else { 0 }],
-            bmax: 0.0,
-            present: vec![0u64; n.div_ceil(64)],
-            plain: false,
-        })
+        let cd = seg.cd;
+        let decoded = seg.cent.codes.iter().enumerate().map(|(i, &c)| c as f32 * seg.step[i % cd]).collect();
+        let basis64 = seg.basis.iter().map(|&v| v as f64).collect();
+        let coder = Coder::new(words, seg.metric, seg.kappa, seg.mean, basis64, seg.step, levels, decoded, seg.cent.meta, &self.off, &self.sk_off, sk, None);
+        Ok(Reencoder { coder, out, ids, list_of, present: vec![0u64; n.div_ceil(64)] })
     }
 
     /// The whole segment again, row p (in place order) encoded from `input.row(p)`, named `ids[p]`.
@@ -261,29 +263,20 @@ impl<'a> Model<'a> {
     }
 }
 
-/// A segment being made again from its model (`Model::reencoder`).
-pub struct Reencoder<'m, 'a> {
-    model: &'m Model<'a>,
+/// A segment being made again from its model (`Model::reencoder`), by the build's second pass.
+pub struct Reencoder<'m> {
+    coder: Coder<'m>,
     out: &'m mut [u8],
-    words: Vec<u64>,
-    levels: Vec<usize>,
-    nl: usize,
-    dp: usize,
-    sk: usize,
-    basis64: Vec<f64>,
-    decoded: Vec<f32>,
+    ids: &'m [u64],
     list_of: Vec<u32>,
-    sk_numbers: Vec<[f32; 4]>, // by place, until their largest are known
-    bmax: f64,
     present: Vec<u64>,
-    plain: bool,
 }
 
-impl Reencoder<'_, '_> {
+impl Reencoder<'_> {
     /// Rotates rows by a plain loop in f64 instead of the build's GEMM: another order of summation,
     /// as another CPU's GEMM may use (a test of what that changes).
     pub fn set_plain_rotation(&mut self, plain: bool) {
-        self.plain = plain;
+        self.coder.plain = plain;
     }
 
     /// A bit per place: the rows given so far.
@@ -294,85 +287,24 @@ impl Reencoder<'_, '_> {
     /// Encodes `input`'s rows, row i into place `places[i]` (each under the list it is under in
     /// the model), as the build's second pass encodes them. An error if a row is not finite.
     pub fn add<R: Rows + ?Sized>(&mut self, places: &[u32], input: &R) -> io::Result<()> {
-        let seg = &self.model.seg;
-        let (d, dp, nl, sk, cd) = (seg.d, self.dp, self.nl, self.sk, seg.cd);
-        assert!(input.len() == places.len() && input.dim() == d, "a row per place");
-        let start = |section: usize| self.words[FIXED + 2 * section] as usize;
-        let (blocks_at, sk_block) = (start(10 + 4 * nl + 1), 2 * sk + 128);
-        let (mut buf, mut v, mut rot) = (Vec::with_capacity(BLOCK * d), vec![0f32; d], vec![0f64; BLOCK * dp]);
-        let (mut row_codes, mut row_numbers) = (vec![0i8; BLOCK * dp], vec![0f32; BLOCK * (3 * nl + 1)]);
-        let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
-        for s in (0..places.len()).step_by(BLOCK) {
-            let rows = s..(s + BLOCK).min(places.len());
-            block(input, rows.clone(), seg.metric, Some(seg.mean), &mut v, &mut buf)?;
-            let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
-            self.bmax = norms.iter().fold(self.bmax, |m, n2| m.max(n2.sqrt()));
-            let y = &mut rot[..rows.len() * dp];
-            if self.plain {
-                for (yr, xr) in y.chunks_exact_mut(dp).zip(buf.chunks_exact(d)) {
-                    for (k, out) in yr.iter_mut().enumerate() {
-                        *out = xr.iter().zip(&self.basis64[k * d..][..d]).fold(0.0, |a, (x, b)| a + x * b);
-                    }
-                }
-            } else {
-                times_transposed_f64(&buf, &self.basis64, d, y);
-            }
-            let (kappa, levels) = (seg.kappa, &self.levels);
-            (y.par_chunks_exact(dp), &norms, row_codes.par_chunks_exact_mut(dp), row_numbers.par_chunks_exact_mut(3 * nl + 1)).into_par_iter().for_each(|(y, &n2, c, m)| encode(y, n2, kappa, 0.0, seg.step, levels, c, m));
-            if sk > 0 {
-                let (list_of, decoded, cent) = (&self.list_of, &self.decoded, &seg.cent);
-                (y.par_chunks_exact(dp), &norms, &places[rows.clone()], row_bits.par_chunks_exact_mut(sk / 8), &mut row_sketch[..rows.len()]).into_par_iter().for_each(|(y, &n2, &p, bits, numbers)| {
-                    let l = list_of[p as usize] as usize;
-                    *numbers = sketch(y, n2, kappa, &decoded[l * cd..][..cd], cent.meta[l][3], sk, bits);
-                });
-            }
-            for (i, r) in rows.enumerate() {
-                let p = places[r] as usize;
-                self.present[p / 64] |= 1 << (p % 64);
-                let (c, m) = (&row_codes[i * dp..][..dp], &row_numbers[i * (3 * nl + 1)..][..3 * nl + 1]);
-                if sk > 0 {
-                    let l = self.list_of[p] as usize;
-                    let at = p - self.model.off[l] as usize;
-                    let blk = blocks_at + (self.model.sk_off[l] as usize + at / 16) * sk_block;
-                    (0..sk / 8).for_each(|b| self.out[blk + 16 * b + at % 16] = row_bits[i * (sk / 8) + b]);
-                    self.sk_numbers[p] = row_sketch[i];
-                }
-                let mut lo = 0;
-                for (li, &w) in self.levels.iter().enumerate() {
-                    let numbers = [m[3 * li], m[3 * li + 1], m[3 * li + 2], m[3 * nl]];
-                    self.out[start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
-                    self.out[start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&numbers));
-                    lo += w;
-                }
-            }
-        }
+        assert!(input.len() == places.len() && input.dim() == self.coder_dims(), "a row per place");
+        let (list_of, ids) = (&self.list_of, self.ids);
+        let at = |r: usize| {
+            let p = places[r] as usize;
+            Placed { place: p, list: list_of[p] as usize, id: ids[p], copy: None }
+        };
+        self.coder.add(input, 0..places.len(), at, self.out)?;
+        places.iter().for_each(|&p| self.present[p as usize / 64] |= 1 << (p % 64));
         Ok(())
+    }
+
+    fn coder_dims(&self) -> usize {
+        self.coder.dims()
     }
 
     /// Writes what depends on every row (the sketches' units and numbers, the largest distance
     /// from the mean) and the header. Rows never given count for nothing.
-    pub fn finish(mut self) -> io::Result<()> {
-        let model = self.model;
-        let (sk, lists, nl) = (self.sk, model.lists(), self.nl);
-        if sk > 0 {
-            let blocks_at = self.words[FIXED + 2 * (10 + 4 * nl + 1)] as usize;
-            let top = |i: usize| self.sk_numbers.iter().fold(0f32, |m, v| m.max(v[i].abs())).max(f32::MIN_POSITIVE) as f64;
-            let units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
-            for l in 0..lists {
-                let len = (model.off[l + 1] - model.off[l]) as usize;
-                for at in 0..len.div_ceil(16) * 16 {
-                    let slot = blocks_at + (model.sk_off[l] as usize + at / 16) * (2 * sk + 128) + 2 * sk + 2 * (at % 16);
-                    let raw = self.sk_numbers.get(model.off[l] as usize + at).filter(|_| at < len).map_or([0, i16::MIN as u16, 0, 0], |v| {
-                        let unit = |i: usize| v[i] as f64 / units[i];
-                        [unit(0).round() as u16, unit(1).round() as i16 as u16, unit(2).ceil() as u16, unit(3).ceil() as u16]
-                    });
-                    (0..4).for_each(|i| self.out[slot + 32 * i..][..2].copy_from_slice(&raw[i].to_ne_bytes()));
-                }
-            }
-            (0..4).for_each(|i| self.words[20 + i] = units[i].to_bits());
-        }
-        (self.words[16], self.words[17], self.words[18], self.words[19]) = (model.seg.kappa.to_bits(), self.bmax.to_bits(), 0, sk as u64);
-        self.out[..8 * self.words.len()].copy_from_slice(bytes_of(&self.words));
-        Ok(())
+    pub fn finish(self) -> io::Result<()> {
+        self.coder.finish(0, self.out)
     }
 }
