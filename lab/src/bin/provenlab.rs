@@ -127,6 +127,9 @@ fn main() {
         let mut reads = 0usize; // rows an ordered host fetches: those below the k-th distance, and the one that stops it
         let mut settled = 0usize;
         let mut cycles = vec![u64::MAX; nq];
+        // (--perq FILE: a line a query: probes, query, best ms, fewest cycles, then what its search
+        // did: rows swept, passed their sketch, outlasted the first level, finished, hits)
+        let mut perq = vec![[0u64; 5]; nq];
         for pass in 0..=passes {
             scratch = Scratch::default();
             // the first pass warms the caches and is not counted; of the others each query keeps
@@ -135,6 +138,7 @@ fn main() {
             settled = 0;
             for qi in 0..nq {
                 let q = &queries[qi * d..][..d];
+                let did = (scratch.swept, scratch.passed, scratch.outlasted, scratch.finished);
                 let (t, before) = (Instant::now(), counters());
                 let hits = seg.search_with(q, k, probes, Tolerance::default(), None, Tail { share: tail, hedge }, &mut scratch);
                 let took = t.elapsed().as_secs_f64() * 1e3;
@@ -168,6 +172,7 @@ fn main() {
                     continue;
                 }
                 (ms[qi], cycles[qi]) = (ms[qi].min(took), cycles[qi].min(after.1 - before.1));
+                perq[qi] = [scratch.swept - did.0, scratch.passed - did.1, scratch.outlasted - did.2, scratch.finished - did.3, hits.len() as u64];
                 // the host's part: score what came back, keep the best k
                 fetched += hits.len();
                 // rows whose bounds overlap no other row's: a host that trusts the bounds need not score them
@@ -191,6 +196,14 @@ fn main() {
                 let want = &gt[qi * gt_k..][..k];
                 found += scored.iter().filter(|s| want.contains(&(s.1 as i32))).count();
                 same += scored.iter().map(|s| s.1 as i32).eq(want.iter().copied()) as usize;
+            }
+        }
+        if let Some(i) = args.iter().position(|a| a == "--perq") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&args[i + 1]).unwrap();
+            for qi in 0..nq {
+                let c = perq[qi];
+                writeln!(f, "{probes} {qi} {:.4} {} {} {} {} {} {}", ms[qi], cycles[qi], c[0], c[1], c[2], c[3], c[4]).unwrap();
             }
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());

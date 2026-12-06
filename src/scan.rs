@@ -2032,6 +2032,29 @@ impl Segment<'_> {
                     alive.iter().filter(|a| a.0 >= cut).for_each(|&(_, r, _)| next.iter().for_each(|l| advise_row(l, r, advise)));
                 }
                 alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| next.iter().for_each(|l| prefetch(l, r)));
+                // Asked to (a host whose map is short of memory): the rows that pass that level at
+                // the bar as it stands are asked for at the level after it, and for their ids, before
+                // the loop below reads any. The bar only rises, so these are all the rows the loop
+                // can read there; each would otherwise wait for the disk in turn (at 4 GB for Cohere's
+                // 10M rows, 40 to 55 such waits a query). The loop is the same, and so is the answer.
+                if let Some(advise) = mapped_advice.filter(|_| from + 1 < levels.len()) {
+                    let (l, deeper) = (&levels[from], &levels[from + 1]);
+                    for &(_, r, known) in alive.iter().filter(|a| a.0 >= cut) {
+                        let q = &(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] })[from];
+                        let [l1, err, rho, half] = l.meta[r];
+                        let (dot, fine) = level_dots(l, q, r);
+                        let known = known
+                            + if q.fine.is_empty() {
+                                q.scale * dot as f32 + q.half * l1 + q.norm * err
+                            } else {
+                                q.scale * dot as f32 + q.fine_scale * fine as f32 + q.half * l1 + q.norm * err
+                            };
+                        if known + q.rest * rho - half >= cut {
+                            advise_row(deeper, r, advise);
+                            advise(crate::build::bytes_of(&ids[r..r + 1]));
+                        }
+                    }
+                }
                 'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
                     if let Some(&(_, ahead, _)) = alive.get(i + ROW_AHEAD) {
                         next.iter().for_each(|l| prefetch(l, ahead));
