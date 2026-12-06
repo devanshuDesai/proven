@@ -8,7 +8,7 @@
 //! length (a prefix of the embedding, as an index that codes fewer coordinates sees it), and
 //! `--gt FILE` gives their true neighbours (i32, gt_k per query, as gt.i32).
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--tail 1.0] [--hedge 0.4] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--save FILE | --load FILE]
+//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--save FILE | --load FILE]
 
 use memmap2::Mmap;
 use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
@@ -75,6 +75,7 @@ fn main() {
     o.rest = opt("--rest", "0.006").parse().unwrap();
     o.sketch = opt("--sketch", "auto").parse().ok(); // a number of coordinates, 0 for none; anything else lets the build choose
     o.levels = opt("--levels", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+    o.bits = opt("--bits", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     let ids: Vec<u64> = (0..n as u64).collect();
     let t = Instant::now();
     let bytes = match args.iter().position(|a| a == "--load") {
@@ -118,13 +119,14 @@ fn main() {
     let passes: usize = opt("--passes", "1").parse().unwrap();
     for probes in opt("--probes", "0").split(',').map(|s| s.parse::<usize>().unwrap()) {
         let (mut ms, mut found, mut same, mut fetched, mut work) = (vec![f64::INFINITY; nq], 0, 0, 0, (0u64, 0u64));
+        let mut reads = 0usize; // rows an ordered host fetches: those below the k-th distance, and the one that stops it
         let mut settled = 0usize;
         let mut cycles = vec![u64::MAX; nq];
         for pass in 0..=passes {
             scratch = Scratch::default();
             // the first pass warms the caches and is not counted; of the others each query keeps
             // its best time and fewest cycles (on a shared machine the best is the least disturbed)
-            (found, same, fetched, work) = (0, 0, 0, (0, 0));
+            (found, same, fetched, work, reads) = (0, 0, 0, (0, 0), 0);
             settled = 0;
             for qi in 0..nq {
                 let q = &queries[qi * d..][..d];
@@ -162,6 +164,12 @@ fn main() {
                     assert!(o.metric == Metric::Cosine || (h.lower <= s.0 && s.0 <= h.upper), "bounds {}..{} miss {}", h.lower, h.upper, s.0);
                 }
                 scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                if let Some(&(kth, _)) = scored.get(k - 1) {
+                    let below = hits.iter().filter(|h| h.lower < kth).count();
+                    reads += (below + 1).min(hits.len());
+                } else {
+                    reads += hits.len();
+                }
                 scored.truncate(k);
                 let want = &gt[qi * gt_k..][..k];
                 found += scored.iter().filter(|s| want.contains(&(s.1 as i32))).count();
@@ -170,12 +178,13 @@ fn main() {
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "k={k} probes={probes} tail={tail} hedge={hedge} recall={:.4} identical={same}/{nq} ms_median={:.3} ms_mean={:.3} ms_p95={:.3} host_fetches={:.1} settled={:.1} kinstr={:.0} kcycles={:.0} swept={:.0} passed={:.0} outlasted={:.0} finished={:.1}",
+            "k={k} probes={probes} tail={tail} hedge={hedge} recall={:.4} identical={same}/{nq} ms_median={:.3} ms_mean={:.3} ms_p95={:.3} host_fetches={:.1} host_reads={:.1} settled={:.1} kinstr={:.0} kcycles={:.0} swept={:.0} passed={:.0} outlasted={:.0} finished={:.1}",
             found as f64 / (nq * k) as f64,
             ms[nq / 2],
             ms.iter().sum::<f64>() / nq as f64,
             ms[nq * 95 / 100],
             fetched as f64 / nq as f64,
+            reads as f64 / nq as f64,
             settled as f64 / nq as f64,
             work.0 as f64 / nq as f64 / 1e3,
             cycles.iter().sum::<u64>() as f64 / nq as f64 / 1e3,
