@@ -1388,7 +1388,9 @@ impl Segment<'_> {
         // What the bounds owe to arithmetic: the basis not being exactly orthonormal, the rotation
         // being done in f32 (<A, B> is off by at most |error in A| bmax), and a few f32 operations
         // on numbers no larger than |a| bmax + bmax^2.
-        let guard = (2.0 * self.kappa * (1.0 + self.kappa) + rot_rel) * an2.sqrt() * bmax + rot_abs * bmax + 1e-5 * (an2.sqrt() * bmax + bmax * bmax) + f64::MIN_POSITIVE;
+        // (and the f64 arithmetic at the scale of |a|^2: a = query - mean rounded, |a|^2 a rounded sum
+        // of d squares, and the bounds' and the bar's sums of terms up to |a|^2 + |b|^2 + 2 |a| |b|)
+        let guard = (2.0 * self.kappa * (1.0 + self.kappa) + rot_rel) * an2.sqrt() * bmax + rot_abs * bmax + 1e-5 * (an2.sqrt() * bmax + bmax * bmax) + (d as f64 + 8.0) * f64::EPSILON * (an2 + bmax * bmax) + f64::MIN_POSITIVE;
         if !(an2.sqrt() * bmax < 1e30) {
             // Too far (or not finite) for f32 bounds to mean anything: rule nothing out.
             let all = |ids: &[u64], bits: Option<&[u64]>| -> Vec<Hit> {
@@ -1981,11 +1983,20 @@ impl Segment<'_> {
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
+                    // (while no row closes the result yet: the rows before this level, to find one it rules out with proof)
+                    let before: Vec<(usize, f32)> = if beyond.is_none() { alive.iter().map(|a| (a.1, a.2)).collect() } else { Vec::new() };
                     if bent.is_empty() || !deep {
                         next_level(&levels[1], &ql[1], cut, alive);
                     } else {
                         let most = bent.iter().fold(ql[1].rest, |m, &(_, k)| m.max(lq[k][1].rest));
                         next_level_leaning(&levels[1], &ql[1], most, |r| q_of(r)[1].rest, cut, alive);
+                    }
+                    if !before.is_empty() && before.len() > alive.len() {
+                        let proof = QLevel { rest: ql[1].proof, ..ql[1].clone() };
+                        beyond = before.iter().filter(|&&(r, _)| alive.iter().all(|a| a.1 != r)).find(|&&(r, known)| {
+                            let (dot, fine) = level_dots(&levels[1], &proof, r);
+                            grow(&levels[1], &proof, r, known, dot, fine).0 < cut
+                        }).map(|&(r, _)| (s, r));
                     }
                     from = 2;
                 }

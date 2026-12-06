@@ -602,7 +602,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
         let mut at = 0;
         // (a level of 4 bits cut short keeps a multiple of 32: one more piece of 16 if that fits, else 8 bits)
         let kept: Vec<(usize, usize)> = levels.iter().zip(&bits).map(|(&w, &b)| {
-            let mut kept = w.min(coded - at);
+            let mut kept = w.min(coded.saturating_sub(at));
             let b = if b == 4 && kept % 32 != 0 { if kept + 16 <= w && at + kept + 16 <= full { kept += 16; 4 } else { 8 } } else { b };
             at += kept;
             (kept, b)

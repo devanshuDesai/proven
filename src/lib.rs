@@ -217,7 +217,7 @@ impl<'a> Segment<'a> {
                 return Err(bad("a level's codes are neither int8 nor 4-bit pairs past the first level"));
             }
             let level = Level { lo, hi, bits, codes: view(bytes, t, 7 + 2 * i)?, meta: view(bytes, t, 8 + 2 * i)? };
-            if (hi - lo) % 16 != 0 || hi == lo || level.codes.len() != n * level.bytes() || level.meta.len() != n {
+            if (hi - lo) % 16 != 0 || hi == lo || n.checked_mul(level.bytes()) != Some(level.codes.len()) || level.meta.len() != n {
                 return Err(bad("a level's arrays do not fit the row count"));
             }
             levels.push(level);
@@ -228,12 +228,12 @@ impl<'a> Segment<'a> {
         let mut copies = Copies { levels: Vec::with_capacity(nlevels), off: view(bytes, t, at)?, ids: view(bytes, t, at + 1)?, src: view(bytes, t, at + 2)? };
         for (i, l) in levels.iter().enumerate() {
             let level = Level { lo: l.lo, hi: l.hi, bits: l.bits, codes: view(bytes, t, at + 3 + 2 * i)?, meta: view(bytes, t, at + 4 + 2 * i)? };
-            if level.codes.len() != n2 * l.bytes() || level.meta.len() != n2 {
+            if n2.checked_mul(l.bytes()) != Some(level.codes.len()) || level.meta.len() != n2 {
                 return Err(bad("a level's copies do not fit their count"));
             }
             copies.levels.push(level);
         }
-        if copies.off.len() != lists + 1 || copies.ids.len() != n2 || copies.src.len() != n2 || copies.off[0] != 0 || copies.off[lists] != n2 as u64 || copies.off.windows(2).any(|w| w[0] > w[1]) || copies.src.iter().any(|&r| r as usize >= n) {
+        if lists.checked_add(1) != Some(copies.off.len()) || copies.ids.len() != n2 || copies.src.len() != n2 || copies.off[0] != 0 || copies.off[lists] != n2 as u64 || copies.off.windows(2).any(|w| w[0] > w[1]) || copies.src.iter().any(|&r| r as usize >= n) {
             return Err(bad("the copies do not fit the header"));
         }
         let (sk, at) = (h[19] as usize, at + 3 + 2 * nlevels);
