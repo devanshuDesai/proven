@@ -125,6 +125,16 @@ pub fn touched() -> Vec<(usize, usize)> {
 /// Rows swept in one go once the pruning bar is set: several lists, when lists are short.
 const BATCH: usize = 512;
 
+/// Where rows have sketches, a search with no bar yet first reads, of the first list, this many
+/// times k of its rows (at least `FRONT_LEAST`), those its sketches allow most, to every level: the
+/// list's front rows. The bar they set then rules out the rest of the list by its sketches, as it
+/// does in the lists after it. Without this the first list's first level is read whole: in a
+/// segment of records (`MAGIC_06`), the whole list, 160 pages of the 10M Cohere index's lists of
+/// 790 rows when not in memory. (The share each round may let through, `SEED_PAST_SHARE`, does not
+/// count the first list, as before.)
+const FRONT_PER_K: usize = 2;
+const FRONT_LEAST: usize = 16;
+
 /// A search leans (`leaning`) the lists nearest the query, in `order`, until this many in a row
 /// do not; and asks for this many centres ahead of the one it weighs.
 const LEAN_QUIET: usize = 8;
@@ -1743,12 +1753,17 @@ impl Segment<'_> {
         // (the rows read past their sketches, and how many of them went past every level; whether
         // the share is given up)
         let (mut past_read, mut past_finished, mut unranked) = (0usize, 0usize, false);
+        // (the first list's front rows, in row order (`FRONT_PER_K`); whether the batch now read is
+        // that list again, for the rest of its rows; where that batch starts, once the front is read)
+        let (mut front, mut again, mut back_to) = (Vec::<usize>::new(), false, None::<usize>);
         while next < order.len() {
             // One list at a time until k rows are bounded (the bar comes from the nearest lists) and
             // when a sparse filter picks the rows; after that, lists by the batch, so that what a
             // sweep costs to set up is paid once for several short lists.
+            let this_again = std::mem::take(&mut again);
             let (start, mut covered) = (next, 0);
-            while next < order.len() && (next == start || (!sparse && set(&heap) && covered < BATCH)) {
+            // (a list read again after its front: on its own)
+            while next < order.len() && (next == start || (!this_again && !sparse && set(&heap) && covered < BATCH)) {
                 covered += (self.off[order[next].1 + 1] - self.off[order[next].1]) as usize;
                 next += 1;
             }
@@ -1782,7 +1797,11 @@ impl Segment<'_> {
                 }
             }
             for (s, &(levels, off, ids, include, via)) in stores.iter().enumerate().filter_map(|(s, store)| store.as_ref().map(|store| (s, store))) {
+                if this_again && s != 0 {
+                    continue; // (the other stores read this list whole with the front)
+                }
                 let first = &levels[0];
+                let mut fronting = false; // (whether this batch reads the first list's front)
                 // (only the segment's rows and their copies lie in its bytes; rows added since are the host's)
                 let mapped_advice = (*advise).filter(|_| s < 2);
                 let mut sketched = false; // (whether these rows are read past their sketches)
@@ -1841,7 +1860,9 @@ impl Segment<'_> {
                         // read only for the rows their sketches do not dismiss (asked for as they
                         // are found, read once the batch's sketches are done).
                         past.clear();
-                        // (at most about a share of them: see above)
+                        // (at most about a share of them: see above; not the first list, read again
+                        // after its front, which the share did not count before there was a front)
+                        if !this_again {
                         let r = (start >= seeds) as usize;
                         let end = if r == 0 { seeds } else { order.len() };
                         if r != round {
@@ -1861,7 +1882,7 @@ impl Segment<'_> {
                             keeping = true;
                             for &(x, list) in &order[round_from..start] {
                                 sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, cut, &mut |r, ub| {
-                                    if included(r) {
+                                    if included(r) && (front.is_empty() || front.binary_search(&r).is_err()) {
                                         seen.push(key(ub - x));
                                     }
                                 });
@@ -1893,13 +1914,14 @@ impl Segment<'_> {
                             check_at = 2 * round_swept;
                         }
                         round_swept += runs.iter().map(|r| r.len()).sum::<usize>();
+                        }
                         let floor = cut.max(guard);
                         for &(x, list) in &order[start..next] {
                             #[cfg(feature = "pages")]
                             touch(&sk.blocks[sk.off[list] as usize * sk.block_bytes()..sk.off[list + 1] as usize * sk.block_bytes()]);
                             // (`ub - x` is the most the sketch allows the row: x is minus the list's reach)
                             sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, floor, &mut |r, ub| {
-                                if !included(r) {
+                                if !included(r) || (!front.is_empty() && front.binary_search(&r).is_ok()) {
                                     return;
                                 }
                                 if keeping {
@@ -1923,10 +1945,10 @@ impl Segment<'_> {
                                 past.push(r);
                             });
                         }
-                        if !keeping {
+                        if !keeping && !this_again {
                             let_through += past.len();
                         }
-                        (sketched, past_read) = (true, past_read + past.len());
+                        (sketched, past_read) = (true, past_read + if this_again { 0 } else { past.len() });
                         *passed += past.len() as u64;
                         // (four rows at a time where written by hand, each as `first_of` gives it)
                         let mut each = |r: usize, ub: f32, known: f32| {
@@ -1959,6 +1981,35 @@ impl Segment<'_> {
                             assert!(at == past.len());
                             first_rows(first, &past[from..], q0, &mut each);
                         }
+                    } else if let Some(best) = sketch.as_ref().filter(|_| s == 0 && front.is_empty() && !this_again && radius.is_none() && batch_lean.is_empty() && found.is_empty() && next == start + 1).and_then(|(sk, qs)| {
+                        // No bar yet: the list's rows its sketch allows most, if it has more
+                        let (x, list) = order[start];
+                        let mut allowed: Vec<(f32, usize)> = Vec::new();
+                        #[cfg(feature = "pages")]
+                        touch(&sk.blocks[sk.off[list] as usize * sk.block_bytes()..sk.off[list + 1] as usize * sk.block_bytes()]);
+                        sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, f32::NEG_INFINITY, &mut |r, ub| {
+                            if included(r) {
+                                allowed.push((ub, r));
+                            }
+                        });
+                        let m = (FRONT_PER_K * k).max(FRONT_LEAST);
+                        (allowed.len() > m).then(|| {
+                            allowed.select_nth_unstable_by(m - 1, |a, b| b.0.total_cmp(&a.0));
+                            let mut rows: Vec<usize> = allowed[..m].iter().map(|a| a.1).collect();
+                            rows.sort_unstable();
+                            rows
+                        })
+                    }) {
+                        // ... read to every level first (`FRONT_PER_K`); the list is read again after them
+                        if let Some(advise) = mapped_advice {
+                            best.iter().for_each(|&r| advise_row(first, r, advise));
+                        }
+                        best.iter().for_each(|&r| prefetch(first, r));
+                        first_rows(first, &best, q0, &mut |r, ub, known| {
+                            touch_row(first, r);
+                            alive.push((ub, r, known));
+                        });
+                        (front, back_to, fronting) = (best, Some(start), true);
                     } else {
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
                         if let Some(advise) = mapped_advice.filter(|_| s == 0 && self.sketch.is_some()) {
@@ -1971,7 +2022,7 @@ impl Segment<'_> {
                             }
                         }
                         let mut keep = |r: usize, ub: f32, known: f32| {
-                            if included(r) {
+                            if included(r) && (front.is_empty() || front.binary_search(&r).is_err()) {
                                 alive.push((ub, r, known));
                                 if let Some(l) = deeper {
                                     prefetch(l, r);
@@ -2004,11 +2055,13 @@ impl Segment<'_> {
                         }
                         if beyond.is_none() && cut > f32::NEG_INFINITY {
                             // a row of these lists that is ruled out with proof, to close the result with
-                            beyond = runs.iter().flat_map(|rows| rows.clone()).find(|&r| included(r) && first_of(first, q0, r, q0.proof).0 < cut).map(|r| (s, r));
+                            beyond = runs.iter().flat_map(|rows| rows.clone()).find(|&r| included(r) && front.binary_search(&r).is_err() && first_of(first, q0, r, q0.proof).0 < cut).map(|r| (s, r));
                         }
                     }
                 }
-                *swept += runs.iter().map(|r| r.len() as u64).sum::<u64>();
+                if !fronting {
+                    *swept += runs.iter().map(|r| r.len() as u64).sum::<u64>(); // (a list read for its front is counted when read again)
+                }
                 // (a row's levels: its list's set if it leans, else the query's; the lists by where
                 // their rows start, which do not overlap, so a row's list is found by halving)
                 bent.sort_unstable_by_key(|(rows, _)| rows.start);
@@ -2107,7 +2160,7 @@ impl Segment<'_> {
                     }
                     // Past every level: bound the row from both sides with unrounded weights.
                     *finished += 1;
-                    past_finished += sketched as usize;
+                    past_finished += (sketched && !this_again) as usize;
                     levels.iter().for_each(|l| touch_row(l, r));
                     let (lower, upper) = bounds(levels, r);
                     let limit = radius.unwrap_or(if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY });
@@ -2140,11 +2193,14 @@ impl Segment<'_> {
                         cut = bar(&tops);
                     }
                 }
-                if sketched && past_unranked(past_read, past_finished, least) {
+                if sketched && !this_again && past_unranked(past_read, past_finished, least) {
                     // The levels set apart few of the rows the sketches let through: they do not
                     // rank them (see `PAST_FINISHED`). Every row they let through is read.
                     (unranked, keeping, most, guard) = (true, false, f32::NEG_INFINITY, f32::NEG_INFINITY);
                 }
+            }
+            if let Some(at) = back_to.take() {
+                (next, again) = (at, true); // the rest of the first list, with the bar its front set
             }
         }
         // (the row to close with, as its id and its own true lower bound; not one that is also
