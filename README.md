@@ -27,7 +27,18 @@ For a query, those numbers bound a row's true distance from both sides after any
   build and is charged too;
 - trailing coordinates that together hold under 0.6% of the data's variance are not coded at all
   (the last 256 of Cohere's 768): a row keeps their length, a query is not rotated into them, and
-  their part of the inner product is bounded by the two lengths.
+  their part of the inner product is bounded by the two lengths;
+- a level past the first may keep 4-bit codes (`BuildOptions::bits`: two coordinates a byte, -7 to
+  7 on a step of 2.6 standard deviations over 7). What such a code gets wrong is larger, and it is
+  in the stored error norm like any other, so the bounds are wider and still bounds. On Cohere's
+  1M rows, levels of 128, 192 and 192 coordinates with the last at 4 bits take a row from 608
+  bytes to 512, with the same recall at every number of lists read and the same time to within
+  the measurement's noise (about 5%). The search hands the host 6% more rows when it guesses
+  (15.4 against 14.5 at 2,048 lists) and 18% more when it proves (26.7 against 22.7), of which a
+  host that reads them nearest first and stops at the k-th scores 8% more (16.3 against 15.1),
+  over 1,000 queries; on 10M rows the segment would be about 1 GB smaller. It is not the
+  default: a build without `bits` writes the segment it wrote before, byte for byte (format
+  PROVEN04), and one with a 4-bit level writes PROVEN05, which earlier versions refuse.
 
 A search scores the first level of every row of a list in one pass (16 int8 products per NEON
 instruction), drops each row whose lower bound is already above the k-th smallest upper bound seen,
@@ -138,8 +149,9 @@ target/release/provenlab <dataset dir> --cosine --probes 0,64,256 --tail 0.5 --n
 ## Not yet
 
 - Checksums on the segment.
-- On x86-64 the kernels (sketches with SSSE3, AVX2 or AVX-512; int8 levels with AVX2 or AVX-512
-  VNNI) are picked at run time and have been timed on one 4-core AVX-512 machine only.
+- On x86-64 the kernels (sketches with SSSE3, AVX2 or AVX-512; int8 and 4-bit levels with AVX2 or
+  AVX-512 VNNI) are picked at run time and have been timed on one 4-core AVX-512 machine only. On
+  ARM a 4-bit level is read by the plain loop.
 - Inner product, half-precision and sparse vectors.
 - A build keeps about 170 bytes a row of working data (the rows' leading coordinates as int8, their
   lists and places) and some 200 MB of buffers in memory; the vectors and the segment can be maps

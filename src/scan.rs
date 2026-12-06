@@ -29,7 +29,7 @@
 //! spread is outside 1e-12..1e12, and a query too far away for that gets every row back unbounded.
 
 use crate::build::FIRST_PIECES;
-use crate::{Sketch, Level, Metric, Segment};
+use crate::{pack4, unpack4, Level, Metric, Segment, Sketch, NIBBLE};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
@@ -110,7 +110,7 @@ fn touch<T>(_bytes: &[T]) {
 fn touch_row(_l: &Level, _r: usize) {
     #[cfg(feature = "pages")]
     {
-        let w = _l.hi - _l.lo;
+        let w = _l.bytes();
         touch(&_l.codes[_r * w..][..w]);
         touch(&_l.meta[_r.._r + 1]);
     }
@@ -266,7 +266,8 @@ pub struct Encoded {
     pub list: u32,
     /// |row - mean|, rounded up.
     pub norm: f32,
-    /// int8 codes of every rotated coordinate.
+    /// A code for every coded rotated coordinate, one a byte whatever its level's bits (-7..=7 in a
+    /// level of 4 bits).
     pub codes: Vec<i8>,
     /// Per level (sum of |code|, error norm, tail norm), then |row - mean|^2 / 2.
     pub numbers: Vec<f32>,
@@ -296,7 +297,7 @@ impl Extra {
         (0..lists).for_each(|l| off[l + 1] += off[l]);
         let mut next = off.clone();
         let (mut ids, mut order, mut bmax) = (vec![0u64; rows], vec![0u32; rows], 0f64);
-        let mut codes: Vec<Vec<i8>> = seg.levels.iter().map(|l| vec![0i8; rows * (l.hi - l.lo)]).collect();
+        let mut codes: Vec<Vec<i8>> = seg.levels.iter().map(|l| vec![0i8; rows * l.bytes()]).collect();
         let mut meta: Vec<Vec<[f32; 4]>> = (0..nl).map(|_| vec![[0f32; 4]; rows]).collect();
         let (mut sketch, mut sketch_numbers) = (vec![0u8; rows * sk], vec![[0f32; 4]; if sk > 0 { rows } else { 0 }]);
         for i in 0..rows {
@@ -306,7 +307,14 @@ impl Extra {
             next[a.list as usize] += 1;
             (ids[p], order[i], bmax) = (a.id, p as u32, bmax.max(a.norm as f64));
             for (li, l) in seg.levels.iter().enumerate() {
-                codes[li][p * (l.hi - l.lo)..][..l.hi - l.lo].copy_from_slice(&a.codes[l.lo..l.hi]);
+                let (row, from) = (&mut codes[li][p * l.bytes()..][..l.bytes()], &a.codes[l.lo..l.hi]);
+                if l.bits == 4 {
+                    assert!(from.iter().all(|&c| (-7..=7).contains(&c)), "a row encoded by this segment (codes of a 4-bit level within 7)");
+                    // SAFETY: i8 and u8 have one layout.
+                    pack4(from, unsafe { &mut *(row as *mut [i8] as *mut [u8]) });
+                } else {
+                    row.copy_from_slice(from);
+                }
                 meta[li][p] = [a.numbers[3 * li], a.numbers[3 * li + 1], a.numbers[3 * li + 2], a.numbers[3 * nl]];
             }
             if sk > 0 {
@@ -340,7 +348,7 @@ impl Extra {
     }
 
     fn levels<'a>(&'a self, seg: &Segment) -> Vec<Level<'a>> {
-        seg.levels.iter().zip(&self.codes).zip(&self.meta).map(|((l, codes), meta)| Level { lo: l.lo, hi: l.hi, codes, meta }).collect()
+        seg.levels.iter().zip(&self.codes).zip(&self.meta).map(|((l, codes), meta)| Level { lo: l.lo, hi: l.hi, bits: l.bits, codes, meta }).collect()
     }
 }
 
@@ -372,6 +380,8 @@ struct QLevel {
     /// one coordinate dominates rounds all the others coarsely on its grid (`int8_weights`).
     fine: Vec<i8>,
     fine_scale: f32, // times the integer dot product with `fine`
+    bias: i32,       // `NIBBLE` sum(w), for a level of 4 bits (`dot4`)
+    fine_bias: i32,  // ... and of `fine`
     half: f32,  // times the row's l1: what rounding the weights can add
     norm: f32,  // |A[lo..hi]|, times the row's err
     rest: f32,  // |A[hi..]| (times `levels_tail`), times the row's rho
@@ -730,18 +740,70 @@ fn dot_row(a: &[i8], b: &[i8]) -> i32 {
     dot(a, b)
 }
 
+/// <code, w> for a row of a level of 4 bits (`codes` its w / 2 bytes, packed as `NIBBLE` says) and
+/// int8 weights; `bias` is `NIBBLE` sum(w). Exact: the nibbles times the weights, less the bias.
+#[inline(always)]
+fn dot4(codes: &[i8], w: &[i8], bias: i32) -> i32 {
+    let h = codes.len();
+    debug_assert!(w.len() == 2 * h && h % 16 == 0);
+    let (lo, hi) = w.split_at(h);
+    let mut s = 0i32;
+    for ((&b, &x), &y) in codes.iter().zip(lo).zip(hi) {
+        let b = b as u8;
+        s += (b & 15) as i32 * x as i32 + (b >> 4) as i32 * y as i32;
+    }
+    s - bias
+}
+
+/// `NIBBLE` sum(w): what `dot4` takes off.
+fn nibble_bias(w: &[i8]) -> i32 {
+    NIBBLE * w.iter().map(|&x| x as i32).sum::<i32>()
+}
+
+/// `dot_row` for a row of a level of 4 bits.
+#[inline(always)]
+fn dot_row4(codes: &[i8], w: &[i8], bias: i32) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(x) = x86::dot4(x86::isa(), codes, w, bias) {
+        return x;
+    }
+    dot4(codes, w, bias)
+}
+
+/// A row's dot products with a level's weights and its fine weights (0 if it has none), whatever
+/// the level's bits.
+#[inline(always)]
+fn level_dots(l: &Level, q: &QLevel, r: usize) -> (i32, i32) {
+    let b = l.bytes();
+    let codes = &l.codes[r * b..][..b];
+    if l.bits == 4 {
+        (dot_row4(codes, &q.w, q.bias), if q.fine.is_empty() { 0 } else { dot_row4(codes, &q.fine, q.fine_bias) })
+    } else {
+        (dot_row(codes, &q.w), if q.fine.is_empty() { 0 } else { dot_row(codes, &q.fine) })
+    }
+}
+
 /// `dot_codes` of one row on each of `levels`, with the weights of every coordinate (`w`): what
 /// `bounds` adds up. On x86 one kernel does every level of the row, the levels' sums in flight
-/// together; each level's number is `dot_codes`', bit for bit.
+/// together; each level's number is `dot_codes`', bit for bit (a level of 4 bits as its codes
+/// unpacked).
 #[inline(always)]
 fn level_sums(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) {
     #[cfg(target_arch = "x86_64")]
     if x86::level_sums(x86::isa(), levels, r, w, out) {
         return;
     }
+    let mut unpacked = Vec::new();
     for (l, o) in levels.iter().zip(out.iter_mut()) {
-        let width = l.hi - l.lo;
-        *o = dot_codes(&l.codes[r * width..][..width], &w[l.lo..l.hi]);
+        let (width, b) = (l.hi - l.lo, l.bytes());
+        let codes = &l.codes[r * b..][..b];
+        *o = if l.bits == 4 {
+            unpacked.resize(width, 0);
+            unpack4(codes, &mut unpacked);
+            dot_codes(&unpacked, &w[l.lo..l.hi])
+        } else {
+            dot_codes(codes, &w[l.lo..l.hi])
+        };
     }
 }
 
@@ -830,6 +892,7 @@ fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
 /// A row's first level, on its own: (ub, known) as `first_level_c` defines them.
 #[inline(always)]
 fn first_of(l: &Level, q: &QLevel, r: usize, rest: f32) -> (f32, f32) {
+    debug_assert!(l.bits == 8, "the first level is int8");
     let (w, [l1, err, rho, half]) = (l.hi - l.lo, l.meta[r]);
     let codes = &l.codes[r * w..][..w];
     let known = q.scale * dot(codes, &q.w) as f32;
@@ -985,12 +1048,11 @@ fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec
 }
 
 fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    let w = l.hi - l.lo;
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    if q.fine.is_empty() {
+    if q.fine.is_empty() && l.bits == 8 {
         macro_rules! pick {
             ($($pieces:literal)*) => {
-                match w / 16 {
+                match (l.hi - l.lo) / 16 {
                     $($pieces => return next_level_c::<$pieces>(l, q, cut, alive),)*
                     _ => {}
                 }
@@ -1002,7 +1064,7 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
     {
         macro_rules! pick {
             ($($pieces:literal)*) => {
-                match w / 16 {
+                match (l.hi - l.lo) / 16 {
                     $($pieces => if x86::next_level::<$pieces>(x86::isa(), l, q, cut, alive) { return },)*
                     _ => {}
                 }
@@ -1010,10 +1072,7 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
         }
         pick!(1 2 3 4 5 6 7 8 10 12 16 24 32);
     }
-    next_level_with(l, q, cut, alive, |r| {
-        let codes = &l.codes[r * w..][..w];
-        (dot_row(codes, &q.w), if q.fine.is_empty() { 0 } else { dot_row(codes, &q.fine) })
-    });
+    next_level_with(l, q, cut, alive, |r| level_dots(l, q, r));
 }
 
 /// `next_level` for rows whose lists weigh the unread part at their own `rest` (`leaning`; their
@@ -1066,7 +1125,7 @@ fn prefetch(l: &Level, r: usize) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: prfm only hints; the addresses are inside the level's arrays.
     unsafe {
-        let w = l.hi - l.lo;
+        let w = l.bytes();
         let (c, m) = (l.codes.as_ptr().add(r * w), l.meta.as_ptr().add(r));
         let mut o = 0;
         while o < w {
@@ -1077,7 +1136,7 @@ fn prefetch(l: &Level, r: usize) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let w = l.hi - l.lo;
+        let w = l.bytes();
         let (c, m) = (l.codes[r * w..][..w].as_ptr(), &l.meta[r]);
         (0..w).step_by(64).for_each(|o| x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(c.wrapping_add(o).cast()));
         x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>((m as *const [f32; 4]).cast());
@@ -1092,7 +1151,7 @@ fn prefetch(l: &Level, r: usize) {
 /// for it to catch on.)
 #[inline(always)]
 fn prefetch_rows(l: &Level, rows: Range<usize>) {
-    let w = l.hi - l.lo;
+    let w = l.bytes();
     prefetch_span(&l.codes[rows.start * w..rows.end * w]);
     prefetch_span(&l.meta[rows]);
 }
@@ -1142,8 +1201,9 @@ impl Segment<'_> {
         let (relative, absolute) = rotation_error(self.d, y.len(), self.kappa);
         let moved = relative * norm2.sqrt() + absolute;
         let widths: Vec<usize> = self.levels.iter().map(|l| l.hi - l.lo).collect();
+        let bits: Vec<usize> = self.levels.iter().map(|l| l.bits).collect();
         let (mut codes, mut numbers) = (vec![0i8; y.len()], vec![0f32; 3 * widths.len() + 1]);
-        crate::build::encode(&y, norm2, self.kappa, moved, self.step, &widths, &mut codes, &mut numbers);
+        crate::build::encode(&y, norm2, self.kappa, moved, self.step, &widths, &bits, &mut codes, &mut numbers);
         for level in numbers[..3 * widths.len()].chunks_exact_mut(3) {
             (level[1], level[2]) = ((level[1] as f64 + moved) as f32, (level[2] as f64 + moved) as f32);
             (level[1], level[2]) = (level[1].next_up(), level[2].next_up());
@@ -1307,7 +1367,8 @@ impl Segment<'_> {
             .enumerate()
             .map(|(i, l)| {
                 let (w, scale, fine, fine_scale, half) = int8_weights(&weights[l.lo..l.hi]);
-                QLevel { w, scale, fine, fine_scale, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
+                let (bias, fine_bias) = (nibble_bias(&w), nibble_bias(&fine));
+                QLevel { w, scale, fine, fine_scale, bias, fine_bias, half, norm: up(norm(&rot[l.lo..l.hi])), rest: up(levels_tail(tail, i) * past(l.hi)), proof: up(past(l.hi)), precise: sum_error((l.hi - l.lo) / 16 + 17) * (1.0 + self.kappa) * 1.01 }
             })
             .collect();
         // Whether this search leans (`leaning`, and below), and |A| past each level, coded or not,
@@ -1947,13 +2008,12 @@ impl Segment<'_> {
                     }
                     for (l, q) in levels.iter().zip(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] }).skip(from) {
                         touch_row(l, r);
-                        let w = l.hi - l.lo;
                         let [l1, err, rho, half] = l.meta[r];
-                        let codes = &l.codes[r * w..][..w];
+                        let (dot, fine) = level_dots(l, q, r);
                         known += if q.fine.is_empty() {
-                            q.scale * dot_row(codes, &q.w) as f32 + q.half * l1 + q.norm * err
+                            q.scale * dot as f32 + q.half * l1 + q.norm * err
                         } else {
-                            q.scale * dot_row(codes, &q.w) as f32 + q.fine_scale * dot_row(codes, &q.fine) as f32 + q.half * l1 + q.norm * err
+                            q.scale * dot as f32 + q.fine_scale * fine as f32 + q.half * l1 + q.norm * err
                         };
                         if known + q.rest * rho - half < cut {
                             if beyond.is_none() && known + q.proof * rho - half < cut {
@@ -2202,7 +2262,7 @@ mod tests {
         let fine_scale = if two { scale * (1.0 + unit(next)) / 300.0 } else { 0.0 };
         let fine: Vec<i8> = if two { (0..w).map(|_| weight(next)).collect() } else { Vec::new() };
         let half = if two { fine_scale / 2.0 } else { scale / 2.0 }.next_up();
-        QLevel { w: (0..w).map(|_| weight(next)).collect::<Vec<i8>>().into(), scale, fine: fine.into(), fine_scale, half, norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
+        QLevel { w: (0..w).map(|_| weight(next)).collect::<Vec<i8>>().into(), scale, fine: fine.into(), fine_scale, bias: 0, fine_bias: 0, half, norm: unit(next), rest: unit(next), proof: 1.0, precise: 0.0 }
     }
 
     /// The machine's hand-written kernels, each on its own.
@@ -2228,7 +2288,7 @@ mod tests {
         let mut next = rng(seed);
         let n = LENGTHS.iter().map(|l| l + 2).sum::<usize>();
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
         let q = query_level(&mut next, 16 * P, two);
         let mut runs = Vec::new();
         LENGTHS.iter().fold(1, |at, &len| {
@@ -2262,7 +2322,7 @@ mod tests {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
         let q = query_level(&mut next, 16 * P, two);
         for len in LENGTHS {
             let rows: Vec<usize> = (0..len).map(|_| (next() % n as u64) as usize).collect();
@@ -2284,7 +2344,7 @@ mod tests {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
         let q = query_level(&mut next, 16 * P, two);
         for len in LENGTHS {
             let alive: Vec<(f32, usize, f32)> = (0..len).map(|_| (0.0, (next() % n as u64) as usize, unit(&mut next) * 4.0 - 2.0)).collect();
@@ -2313,7 +2373,7 @@ mod tests {
         let mut next = rng(seed);
         let n = 100;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
-        let l = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+        let l = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
         let q = query_level(&mut next, 16 * P, two);
         // (a third of the rows' lists lean, each by its own amount)
         let rests: Vec<f32> = (0..n).map(|_| if next() % 3 == 0 { q.rest + unit(&mut next) } else { q.rest }).collect();
@@ -2344,7 +2404,7 @@ mod tests {
         let mut next = rng(seed);
         for len in LENGTHS {
             let (codes, meta) = rows_of(&mut next, len, 16 * P);
-            let cent = Level { lo: 0, hi: 16 * P, codes: &codes, meta: &meta };
+            let cent = Level { lo: 0, hi: 16 * P, bits: 8, codes: &codes, meta: &meta };
             let (w, scale): (Vec<i8>, f32) = ((0..16 * P).map(|_| weight(&mut next)).collect(), unit(&mut next) * 1e-2);
             let want: Vec<u32> = (0..len).map(|i| (scale * dot(&codes[i * 16 * P..][..16 * P], &w) as f32 - meta[i][3]).to_bits()).collect();
             let mut out = vec![0f32; len];
@@ -2373,6 +2433,82 @@ mod tests {
         each!(next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32);
         each!(next_level_leaning_matches: 1 2 4 8 24);
         each!(rank_matches: 1 2 3 4 5 6 7 8);
+        each!(next_level4_matches: 2 4 6 8 10 12 16 24 32);
+    }
+
+    /// Rows of a level of 4 bits, 16 P coordinates (8 P bytes) a row: every nibble from 0 (-8, which
+    /// no build writes but the kernels must still read exactly) to 15 (7); one row in seven all of
+    /// 0, one in seven all of 15 (the largest dot products of either sign), and the rest at random
+    /// with the extremes often. The numbers as `rows_of` makes them.
+    fn rows4_of(next: &mut impl FnMut() -> u64, n: usize, p: usize) -> (Vec<i8>, Vec<[f32; 4]>) {
+        let codes: Vec<i8> = (0..n * 16 * p)
+            .map(|i| match i / (16 * p) % 7 {
+                0 => -8,
+                1 => 7,
+                _ => match next() % 5 {
+                    0 => 7,
+                    1 => -7,
+                    2 if next() % 3 == 0 => -8,
+                    _ => (next() % 15) as i8 - 7,
+                },
+            })
+            .collect();
+        let meta = codes.chunks_exact(16 * p).map(|c| [c.iter().map(|&x| (x as i32).abs()).sum::<i32>() as f32, unit(next), unit(next) * 3.0, unit(next) * 0.1]).collect();
+        let mut packed = vec![0u8; n * 8 * p];
+        codes.chunks_exact(16 * p).zip(packed.chunks_exact_mut(8 * p)).for_each(|(c, o)| pack4(c, o));
+        (packed.into_iter().map(|b| b as i8).collect(), meta)
+    }
+
+    /// Each kernel for a level of 4 bits leaves exactly what the plain loop leaves on the codes
+    /// unpacked, with the same bits.
+    fn next_level4_matches<const P: usize>(seed: u64, two: bool) {
+        let mut next = rng(seed);
+        let n = 100;
+        let (codes, meta) = rows4_of(&mut next, n, P);
+        let l = Level { lo: 0, hi: 16 * P, bits: 4, codes: &codes, meta: &meta };
+        let q = QLevel { bias: 0, fine_bias: 0, ..query_level(&mut next, 16 * P, two) };
+        let q = QLevel { bias: nibble_bias(&q.w), fine_bias: nibble_bias(&q.fine), ..q };
+        let mut unpacked = vec![0i8; n * 16 * P];
+        codes.chunks_exact(8 * P).zip(unpacked.chunks_exact_mut(16 * P)).for_each(|(c, o)| unpack4(c, o));
+        for len in LENGTHS {
+            let alive: Vec<(f32, usize, f32)> = (0..len).map(|_| (0.0, (next() % n as u64) as usize, unit(&mut next) * 4.0 - 2.0)).collect();
+            // (the plain int8 product of the codes unpacked: what the packed ones must give)
+            let dots = |r: usize| (dot(&unpacked[r * 16 * P..][..16 * P], &q.w), if two { dot(&unpacked[r * 16 * P..][..16 * P], &q.fine) } else { 0 });
+            for &(_, r, _) in &alive {
+                assert_eq!(dots(r), level_dots(&l, &q, r), "P = {P}, row {r}");
+                assert_eq!(dots(r).0, dot4(&codes[r * 8 * P..][..8 * P], &q.w, q.bias), "P = {P}, row {r}");
+            }
+            let mut ubs: Vec<f32> = alive.iter().map(|&(_, r, known)| grow(&l, &q, r, known, dots(r).0, dots(r).1).0).collect();
+            ubs.sort_by(f32::total_cmp);
+            let cut = ubs.get(len / 2).copied().unwrap_or(0.0);
+            let bits = |a: &[(f32, usize, f32)]| a.iter().map(|&(u, r, k)| (u.to_bits(), r, k.to_bits())).collect::<Vec<_>>();
+            let mut want = alive.clone();
+            next_level_with(&l, &q, cut, &mut want, dots);
+            let mut got = alive.clone();
+            next_level(&l, &q, cut, &mut got);
+            assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, two terms: {two}");
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                let mut got = alive.clone();
+                assert!(x86::next_level::<P>(isa, &l, &q, cut, &mut got));
+                assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}");
+            }
+        }
+    }
+
+    /// Packing and unpacking a level's codes of 4 bits gives them back, every value in every place.
+    #[test]
+    fn codes_of_four_bits_pack_and_unpack() {
+        for w in [32, 64, 96, 128, 256, 384] {
+            let codes: Vec<i8> = (0..w).map(|i| ((i * 7 + i / 16) % 16) as i8 - 8).collect();
+            let mut packed = vec![0u8; w / 2];
+            pack4(&codes, &mut packed);
+            let mut back = vec![0i8; w];
+            unpack4(&packed.iter().map(|&b| b as i8).collect::<Vec<_>>(), &mut back);
+            assert_eq!(codes, back, "{w} coordinates");
+            // the first half in the low nibbles, in order (what the kernels and `dot4` read)
+            assert!(packed.iter().enumerate().all(|(i, &b)| (b & 15) as i32 - NIBBLE == codes[i] as i32 && (b >> 4) as i32 - NIBBLE == codes[w / 2 + i] as i32));
+        }
     }
 
     /// The row-at-a-time kernels give the plain loops' numbers: the same integer, and the same f32s
@@ -2403,6 +2539,25 @@ mod tests {
                 }
             }
         }
+        // a row of a level of 4 bits against the codes unpacked, at every width the kernels take
+        // apart differently (64 bytes at a time, 32, 16 and masked), and at the extremes
+        for h in [16, 32, 48, 64, 80, 96, 112, 128, 144, 192, 256, 320] {
+            for case in 0..60 {
+                let codes: Vec<i8> = (0..2 * h).map(|_| match case % 4 { 0 => -8, 1 => 7, _ => (next() % 16) as i8 - 8 }).collect();
+                // (weights of -128 too, which no query makes: the packed kernels multiply them exactly)
+                let w: Vec<i8> = (0..2 * h).map(|_| match case % 8 { 0 | 1 => if next() % 2 == 0 { 127 } else { -127 }, 2 => -128, _ => weight(&mut next) }).collect();
+                let mut packed = vec![0u8; h];
+                pack4(&codes, &mut packed);
+                let packed: Vec<i8> = packed.into_iter().map(|b| b as i8).collect();
+                let want = dot(&codes, &w);
+                assert_eq!(dot4(&packed, &w, nibble_bias(&w)), want, "{h} bytes");
+                assert_eq!(dot_row4(&packed, &w, nibble_bias(&w)), want, "{h} bytes");
+                #[cfg(target_arch = "x86_64")]
+                for isa in kernels() {
+                    assert_eq!(x86::dot4(isa, &packed, &w, nibble_bias(&w)), Some(want), "{h} bytes, {isa:?}");
+                }
+            }
+        }
         // every level of a row at once, for levels of several shapes
         for widths in [vec![16], vec![128, 128, 256, 144], vec![16, 32, 48, 64, 80, 96, 112, 128], vec![384, 384]] {
             let (n, dp) = (5, widths.iter().sum::<usize>());
@@ -2414,7 +2569,7 @@ mod tests {
                     (lo - w, lo, (0..n * w).map(|_| code(&mut next)).collect(), vec![[0f32; 4]; n])
                 })
                 .collect();
-            let levels: Vec<Level> = parts.iter().map(|(lo, hi, codes, meta)| Level { lo: *lo, hi: *hi, codes, meta }).collect();
+            let levels: Vec<Level> = parts.iter().map(|(lo, hi, codes, meta)| Level { lo: *lo, hi: *hi, bits: 8, codes, meta }).collect();
             for _ in 0..20 {
                 let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
                 for r in 0..n {
@@ -2427,6 +2582,42 @@ mod tests {
                         let mut got = [f32::NAN; crate::MAX_LEVELS];
                         assert!(x86::level_sums(isa, &levels, r, &weights, &mut got));
                         assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {widths:?}, {isa:?}");
+                    }
+                }
+            }
+        }
+        // ... and with levels of 4 bits among them: as their codes unpacked
+        for shape in [vec![(128, 8), (128, 8), (256, 4)], vec![(16, 8), (32, 4), (64, 4), (96, 4), (32, 8), (160, 4), (128, 4), (48, 8)], vec![(128, 8), (384, 4)], vec![(32, 8), (32, 4)]] {
+            let (n, dp) = (5, shape.iter().map(|s| s.0).sum::<usize>());
+            let mut lo = 0;
+            let parts: Vec<(usize, usize, usize, Vec<i8>, Vec<i8>, Vec<[f32; 4]>)> = shape
+                .iter()
+                .map(|&(w, bits)| {
+                    lo += w;
+                    let codes: Vec<i8> = (0..n * w).map(|_| if bits == 4 { (next() % 16) as i8 - 8 } else { code(&mut next) }).collect();
+                    let stored = if bits == 4 {
+                        let mut packed = vec![0u8; n * w / 2];
+                        codes.chunks_exact(w).zip(packed.chunks_exact_mut(w / 2)).for_each(|(c, o)| pack4(c, o));
+                        packed.into_iter().map(|b| b as i8).collect()
+                    } else {
+                        codes.clone()
+                    };
+                    (lo - w, lo, bits, codes, stored, vec![[0f32; 4]; n])
+                })
+                .collect();
+            let levels: Vec<Level> = parts.iter().map(|(lo, hi, bits, _, stored, meta)| Level { lo: *lo, hi: *hi, bits: *bits, codes: stored, meta }).collect();
+            for _ in 0..20 {
+                let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
+                for r in 0..n {
+                    let want: Vec<u32> = parts.iter().map(|(lo, hi, _, codes, ..)| dot_codes(&codes[r * (hi - lo)..][..hi - lo], &weights[*lo..*hi]).to_bits()).collect();
+                    let mut got = [f32::NAN; crate::MAX_LEVELS];
+                    level_sums(&levels, r, &weights, &mut got);
+                    assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {shape:?}");
+                    #[cfg(target_arch = "x86_64")]
+                    for isa in kernels() {
+                        let mut got = [f32::NAN; crate::MAX_LEVELS];
+                        assert!(x86::level_sums(isa, &levels, r, &weights, &mut got));
+                        assert_eq!(want, got[..levels.len()].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "levels {shape:?}, {isa:?}");
                     }
                 }
             }

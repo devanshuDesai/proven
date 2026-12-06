@@ -5,7 +5,7 @@
 
 use crate::build::{bytes_of, layout};
 use crate::scan::Extra;
-use crate::{Segment, FIXED, MAGIC};
+use crate::{Segment, FIXED};
 
 /// Where a row of a folded segment came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,9 +48,10 @@ impl<'s> Segment<'s> {
         let mut sk_off = vec![0u64; lists + 1];
         (0..lists).for_each(|l| sk_off[l + 1] = sk_off[l] + if sk > 0 { (off[l + 1] - off[l]).div_ceil(16) } else { 0 });
         let widths: Vec<usize> = self.levels.iter().map(|l| l.hi - l.lo).collect();
+        let bits: Vec<usize> = self.levels.iter().map(|l| l.bits).collect();
         let dp = widths.iter().sum::<usize>() as u64;
-        let head = [MAGIC, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
-        let (words, len) = layout(head, &widths, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128));
+        let head = [0, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
+        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128));
         Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len }
     }
 }
@@ -92,7 +93,7 @@ impl Fold<'_> {
             let id = if b == 0 { seg.ids[r] } else { self.added[b as usize - 1].ids[r] };
             out[start(6) + 8 * p..][..8].copy_from_slice(&id.to_ne_bytes());
             for (li, l) in seg.levels.iter().enumerate() {
-                let w = l.hi - l.lo;
+                let w = l.bytes(); // (packed as the segment packs them, the added rows' too)
                 let (codes, meta) = if b == 0 { (&l.codes[r * w..][..w], l.meta[r]) } else { let e = self.added[b as usize - 1]; (&e.codes[li][r * w..][..w], e.meta[li][r]) };
                 out[start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(codes));
                 out[start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&meta));
