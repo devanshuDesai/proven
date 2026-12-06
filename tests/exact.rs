@@ -791,3 +791,40 @@ fn a_far_query_of_few_lists_still_finds_k_rows() {
         assert_eq!(short, 0, "{short} searches of a few lists found fewer than 10 rows ({metric:?})");
     }
 }
+
+thread_local! {
+    /// What `note` was handed: (address, length) of each range a search asked for ahead.
+    static ADVISED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note(bytes: &[u8]) {
+    ADVISED.with(|a| a.borrow_mut().push((bytes.as_ptr() as usize, bytes.len())));
+}
+
+/// A host that asks the system for the rows a search reads next (`Scratch::advise`) gets the same
+/// answers as one that does not, and is handed only bytes of the sections `read_by_row` names,
+/// which lie inside the segment.
+#[test]
+fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
+    let (n, d) = (6000, 64);
+    let rows = data(n, d, 33, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let (start, end) = (words.as_ptr() as usize, words.as_ptr() as usize + words.len() * 8);
+    let by_row: Vec<(usize, usize)> = seg.read_by_row().iter().map(|s| (s.as_ptr() as usize, s.as_ptr() as usize + s.len())).collect();
+    assert!(by_row.len() >= 2 && by_row.iter().all(|&(a, b)| start <= a && a <= b && b <= end), "a section outside the segment");
+    let (mut plain, mut advised) = (Scratch::default(), Scratch::default());
+    advised.advise = Some(note);
+    let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+    for q in rows.chunks_exact(d).step_by(131) {
+        for probes in [2, seg.lists() / 4, 0] {
+            let a = key(seg.search(q, 10, probes, Tolerance::default(), None, &mut plain));
+            let b = key(seg.search(q, 10, probes, Tolerance::default(), None, &mut advised));
+            assert_eq!(a, b, "advice changed the answer at {probes} lists");
+        }
+    }
+    let asked = ADVISED.with(|a| a.take());
+    assert!(!asked.is_empty(), "no search asked for a row ahead");
+    assert!(asked.iter().all(|&(p, len)| len > 0 && by_row.iter().any(|&(a, b)| a <= p && p + len <= b)), "advice for bytes not read row by row");
+}

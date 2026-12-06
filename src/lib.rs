@@ -251,6 +251,20 @@ impl<'a> Segment<'a> {
         Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty })
     }
 
+    /// The bytes a search reads a row at a time rather than list by list: every level's codes and
+    /// numbers past the first (the rows' own and their copies'), and the ids. A host whose segment
+    /// is a map of a file can tell the system that these are read at random (`MADV_RANDOM`): a page
+    /// of them not in memory then costs one page read, not a read-ahead window of neighbours the
+    /// search will not read, which would also push the lists' first levels out of memory.
+    pub fn read_by_row(&self) -> Vec<&[u8]> {
+        let mut out = vec![crate::build::bytes_of(self.ids), crate::build::bytes_of(self.copies.ids)];
+        for l in self.levels.iter().skip(1).chain(self.copies.levels.iter().skip(1)) {
+            out.push(crate::build::bytes_of(l.codes));
+            out.push(crate::build::bytes_of(l.meta));
+        }
+        out
+    }
+
     pub fn rows(&self) -> usize {
         self.n
     }

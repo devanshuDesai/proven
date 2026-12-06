@@ -369,6 +369,15 @@ pub struct Scratch {
     keys: Vec<i32>,
     rows: Vec<usize>,  // under a sparse filter, the rows it keeps of each list read, list after list
     picked: Vec<usize>, // ... the i-th list's being rows[picked[i]..picked[i + 1]]
+    /// If set, a search hands it each row it is about to read past the row's first level, a level
+    /// at a time (the row's codes, then its numbers), all of a list's rows in doubt before it reads
+    /// the first of them. These lie scattered through the segment. A host whose segment is a map of
+    /// a file that may not all be in memory can ask the system for them at once
+    /// (`madvise(MADV_WILLNEED)`), so that the reads go to the disk together rather than one page
+    /// fault at a time. (Each is a system call: a host whose segment is in memory leaves it unset.
+    /// The lists' first levels and sketches are read in runs, which the system reads ahead by
+    /// itself; asking for them too gained nothing.)
+    pub advise: Option<fn(&[u8])>,
 }
 
 /// What a query needs per level: int8 weights and the multipliers of the row's numbers.
@@ -1119,6 +1128,14 @@ fn along_centre(codes: &[i8], w: &[f32], s2: &[f32]) -> (f32, f32) {
     (a.iter().sum(), c.iter().sum())
 }
 
+/// Hands `advise` (`Scratch::advise`) a level's row, its codes and its numbers: what the search
+/// reads of the row next.
+fn advise_row(l: &Level, r: usize, advise: fn(&[u8])) {
+    let w = l.bytes();
+    advise(crate::build::bytes_of(&l.codes[r * w..(r + 1) * w]));
+    advise(crate::build::bytes_of(&l.meta[r..r + 1]));
+}
+
 /// Asks for the cache lines of a level's row before they are needed.
 #[inline(always)]
 fn prefetch(l: &Level, r: usize) {
@@ -1402,7 +1419,7 @@ impl Segment<'_> {
         }
 
         let lists = self.lists();
-        let Scratch { alive, rows: included, picked, swept, outlasted, finished, passed, past, seen, reach, keys } = scratch;
+        let Scratch { alive, rows: included, picked, swept, outlasted, finished, passed, past, seen, reach, keys, advise } = scratch;
         // Rank the lists. Their centres are kept as rows keep their first level, so this is the same
         // sweep: the weights of the leading coordinates as int8, one dot product a centre, and
         // |centre|^2 / 2 - <A, centre> orders them by distance. (Rounding only reorders near-ties.)
@@ -1983,6 +2000,9 @@ impl Segment<'_> {
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
+                    if let Some(advise) = *advise {
+                        alive.iter().for_each(|a| advise_row(&levels[1], a.1, advise));
+                    }
                     // (while no row closes the result yet: the rows before this level, to find one it rules out with proof)
                     let before: Vec<(usize, f32)> = if beyond.is_none() { alive.iter().map(|a| (a.1, a.2)).collect() } else { Vec::new() };
                     if bent.is_empty() || !deep {
@@ -2005,6 +2025,9 @@ impl Segment<'_> {
                 // levels too spent a fifth of the slowest queries' time in this loop on bytes never
                 // read: 7.0 ms against 5.6 at 512 lists on Cohere's 10M rows.)
                 let next = &levels[from.min(levels.len())..(from + 1).min(levels.len())];
+                if let Some(advise) = *advise {
+                    alive.iter().filter(|a| a.0 >= cut).for_each(|&(_, r, _)| next.iter().for_each(|l| advise_row(l, r, advise)));
+                }
                 alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| next.iter().for_each(|l| prefetch(l, r)));
                 'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
                     if let Some(&(_, ahead, _)) = alive.get(i + ROW_AHEAD) {
