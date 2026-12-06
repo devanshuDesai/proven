@@ -150,7 +150,17 @@ fn main() {
                     let (base_at, len) = (bytes.as_ptr() as usize, bytes.len());
                     let pb: usize = opt("--page-bytes", "8192").parse().unwrap();
                     let touched = proven::touched();
-                    if let (0, Some(f)) = (pass, row_file.as_mut()) {
+                    if let (0, Some(f), Some(rec)) = (pass, row_file.as_mut(), seg.records()) {
+                        // In records: a line a query, "probes query R record_bytes" then the offset in the
+                        // records of each range the search read there (a row's place is offset / record_bytes,
+                        // the level the offset within the record).
+                        use std::io::Write;
+                        let at = rec.as_ptr() as usize;
+                        let mut offs: Vec<usize> = touched.iter().filter(|&&(a, _)| a >= at && a < at + rec.len()).map(|&(a, _)| a - at).collect();
+                        offs.sort_unstable();
+                        offs.dedup();
+                        writeln!(f, "{probes} {qi} R {} {} {}", rec.len() / n, at - bytes.as_ptr() as usize, offs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+                    } else if let (0, Some(f)) = (pass, row_file.as_mut()) {
                         use std::io::Write;
                         for (l, (codes, _)) in seg.level_bytes().iter().enumerate() {
                             let (at, w) = (codes.as_ptr() as usize, codes.len() / n);
