@@ -251,11 +251,6 @@ impl<'a> Segment<'a> {
         Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty })
     }
 
-    /// The bytes a search reads a row at a time rather than list by list: every level's codes and
-    /// numbers past the first (the rows' own and their copies'), and the ids. A host whose segment
-    /// is a map of a file can tell the system that these are read at random (`MADV_RANDOM`): a page
-    /// of them not in memory then costs one page read, not a read-ahead window of neighbours the
-    /// search will not read, which would also push the lists' first levels out of memory.
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`
     /// feature (for telling which rows a search read).
     #[cfg(feature = "pages")]
@@ -263,6 +258,13 @@ impl<'a> Segment<'a> {
         self.levels.iter().map(|l| (crate::build::bytes_of(l.codes), crate::build::bytes_of(l.meta))).collect()
     }
 
+    /// The bytes a search reads a row at a time rather than list by list: every level's codes and
+    /// numbers past the first (the rows' own and their copies'), and the ids. A host whose segment
+    /// is a map of a file can tell the system that these are read at random (`MADV_RANDOM`): a page
+    /// of them not in memory then costs one page read, not a read-ahead window of neighbours the
+    /// search will not read, which would also push the lists' first levels out of memory. A search
+    /// that asks for rows ahead (`Scratch::advise`) asks only for bytes of these and of
+    /// `first_level_past_sketches`.
     pub fn read_by_row(&self) -> Vec<&[u8]> {
         let mut out = vec![crate::build::bytes_of(self.ids), crate::build::bytes_of(self.copies.ids)];
         for l in self.levels.iter().skip(1).chain(self.copies.levels.iter().skip(1)) {
@@ -270,6 +272,21 @@ impl<'a> Segment<'a> {
             out.push(crate::build::bytes_of(l.meta));
         }
         out
+    }
+
+    /// Where the rows have sketches, the rows' first level, its codes and its numbers (else
+    /// nothing). A search of some lists that need not prove (a `Tail` share below 1) reads it only
+    /// for the rows their sketches let through, a few a list (with 256 bits at Cohere's 10M rows), so
+    /// a host whose segment is a map may treat it as read at random too while such searches ask for
+    /// their rows ahead (`Scratch::advise`). A search that asks reads the lists it reads whole
+    /// (before it has a bar, or every one when it proves) after asking for them as ranges. A search
+    /// that proves reads it list by list, so a host that does not ask then should leave it to the
+    /// system's read-ahead.
+    pub fn first_level_past_sketches(&self) -> Vec<&[u8]> {
+        match self.sketch {
+            Some(_) => vec![crate::build::bytes_of(self.levels[0].codes), crate::build::bytes_of(self.levels[0].meta)],
+            None => Vec::new(),
+        }
     }
 
     pub fn rows(&self) -> usize {

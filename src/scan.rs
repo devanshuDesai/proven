@@ -1808,6 +1808,9 @@ impl Segment<'_> {
                     // (one list a batch: `start` is the list's place in `order`)
                     let (from, to) = (picked[start], picked[start + 1]);
                     included.get(from + SPARSE_AHEAD..(to + SPARSE_AHEAD).min(included.len())).unwrap_or(&[]).iter().for_each(|&r| prefetch(first, r));
+                    if let Some(advise) = mapped_advice.filter(|_| self.sketch.is_some()) {
+                        included[from..to].iter().for_each(|&r| advise_row(first, r, advise));
+                    }
                     let deeper = levels.get(1);
                     let list = order[start].1;
                     let leaning = leaned!(start, off[list] as usize..off[list + 1] as usize);
@@ -1906,6 +1909,13 @@ impl Segment<'_> {
                                 if let Some(l) = deeper {
                                     prefetch(l, r);
                                 }
+                                if let Some(advise) = mapped_advice {
+                                    // (where rows have sketches, the first level is read row by row too)
+                                    advise_row(first, r, advise);
+                                    if let Some(l) = deeper {
+                                        advise_row(l, r, advise);
+                                    }
+                                }
                                 past.push(r);
                             });
                         }
@@ -1947,6 +1957,14 @@ impl Segment<'_> {
                         }
                     } else {
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
+                        if let Some(advise) = mapped_advice.filter(|_| s == 0 && self.sketch.is_some()) {
+                            // (the first level, read row by row where rows have sketches: these lists whole)
+                            let w = first.bytes();
+                            for rows in runs.iter() {
+                                advise(crate::build::bytes_of(&first.codes[rows.start * w..rows.end * w]));
+                                advise(crate::build::bytes_of(&first.meta[rows.clone()]));
+                            }
+                        }
                         let mut keep = |r: usize, ub: f32, known: f32| {
                             if included(r) {
                                 alive.push((ub, r, known));
@@ -2003,7 +2021,7 @@ impl Segment<'_> {
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
-                    if let Some(advise) = mapped_advice {
+                    if let Some(advise) = mapped_advice.filter(|_| !sketched) {
                         alive.iter().for_each(|a| advise_row(&levels[1], a.1, advise));
                     }
                     // (while no row closes the result yet: the rows before this level, to find one it rules out with proof)

@@ -820,16 +820,18 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
         let extra = proven::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
         let also = [(&extra, None)];
         let (start, end) = (words.as_ptr() as usize, words.as_ptr() as usize + words.len() * 8);
-        let by_row: Vec<(usize, usize)> = seg.read_by_row().iter().map(|s| (s.as_ptr() as usize, s.as_ptr() as usize + s.len())).collect();
+        // (read_by_row: the ids, the copies' ids, then each level past the first: its codes, its
+        // numbers; then, where rows have sketches, the first level's codes and numbers)
+        let by_row: Vec<(usize, usize)> = seg.read_by_row().iter().chain(&seg.first_level_past_sketches()).map(|s| (s.as_ptr() as usize, s.as_ptr() as usize + s.len())).collect();
         assert!(by_row.len() >= 2 && by_row.iter().all(|&(a, b)| start <= a && a <= b && b <= end), "a section outside the segment");
         let (mut plain, mut advised) = (Scratch::default(), Scratch::default());
         advised.advise = Some(note);
         let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
         for (i, q) in rows.chunks_exact(d).enumerate().step_by(131) {
-            for probes in [2, seg.lists() / 4, 0] {
-                let a = key(seg.search_also(q, 10, probes, Tolerance::default(), None, 1.0, &also, &mut plain));
-                let b = key(seg.search_also(q, 10, probes, Tolerance::default(), None, 1.0, &also, &mut advised));
-                assert_eq!(a, b, "advice changed the answer at {probes} lists ({d} dimensions)");
+            for (probes, tail) in [(2, 1.0), (seg.lists() / 4, 1.0), (0, 1.0), (2, 0.5), (seg.lists() / 4, 0.5)] {
+                let a = key(seg.search_also(q, 10, probes, Tolerance::default(), None, tail, &also, &mut plain));
+                let b = key(seg.search_also(q, 10, probes, Tolerance::default(), None, tail, &also, &mut advised));
+                assert_eq!(a, b, "advice changed the answer at {probes} lists, share {tail} ({d} dimensions)");
                 assert!(i < built || probes > 0 || a.iter().any(|h| h.0 == i as u64), "an exact search misses row {i}, added since the build");
             }
         }
@@ -837,11 +839,14 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
         assert!(!asked.is_empty(), "no search asked for a row ahead");
         assert!(asked.iter().all(|&(p, len)| len > 0 && by_row.iter().any(|&(a, b)| a <= p && p + len <= b)), "advice for bytes not read row by row");
         let into = |s: usize| asked.iter().any(|&(p, _)| by_row[s].0 <= p && p < by_row[s].1);
-        // (read_by_row: the ids, the copies' ids, then each level past the first: its codes, its numbers)
         let levels = seg.shape().0;
         assert!(d == 64 || levels == 4, "{d} dimensions: {levels} levels, not the four asked for");
         if levels >= 4 {
             assert!(into(0) && into(6) && into(7), "with {levels} levels, no row was asked for ahead at the fourth, or for its id");
+        }
+        if seg.sketch_bytes() > 0 {
+            let first = by_row.len() - 2;
+            assert!(into(first) && into(first + 1), "rows have sketches, and none was asked for ahead at the first level");
         }
     }
 }
