@@ -803,25 +803,29 @@ fn note(bytes: &[u8]) {
 
 /// A host that asks the system for the rows a search reads next (`Scratch::advise`) gets the same
 /// answers as one that does not, and is handed only bytes of the sections `read_by_row` names,
-/// which lie inside the segment.
+/// which lie inside the segment: never rows added since the build, which the host holds.
 #[test]
 fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
-    let (n, d) = (6000, 64);
+    let (n, built, d) = (6000, 4500, 64);
     let rows = data(n, d, 33, 1.0);
     let ids: Vec<u64> = (0..n as u64).collect();
-    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    let words = aligned(&build(&rows[..built * d], d, &ids[..built], &BuildOptions::default()).unwrap());
     let seg = segment(&words);
+    let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+    let extra = proven::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
+    let also = [(&extra, None)];
     let (start, end) = (words.as_ptr() as usize, words.as_ptr() as usize + words.len() * 8);
     let by_row: Vec<(usize, usize)> = seg.read_by_row().iter().map(|s| (s.as_ptr() as usize, s.as_ptr() as usize + s.len())).collect();
     assert!(by_row.len() >= 2 && by_row.iter().all(|&(a, b)| start <= a && a <= b && b <= end), "a section outside the segment");
     let (mut plain, mut advised) = (Scratch::default(), Scratch::default());
     advised.advise = Some(note);
     let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
-    for q in rows.chunks_exact(d).step_by(131) {
+    for (i, q) in rows.chunks_exact(d).enumerate().step_by(131) {
         for probes in [2, seg.lists() / 4, 0] {
-            let a = key(seg.search(q, 10, probes, Tolerance::default(), None, &mut plain));
-            let b = key(seg.search(q, 10, probes, Tolerance::default(), None, &mut advised));
+            let a = key(seg.search_also(q, 10, probes, Tolerance::default(), None, 1.0, &also, &mut plain));
+            let b = key(seg.search_also(q, 10, probes, Tolerance::default(), None, 1.0, &also, &mut advised));
             assert_eq!(a, b, "advice changed the answer at {probes} lists");
+            assert!(i < built || probes > 0 || a.iter().any(|h| h.0 == i as u64), "an exact search misses row {i}, added since the build");
         }
     }
     let asked = ADVISED.with(|a| a.take());

@@ -369,9 +369,10 @@ pub struct Scratch {
     keys: Vec<i32>,
     rows: Vec<usize>,  // under a sparse filter, the rows it keeps of each list read, list after list
     picked: Vec<usize>, // ... the i-th list's being rows[picked[i]..picked[i + 1]]
-    /// If set, a search hands it each row it is about to read past the row's first level, a level
-    /// at a time (the row's codes, then its numbers), all of a list's rows in doubt before it reads
-    /// the first of them. These lie scattered through the segment. A host whose segment is a map of
+    /// If set, a search hands it each row of the segment (or a copy) it is about to read past the
+    /// row's first level, a level at a time (the row's codes, then its numbers), all of a list's
+    /// rows in doubt before it reads the first of them; never rows added since (`Extra`), which
+    /// the host holds. These lie scattered through the segment. A host whose segment is a map of
     /// a file that may not all be in memory can ask the system for them at once
     /// (`madvise(MADV_WILLNEED)`), so that the reads go to the disk together rather than one page
     /// fault at a time. (Each is a system call: a host whose segment is in memory leaves it unset.
@@ -1778,6 +1779,8 @@ impl Segment<'_> {
             }
             for (s, &(levels, off, ids, include, via)) in stores.iter().enumerate().filter_map(|(s, store)| store.as_ref().map(|store| (s, store))) {
                 let first = &levels[0];
+                // (only the segment's rows and their copies lie in its bytes; rows added since are the host's)
+                let mapped_advice = (*advise).filter(|_| s < 2);
                 let mut sketched = false; // (whether these rows are read past their sketches)
                 // The rows of the batch's leaning lists and their sets, as each is read
                 // (`leaned!(at, rows)`: the set of the list at that place in `order`, if it leans).
@@ -2000,7 +2003,7 @@ impl Segment<'_> {
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
-                    if let Some(advise) = *advise {
+                    if let Some(advise) = mapped_advice {
                         alive.iter().for_each(|a| advise_row(&levels[1], a.1, advise));
                     }
                     // (while no row closes the result yet: the rows before this level, to find one it rules out with proof)
@@ -2025,7 +2028,7 @@ impl Segment<'_> {
                 // levels too spent a fifth of the slowest queries' time in this loop on bytes never
                 // read: 7.0 ms against 5.6 at 512 lists on Cohere's 10M rows.)
                 let next = &levels[from.min(levels.len())..(from + 1).min(levels.len())];
-                if let Some(advise) = *advise {
+                if let Some(advise) = mapped_advice {
                     alive.iter().filter(|a| a.0 >= cut).for_each(|&(_, r, _)| next.iter().for_each(|l| advise_row(l, r, advise)));
                 }
                 alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| next.iter().for_each(|l| prefetch(l, r)));
