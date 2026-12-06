@@ -282,17 +282,19 @@ impl<'a> Segment<'a> {
             lo = hi;
         }
         if h[0] == MAGIC_06 {
-            // A row's record: its numbers for every level, then its codes for every level.
-            let rec = record_bytes(shape.iter().map(|&(lo, hi, bits)| (hi - lo) * bits / 8));
+            // A row's record: its numbers for every level, then its codes for every level. (Every
+            // sum checked: a damaged header may say anything.)
+            let widths = shape.iter().map(|&(lo, hi, bits)| (hi - lo).checked_mul(bits).map(|x| x / 8)).collect::<Option<Vec<usize>>>().ok_or_else(|| bad("a level's width"))?;
+            let rec = widths.iter().try_fold(0usize, |a, &w| a.checked_add(16)?.checked_add(w)).and_then(|r| r.checked_next_multiple_of(16)).ok_or_else(|| bad("a record's length"))?;
             let region = t[2 * 8] as usize; // (level 0's numbers open the first record)
-            let mut code_at = region + 16 * nlevels;
-            for (i, &(lo, hi, bits)) in shape.iter().enumerate() {
-                let w = (hi - lo) * bits / 8;
-                let level = Level { lo, hi, bits, codes: strided(bytes, t, 7 + 2 * i, rec, w)?, meta: strided(bytes, t, 8 + 2 * i, rec, 1)?, n, stride: rec, mstride: rec / 16 };
+            let mut code_at = region.checked_add(16 * nlevels).ok_or_else(|| bad("the records' offset"))?;
+            for (i, (&(lo, hi, bits), &w)) in shape.iter().zip(&widths).enumerate() {
+                // (region + 16 i is below code_at, which did not overflow)
                 if t[2 * (7 + 2 * i)] as usize != code_at || t[2 * (8 + 2 * i)] as usize != region + 16 * i || t[2 * (7 + 2 * i) + 1] as usize != n || t[2 * (8 + 2 * i) + 1] as usize != n {
                     return Err(bad("a level's place in the records"));
                 }
-                code_at += w;
+                let level = Level { lo, hi, bits, codes: strided(bytes, t, 7 + 2 * i, rec, w)?, meta: strided(bytes, t, 8 + 2 * i, rec, 1)?, n, stride: rec, mstride: rec / 16 };
+                code_at = code_at.checked_add(w).ok_or_else(|| bad("the records' offset"))?;
                 levels.push(level);
             }
             if n.checked_mul(rec).and_then(|x| x.checked_add(region)).is_none_or(|end| end > bytes.len()) {
