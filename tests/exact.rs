@@ -338,6 +338,25 @@ fn refuses_what_is_not_a_segment() {
     assert!(build(&rows, 16, &[1, 2, 3], &BuildOptions::default()).is_err());
 }
 
+/// `write_with` writes what `write` does, and calls back after each 65,536 rows (and each 65,536
+/// rows' sketches, where the segment has them): where a host checks for a cancel.
+#[test]
+fn a_fold_written_with_a_callback_is_the_same() {
+    let (n, d) = (140_000, 64);
+    let rows = data(n, d, 43, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let fold = seg.fold(None, &[]);
+    let (mut plain, mut with) = (vec![0u8; fold.len()], vec![0u8; fold.len()]);
+    fold.write(&mut plain);
+    let mut calls = 0;
+    fold.write_with(&mut with, || calls += 1);
+    assert!(plain == with, "the same bytes");
+    // two for the rows; for the sketches, one per 65,536 lanes (each list's rows, padded to 16)
+    assert!((3..=4).contains(&calls), "{calls} calls for {n} rows");
+}
+
 /// Rows added after the build, folded into a segment of their own with some old and some added
 /// rows left out: the folded segment answers exactly over the rows kept, its rows' sources say
 /// where each came from, and the added rows have sketches a guessing search reads.

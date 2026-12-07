@@ -77,6 +77,14 @@ impl Fold<'_> {
 
     /// Writes the segment into `out`, which is `len()` bytes, zeroed.
     pub fn write(&self, out: &mut [u8]) {
+        self.write_with(out, || {})
+    }
+
+    /// `write`, calling `every` after each 65,536 rows written (and each 65,536 sketch lanes): a
+    /// host that must answer a cancel or a termination in time checks for it there. If `every`
+    /// does not return (it unwinds), `out` holds part of a segment, to be thrown away.
+    pub fn write_with(&self, out: &mut [u8], mut every: impl FnMut()) {
+        const EVERY: usize = 1 << 16;
         assert_eq!(out.len(), self.len, "the planned length");
         let (seg, nl, lists) = (self.seg, self.seg.levels.len(), self.seg.lists());
         let start = |section: usize| self.words[FIXED + 2 * section] as usize;
@@ -89,6 +97,9 @@ impl Fold<'_> {
         out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&self.sk_off));
         let bmax = self.added.iter().fold(seg.bmax, |m, e| m.max(e.bmax));
         for (p, &(b, r)) in self.rows.iter().enumerate() {
+            if p % EVERY == EVERY - 1 {
+                every();
+            }
             let r = r as usize;
             let id = if b == 0 { seg.ids[r] } else { self.added[b as usize - 1].ids[r] };
             out[start(6) + 8 * p..][..8].copy_from_slice(&id.to_ne_bytes());
@@ -118,10 +129,14 @@ impl Fold<'_> {
             let numbers: Vec<[f64; 4]> = self.rows.iter().map(|&(b, r)| if b == 0 { old_numbers(r as usize) } else { self.added[b as usize - 1].sketch_numbers[r as usize].map(|x| x as f64) }).collect();
             let top = |k: usize| numbers.iter().fold(0f64, |m, v| m.max(v[k].abs())).max(f32::MIN_POSITIVE as f64);
             units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
-            let blocks = start(sketch_at + 1);
+            let (blocks, mut lanes) = (start(sketch_at + 1), 0usize);
             for l in 0..lists {
                 let len = (self.off[l + 1] - self.off[l]) as usize;
                 for at in 0..len.div_ceil(16) * 16 {
+                    lanes += 1;
+                    if lanes % EVERY == 0 {
+                        every();
+                    }
                     let block = blocks + (self.sk_off[l] as usize + at / 16) * block_bytes;
                     let raw = if at < len {
                         let p = self.off[l] as usize + at;
