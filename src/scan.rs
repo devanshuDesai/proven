@@ -837,6 +837,107 @@ impl HalfBasis {
     }
 }
 
+/// Leading coordinates of the centres that `Lead` keeps.
+const LEAD: usize = 64;
+/// Fewer lists than this are ranked whole to file a new row: that costs little.
+const LEAD_LISTS: usize = 1024;
+
+/// The centres' first `LEAD` coordinates again, so that filing a new row (`Segment::encode`) need
+/// not rank every centre whole, yet files it under the same list as if it had.
+///
+/// A centre's rank is scale <w, code> - half (`rank`). Past `LEAD`, for any weights s_j > 0,
+/// scale sum w_j code_j = scale sum (w_j / s_j) (code_j s_j) is at most scale |w_rest / s|
+/// |code_rest s| (Cauchy-Schwarz). So a centre ranks at most scale <w_lead, code_lead> - half +
+/// scale |w_rest / s| |code_rest s|, a bound read from `LEAD` bytes a centre where ranking it whole
+/// reads `cd` (128 at 768 dimensions and up). The centre whose bound is highest is ranked whole;
+/// the list ranked first is among the centres whose bound reaches that rank, and only those are
+/// ranked whole besides. With s the steps (the centres' own units, where the bound is tightest),
+/// on Cohere's 1M rows in 15,627 lists that was a median of 6 centres (99th percentile 366, most
+/// 1,582) for 3,000 of its rows.
+///
+/// Laid out for vpdpbusd: sixteen centres a block, and in a block, for each four coordinates, the
+/// sixteen centres' four codes, moved up by 128: one instruction adds four coordinates to sixteen
+/// centres' sums. Made from the segment the first time a row is filed (one pass over the
+/// centres), and kept beside it.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) struct Lead {
+    blocks: Vec<u8>,
+    /// Per centre, padded to a multiple of sixteen: its half (infinite past the last centre), and
+    /// |code_rest s| rounded up.
+    half: Vec<f32>,
+    rest: Vec<f32>,
+    /// 1 / s_j for each coordinate past `LEAD`.
+    inverse: Vec<f64>,
+    /// The largest |code| (of all `cd` coordinates), |half| and rest of any centre: what the terms
+    /// of a rank or a bound are at most, for what rounding can move them by (`nearest`).
+    most: (f64, f64, f64),
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+impl Lead {
+    /// `None` where the machine has no kernel for it, or the segment too few lists or too few
+    /// centre coordinates for it to pay.
+    fn of(seg: &Segment) -> Option<Lead> {
+        let (lists, cd) = (seg.lists(), seg.cd);
+        #[cfg(target_arch = "x86_64")]
+        let kernel = x86::isa() == x86::Isa::Vnni;
+        #[cfg(not(target_arch = "x86_64"))]
+        let kernel = false;
+        if !kernel || lists < LEAD_LISTS || cd <= LEAD {
+            return None;
+        }
+        let s: Vec<f64> = seg.step[..cd].iter().map(|&s| if s > 0.0 && s.is_finite() { s as f64 } else { 1.0 }).collect();
+        let padded = lists.next_multiple_of(16);
+        let (mut blocks, mut half, mut rest) = (vec![0x80u8; padded * LEAD], vec![f32::INFINITY; padded], vec![0f32; padded]);
+        let mut most = (0f64, 0f64, 0f64);
+        for l in 0..lists {
+            let c = &seg.cent.codes[l * cd..][..cd];
+            let block = &mut blocks[l / 16 * 16 * LEAD..][..16 * LEAD];
+            for (j, &x) in c[..LEAD].iter().enumerate() {
+                block[j / 4 * 64 + l % 16 * 4 + j % 4] = x as u8 ^ 0x80;
+            }
+            half[l] = seg.cent.meta[l][3];
+            let r = c[LEAD..].iter().zip(&s[LEAD..]).map(|(&x, &s)| (x as f64 * s).powi(2)).sum::<f64>().sqrt();
+            rest[l] = ((r * (1.0 + 1e-9)) as f32).next_up();
+            let norm = c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            most = (most.0.max(norm), most.1.max((half[l] as f64).abs()), most.2.max(rest[l] as f64));
+        }
+        if !(most.1.is_finite() && most.2.is_finite()) {
+            return None; // (a centre whose half or rest is not finite: rank them whole)
+        }
+        Some(Lead { blocks, half, rest, inverse: s[LEAD..].iter().map(|&s| 1.0 / s).collect(), most })
+    }
+
+    /// `Segment::nearest_list`, from the bounds.
+    #[cfg(target_arch = "x86_64")]
+    fn nearest(&self, seg: &Segment, w: &[i8], scale: f32) -> u32 {
+        thread_local! {
+            static BOUNDS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let rest = w[LEAD..].iter().zip(&self.inverse).map(|(&x, &i)| (x as f64 * i).powi(2)).sum::<f64>().sqrt();
+        let sw = ((scale as f64 * rest * (1.0 + 1e-9)) as f32).next_up();
+        BOUNDS.with(|b| {
+            let mut ub = b.borrow_mut();
+            ub.resize(self.half.len(), 0.0);
+            let top = x86::lead_bounds(&self.blocks, &self.half, &self.rest, w, scale, sw, &mut ub);
+            // The rank of the centre whose bound is highest: the centre ranked first ranks at least
+            // that, so its bound reaches it, give or take what f32 arithmetic moves a rank and a
+            // bound by (a few roundings each of terms no larger than `most` says: 1e-5 of them is
+            // more than a hundred times that).
+            let mut one = [(0f32, top)];
+            rank_some(&seg.cent, w, scale, &mut one);
+            let wn = w.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let slack = 1e-5 * (scale as f64 * wn * self.most.0 + self.most.1 + sw as f64 * self.most.2) + 1e-30;
+            let bar = ((-one[0].0 as f64 - slack) as f32).next_down();
+            let mut order = Vec::new();
+            x86::lead_over(&ub, seg.lists(), bar, &mut order);
+            rank_some(&seg.cent, w, scale, &mut order);
+            // the highest rank, the last of equals (as `nearest_whole`): `order` is by list
+            order.iter().fold((f32::INFINITY, top), |m, &(r, l)| if r <= m.0 { (r, l) } else { m }).1 as u32
+        })
+    }
+}
+
 /// x (finite, below 65,520 in size) rounded to the nearest f16, ties to even, as its bits.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn half_of(x: f32) -> u16 {
@@ -1423,12 +1524,8 @@ impl Segment<'_> {
             (level[1], level[2]) = (level[1].next_up(), level[2].next_up());
         }
         // the nearest centre, ranked as a search ranks them
-        let lead: Vec<f64> = y[..self.cd].iter().zip(self.step).map(|(&v, &s)| v * s as f64).collect();
-        let t = (lead.iter().fold(0f64, |m, x| m.max(x.abs())) / 127.0).max(1e-300);
-        let route: Vec<i8> = lead.iter().map(|x| (x / t).round() as i8).collect();
-        let mut reach = vec![0f32; self.lists()];
-        rank(&self.cent, &route, t as f32, &mut reach);
-        let list = (0..reach.len()).max_by(|&a, &b| reach[a].partial_cmp(&reach[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0) as u32;
+        let (route, t) = self.route(&y);
+        let list = self.nearest_list(&route, t);
         // its sketch, about its list's centre as the scan decodes it (from the f32 rotation: a sketch
         // only ever decides what a search that guesses reads first)
         let (mut sketch, mut sketch_numbers) = (Vec::new(), [0f32; 4]);
@@ -1439,6 +1536,31 @@ impl Segment<'_> {
             sketch_numbers = crate::build::sketch(&y, norm2, self.kappa, &centre, self.cent.meta[l][3], s.dims, &mut sketch);
         }
         Some(Encoded { list, norm: ((norm2.sqrt() * (1.0 + 1e-12)) as f32).next_up(), codes, numbers, sketch, sketch_numbers })
+    }
+
+    /// A rotated row's leading coordinates as `rank` takes a query's: int8 weights and their scale.
+    fn route(&self, y: &[f64]) -> (Vec<i8>, f32) {
+        let lead: Vec<f64> = y[..self.cd].iter().zip(self.step).map(|(&v, &s)| v * s as f64).collect();
+        let t = (lead.iter().fold(0f64, |m, x| m.max(x.abs())) / 127.0).max(1e-300);
+        (lead.iter().map(|x| (x / t).round() as i8).collect(), t as f32)
+    }
+
+    /// The list whose centre `rank` puts first for `w` at `scale` (the last of equals): from
+    /// `Lead` where this machine has its kernel and the segment enough lists, else every centre
+    /// ranked whole.
+    fn nearest_list(&self, w: &[i8], scale: f32) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(lead) = self.lead.get_or_init(|| Lead::of(self)).as_ref() {
+            return lead.nearest(self, w, scale);
+        }
+        self.nearest_whole(w, scale)
+    }
+
+    /// `nearest_list` from every centre ranked whole.
+    fn nearest_whole(&self, w: &[i8], scale: f32) -> u32 {
+        let mut reach = vec![0f32; self.lists()];
+        rank(&self.cent, w, scale, &mut reach);
+        (0..reach.len()).max_by(|&a, &b| reach[a].partial_cmp(&reach[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0) as u32
     }
 
     /// The rows of the `probes` nearest lists that may be among the query's `k` nearest: every row
@@ -2678,6 +2800,51 @@ mod tests {
                 assert_eq!(most.to_bits(), want.to_bits(), "spread {spread}, rank {rank}, round {round}");
                 assert!(seen.len() <= 4 * rank, "only the 4 rank largest are kept");
             }
+        }
+    }
+
+    /// A new row is filed under the list `rank` puts first with every centre ranked whole (the last
+    /// of equals) when `Lead` chooses it from fewer bytes: for rows near the data and between its
+    /// clusters, routes at random (far from any centre), and each centre's own codes (whose ranks
+    /// can tie), in a segment of 1,100 lists of 128 centre coordinates.
+    #[test]
+    fn a_new_row_goes_to_the_list_the_whole_ranking_puts_first() {
+        let (n, d, clusters) = (24_000, 160, 300);
+        let mut next = rng(0x2545_f491_4f6c_dd1d);
+        let mut unit = move || (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+        let fall = |j: usize| 1.0 / (1.0 + j as f32 * 0.05);
+        let centres: Vec<f32> = (0..clusters * d).map(|i| unit() * fall(i % d)).collect();
+        let rows: Vec<f32> = (0..n * d).map(|i| centres[(i / d * 7919) % clusters * d + i % d] + 0.3 * unit() * fall(i % d)).collect();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let bytes = crate::build(&rows, d, &ids, &crate::BuildOptions { lists: 1100, ..Default::default() }).unwrap();
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        // SAFETY: the words hold at least bytes.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+        // SAFETY: the words' bytes, 8-aligned.
+        let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+        assert!(seg.lists() >= LEAD_LISTS && seg.cd > LEAD, "{} lists of {} coordinates", seg.lists(), seg.cd);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(seg.lead.get_or_init(|| Lead::of(&seg)).is_some(), x86::isa() == x86::Isa::Vnni);
+        let mut routes = Vec::new();
+        for i in 0..1500 {
+            // a row, a row moved off its cluster, a point between two clusters
+            let v: Vec<f32> = match i % 3 {
+                0 => rows[(i * 104_729) % n * d..][..d].to_vec(),
+                1 => rows[(i * 104_729) % n * d..][..d].iter().enumerate().map(|(j, &x)| x + unit() * fall(j)).collect(),
+                _ => (0..d).map(|j| (centres[i % clusters * d + j] + centres[(i * 7 + 1) % clusters * d + j]) / 2.0).collect(),
+            };
+            let a: Vec<f32> = v.iter().zip(seg.mean).map(|(&x, &m)| x - m).collect();
+            routes.push(seg.route(&rotate(seg.basis, &a)));
+        }
+        for _ in 0..500 {
+            let w: Vec<i8> = (0..seg.cd).map(|_| (unit() * 127.0).round() as i8).collect();
+            routes.push((w, 1e-3 * (1.0 + unit().abs())));
+        }
+        for l in (0..seg.lists()).step_by(7) {
+            routes.push((seg.cent.codes[l * seg.cd..][..seg.cd].to_vec(), 1.0 / 127.0));
+        }
+        for (w, scale) in &routes {
+            assert_eq!(seg.nearest_list(w, *scale), seg.nearest_whole(w, *scale), "scale {scale}, route {w:?}");
         }
     }
 

@@ -137,6 +137,7 @@ fn hollow<'a>(seg: &Segment<'a>, n: usize, sk_off: &'a [u64], off: &'a [u64]) ->
         sketch: seg.sketch.as_ref().map(|s| Sketch { dims: s.dims, off: if sk_off.is_empty() { s.off } else { sk_off }, blocks: &[], units: s.units }),
         empty: Vec::new(),
         half: std::sync::OnceLock::new(),
+        lead: std::sync::OnceLock::new(),
     }
 }
 

@@ -466,6 +466,72 @@ pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32,
     true
 }
 
+/// `super::Lead`'s bound for every centre into `ub` (padded to sixteen, as `half` and `rest` are),
+/// and the centre whose bound is highest (the first of equals).
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn lead_bounds_vnni(blocks: &[u8], half: &[f32], rest: &[f32], w: &[i8], scale: f32, sw: f32, ub: &mut [f32]) -> usize {
+    const G: usize = super::LEAD / 4;
+    let n = half.len();
+    assert!(n > 0 && n % 16 == 0 && rest.len() == n && ub.len() == n && blocks.len() == n * super::LEAD && w.len() > super::LEAD);
+    // four of w's bytes in every lane, for each four coordinates; and 128 sum(w), which moving the
+    // codes up by 128 adds to every sum
+    let ws: [__m512i; G] = std::array::from_fn(|g| _mm512_set1_epi32(i32::from_le_bytes(std::array::from_fn(|j| w[4 * g + j] as u8))));
+    let bias = _mm512_set1_epi32(128 * w[..super::LEAD].iter().map(|&x| x as i32).sum::<i32>());
+    let (scales, sws) = (_mm512_set1_ps(scale), _mm512_set1_ps(sw));
+    let (mut best, mut at) = (_mm512_set1_ps(f32::NEG_INFINITY), _mm512_setzero_si512());
+    for b in 0..n / 16 {
+        // SAFETY: block b's 16 LEAD bytes and centres 16 b..16 b + 16 of `half`, `rest` and `ub` exist (asserted).
+        let p = blocks.as_ptr().add(b * 16 * super::LEAD);
+        let (mut s0, mut s1) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+        for g in (0..G).step_by(2) {
+            s0 = _mm512_dpbusd_epi32(s0, _mm512_loadu_si512(p.add(64 * g).cast()), ws[g]);
+            s1 = _mm512_dpbusd_epi32(s1, _mm512_loadu_si512(p.add(64 * g + 64).cast()), ws[g + 1]);
+        }
+        let dots = _mm512_sub_epi32(_mm512_add_epi32(s0, s1), bias);
+        let r = _mm512_sub_ps(_mm512_mul_ps(scales, _mm512_cvtepi32_ps(dots)), _mm512_loadu_ps(half.as_ptr().add(16 * b)));
+        let u = _mm512_fmadd_ps(sws, _mm512_loadu_ps(rest.as_ptr().add(16 * b)), r);
+        _mm512_storeu_ps(ub.as_mut_ptr().add(16 * b), u);
+        let up = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(u, best);
+        best = _mm512_mask_blend_ps(up, best, u);
+        at = _mm512_mask_blend_epi32(up, at, _mm512_set1_epi32(b as i32));
+    }
+    let (mut bv, mut bb) = ([0f32; 16], [0i32; 16]);
+    _mm512_storeu_ps(bv.as_mut_ptr(), best);
+    _mm512_storeu_si512(bb.as_mut_ptr().cast(), at);
+    (0..16).map(|i| (bv[i], 16 * bb[i] as usize + i)).fold((f32::NEG_INFINITY, 0), |m, (v, l)| if v > m.0 || (v == m.0 && l < m.1) { (v, l) } else { m }).1
+}
+
+/// Pushes (0, l) for each centre l below `lists` whose bound in `ub` is at least `bar`, in order.
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn lead_over_vnni(ub: &[f32], lists: usize, bar: f32, out: &mut Vec<(f32, usize)>) {
+    let bars = _mm512_set1_ps(bar);
+    for b in 0..ub.len() / 16 {
+        // SAFETY: ub[16 b..16 b + 16] exist.
+        let mut m = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(_mm512_loadu_ps(ub.as_ptr().add(16 * b)), bars);
+        while m != 0 {
+            let l = 16 * b + m.trailing_zeros() as usize;
+            if l < lists {
+                out.push((0.0, l));
+            }
+            m &= m - 1;
+        }
+    }
+}
+
+/// `lead_bounds_vnni`; only on a machine with the kernel (`isa` is `Vnni`).
+pub(super) fn lead_bounds(blocks: &[u8], half: &[f32], rest: &[f32], w: &[i8], scale: f32, sw: f32, ub: &mut [f32]) -> usize {
+    assert!(isa() == Isa::Vnni);
+    // SAFETY: the machine has what the kernel is compiled for (asserted).
+    unsafe { lead_bounds_vnni(blocks, half, rest, w, scale, sw, ub) }
+}
+
+/// `lead_over_vnni`; only on a machine with the kernel (`isa` is `Vnni`).
+pub(super) fn lead_over(ub: &[f32], lists: usize, bar: f32, out: &mut Vec<(f32, usize)>) {
+    assert!(isa() == Isa::Vnni);
+    // SAFETY: the machine has what the kernel is compiled for (asserted).
+    unsafe { lead_over_vnni(ub, lists, bar, out) }
+}
+
 /// `super::rank_some` four centres at a time, wherever they lie (the last group padded with its
 /// own last), each as `rank_with` computes it.
 #[inline(always)]
