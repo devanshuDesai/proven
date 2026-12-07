@@ -28,7 +28,7 @@ fn main() {
         for _ in 0..reps {
             s.swept = 0; s.outlasted = 0; s.finished = 0; s.passed = 0; hits = 0;
             let t = std::time::Instant::now();
-            for &q in &qs { hits += seg.search_with(&rows[q * d..][..d], k, p, Tolerance::default(), None, Tail { share: tail, hedge: 0.4 }, &mut s).len(); }
+            for &q in &qs { hits += seg.search_with(&rows[q * d..][..d], k, p, Tolerance::default(), None, Tail { share: tail, hedge: 0.4, half_basis: true }, &mut s).len(); }
             best = best.min(t.elapsed().as_secs_f64() * 1e6 / nq as f64);
         }
         println!("lists {} probes {p}: {best:.1} us/q  swept {} outlasted {} finished {} passed {} hits {}", seg.lists(), s.swept / nq as u64, s.outlasted / nq as u64, s.finished / nq as u64, s.passed / nq as u64, hits / nq);

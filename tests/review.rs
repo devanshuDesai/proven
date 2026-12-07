@@ -159,7 +159,7 @@ fn approximate_bounds_hold_for_any_share_and_hedge() {
                                     if ti == 1 && (hedge != 0.25 || fi == 2) {
                                         continue;
                                     }
-                                    let tail = Tail { share, hedge };
+                                    let tail = Tail { share, hedge, half_basis: true };
                                     let what = format!("{} k={k} probes={probes} filter={fi} share={share} hedge={hedge} tol={ti}", c.name);
                                     let hits = seg.search_with(q, k, probes, tol, inc, tail, &mut s);
                                     let also = seg.search_also(q, k, probes, tol, inc, tail, &[(&extra, if fi == 0 { None } else { Some(&extra_half[..]) })], &mut s);
@@ -206,7 +206,7 @@ fn a_proof_ignores_any_hedge() {
                 let plain = key(&seg.search(q, 10, probes, Tolerance::default(), None, &mut s));
                 for share in [1.0, f64::NAN, 1.5, f64::INFINITY] {
                     for hedge in [0.0, 1.0, f64::NAN, -5.0, 7.0, f64::NEG_INFINITY] {
-                        let h = key(&seg.search_with(q, 10, probes, Tolerance::default(), None, Tail { share, hedge }, &mut s));
+                        let h = key(&seg.search_with(q, 10, probes, Tolerance::default(), None, Tail { share, hedge, half_basis: true }, &mut s));
                         assert_eq!(h, plain, "{} share {share} hedge {hedge} probes {probes}", c.name);
                     }
                 }

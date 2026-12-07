@@ -28,6 +28,6 @@ fn main() {
     t.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!("truth: {:?}", &t[..k.min(t.len())].iter().map(|&(x, r)| format!("{r}:{x:.4}")).collect::<Vec<_>>());
     let mut s = Scratch::default();
-    let hits = seg.search_with(query, k + 1, probes, Tolerance::default(), Some(&bits), Tail { share: tail, hedge }, &mut s);
+    let hits = seg.search_with(query, k + 1, probes, Tolerance::default(), Some(&bits), Tail { share: tail, hedge, half_basis: true }, &mut s);
     for h in &hits { println!("hit {} {:.4}..{:.4} true {:.4} kept {} bit {}", h.id, h.lower, h.upper, dist(h.id as usize), kept[h.id as usize], kept[h.id as usize] as u8); }
 }

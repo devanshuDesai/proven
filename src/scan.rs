@@ -81,11 +81,16 @@ pub struct Tail {
     /// rows proves, whatever it was asked; one of a tenth of them is within 0.001 of what was
     /// asked, one of half of them an eighth of the way to the proof.
     pub hedge: f64,
+    /// Below a `share` of 1, whether the query may be rotated with the basis's f16 copy
+    /// (`HalfBasis`) where the machine has a kernel for it: half the bytes to read, and memory
+    /// that each process holds for a segment once it has searched it so (dp x d x 2 bytes: 17 MB
+    /// at 3,072 dimensions, 0.8 MB at 768). `From<f64>` says yes. A search that proves ignores it.
+    pub half_basis: bool,
 }
 
 impl From<f64> for Tail {
     fn from(share: f64) -> Tail {
-        Tail { share, hedge: HEDGE }
+        Tail { share, hedge: HEDGE, half_basis: true }
     }
 }
 
@@ -95,7 +100,7 @@ impl Tail {
     /// wastes reads.
     fn sane(self) -> Tail {
         let sane = |x: f64| if x.is_nan() { 1.0 } else { x.clamp(0.0, 1.0) };
-        Tail { share: sane(self.share), hedge: sane(self.hedge) }
+        Tail { share: sane(self.share), hedge: sane(self.hedge), half_basis: self.half_basis }
     }
 }
 
@@ -1449,7 +1454,7 @@ impl Segment<'_> {
     /// `radius`, everything within it (the bar is fixed from the start).
     #[allow(clippy::too_many_arguments)]
     fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        let Tail { share: tail, hedge } = tail;
+        let Tail { share: tail, hedge, half_basis } = tail;
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
         let bmax = also.iter().fold(self.bmax, |m, (extra, _)| m.max(extra.bmax));
         for (extra, bits) in also {
@@ -1496,7 +1501,7 @@ impl Segment<'_> {
         // the basis's f16 copy where the machine has a kernel for it (`HalfBasis`: half the bytes),
         // with its `sigma` and `column` (both 0 for the f32 basis, which every proof uses, and
         // with it what the search owes as it always was).
-        let approximate = tail < 1.0 && radius.is_none();
+        let approximate = half_basis && tail < 1.0 && radius.is_none();
         let (rot, sigma, column) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
             Some(rotated) => rotated,
             None => (rotate(self.basis, &a32), 0.0, 0.0),

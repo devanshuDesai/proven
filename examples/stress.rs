@@ -112,7 +112,7 @@ fn main() {
             s.finished = 0;
             for (qi, &q) in queries.iter().enumerate() {
                 let query = &qv[qi][..];
-                let t = Tail { share: tail, hedge };
+                let t = Tail { share: tail, hedge, half_basis: true };
                 let hits = seg.search_with(query, if perturb >= 0.0 { k } else { k + 1 }, pr, Tolerance::default(), include, t, &mut s);
                 let mut scored: Vec<f64> = hits.iter().filter(|h| h.id != me(q)).map(|h| dist(&rows[h.id as usize * d..][..d], query)).collect();
                 scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
