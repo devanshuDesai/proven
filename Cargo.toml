@@ -10,8 +10,6 @@ publish = false
 [features]
 # Count the bytes a search reads (`touched`), for modelling it on disk; never in a real build.
 pages = []
-# Prototype: approximate searches rotate with an int8 copy of the basis (a scale a row) instead of f16.
-int8-basis = []
 
 [dependencies]
 faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg"] }

@@ -6,7 +6,6 @@ publish = false
 
 [features]
 pages = ["proven/pages"]
-int8-basis = ["proven/int8-basis"]
 
 [dependencies]
 memmap2 = "0.9"
