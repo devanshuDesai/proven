@@ -466,6 +466,50 @@ pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32,
     true
 }
 
+/// `super::rank_some` four centres at a time, wherever they lie (the last group padded with its
+/// own last), each as `rank_with` computes it.
+#[inline(always)]
+unsafe fn rank_some_with<const P: usize, K: Dots<P>>(cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) {
+    assert!(w.len() == 16 * P && cent.codes.len() == cent.meta.len() * 16 * P && order.iter().all(|o| o.1 < cent.meta.len()));
+    let (k, scales) = (K::new(w), _mm_set1_ps(scale));
+    for group in order.chunks_mut(4) {
+        let m = group.len();
+        let g: [usize; 4] = std::array::from_fn(|j| group[j.min(m - 1)].1);
+        // SAFETY: each is one of the centres (asserted): 16 P bytes and four floats.
+        let dots = k.dots4(g.map(|c| cent.codes.as_ptr().add(c * 16 * P)));
+        let halves = _mm_setr_ps(cent.meta[g[0]][3], cent.meta[g[1]][3], cent.meta[g[2]][3], cent.meta[g[3]][3]);
+        let mut reach = [0f32; 4];
+        _mm_storeu_ps(reach.as_mut_ptr(), _mm_sub_ps(_mm_mul_ps(scales, _mm_cvtepi32_ps(dots)), halves));
+        for j in 0..m {
+            group[j].0 = -reach[j];
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn rank_some_avx2<const P: usize>(cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) {
+    rank_some_with::<P, Avx2<P>>(cent, w, scale, order)
+}
+
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn rank_some_vnni<const P: usize>(cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) {
+    rank_some_with::<P, Vnni<P>>(cent, w, scale, order)
+}
+
+/// `super::rank_some` on the kernel `isa` picks; false if it has none.
+pub(super) fn rank_some<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) -> bool {
+    assert!(isa <= self::isa());
+    // SAFETY: the machine has what the kernel is compiled for (asserted).
+    unsafe {
+        match isa {
+            Isa::Vnni => rank_some_vnni::<P>(cent, w, scale, order),
+            Isa::Avx2 => rank_some_avx2::<P>(cent, w, scale, order),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// `next_level_with`, the survivors' dot products four at a time (the last group padded with
 /// its own last row) and each survivor then grown by `grow` as the plain loop grows it.
 #[inline(always)]

@@ -324,6 +324,93 @@ fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
     }
 }
 
+/// Under a sparse filter (fewer than one row in eight kept) a search of every list reads only the
+/// lists that hold a row it keeps, and a search of some lists reads the nearest of all lists,
+/// whether they hold such rows or not, as an unfiltered search does. Either way every bound holds,
+/// only rows the filter keeps come back, a search of every list scores to the true top k of the
+/// rows kept, and a proving search of some lists to the top k of the rows kept in the lists that
+/// an unfiltered search of as many lists reads. Filters that keep one row in 100 and one in 1,000,
+/// none, and the rows of three lists only; alone, and with rows added since the build, kept by
+/// bits of their own or all of them.
+#[test]
+fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
+    let (n, built, d) = (24_000, 20_000, 48);
+    let rows = data(n, d, 41, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows[..built * d], d, &ids[..built], &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let lists = seg.lists();
+    // (each row's list: a built row's from where the segment keeps it, an added row's as encoded)
+    let off = seg.model().off().to_vec();
+    let mut list_of = vec![0usize; n];
+    seg.ids().iter().enumerate().for_each(|(p, &id)| list_of[id as usize] = off.partition_point(|&o| o <= p as u64) - 1);
+    let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+    encoded.iter().enumerate().for_each(|(i, e)| list_of[built + i] = e.list as usize);
+    let extra = proven::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
+    let hash = |id: u64| id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
+    let few = [3, lists / 2, lists - 1];
+    let filters: [(&str, Box<dyn Fn(u64) -> bool + '_>); 4] = [
+        ("one row in 100", Box::new(|id| hash(id) % 100 == 0)),
+        ("one row in 1,000", Box::new(|id| hash(id) % 1000 == 0)),
+        ("no row", Box::new(|_| false)),
+        ("three lists", Box::new(|id| few.contains(&list_of[id as usize]))),
+    ];
+    let mut scratch = Scratch::default();
+    for (name, keeps) in &filters {
+        let mut bits = vec![0u64; built.div_ceil(64)];
+        seg.ids().iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
+        let mut extra_bits = vec![0u64; (n - built).div_ceil(64)];
+        (0..n - built).filter(|&i| keeps(ids[built + i])).for_each(|i| extra_bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
+        assert!(bits.iter().map(|w| w.count_ones() as usize).sum::<usize>() * 8 < built, "{name}: a sparse filter");
+        // (no rows added; added rows, all of them kept; added rows, those the filter keeps)
+        for (also, added_kept) in [(&[][..], 0), (&[(&extra, None)][..], 1), (&[(&extra, Some(&extra_bits[..]))][..], 2)] {
+            let kept = |id: u64| if (id as usize) < built { keeps(id) } else { added_kept == 1 || (added_kept == 2 && keeps(id)) };
+            let what = format!("{name}, added rows {}", ["none", "all kept", "filtered"][added_kept]);
+            for (i, q) in (0..12).map(|i| (i, &rows[(i * 2711) % n * d..][..d])) {
+                let truth = |read: &dyn Fn(usize) -> bool| {
+                    let mut t: Vec<(f64, u64)> = (0..n as u64).filter(|&id| (added_kept > 0 || (id as usize) < built) && kept(id) && read(list_of[id as usize])).map(|id| (dist2(q, &rows[id as usize * d..][..d], Metric::L2), id)).collect();
+                    t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    t
+                };
+                let check = |hits: &[proven::Hit], read: &dyn Fn(usize) -> bool, proves: bool, how: &str| {
+                    assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower), "nearest lower bound first ({how})");
+                    let mut scored: Vec<(f64, u64)> = Vec::new();
+                    for h in hits {
+                        assert!(kept(h.id) && read(list_of[h.id as usize]), "row {} comes back, not kept or of no list read ({how})", h.id);
+                        let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
+                        assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} of row {} ({how})", h.lower, h.upper, h.id);
+                        scored.push((true_d, h.id));
+                    }
+                    if proves {
+                        let t = truth(read);
+                        scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        scored.truncate(10);
+                        assert_eq!(scored, t[..t.len().min(10)], "top 10 ({how})");
+                        assert!(hits.len() == t.len() || hits.iter().any(|h| h.lower >= t[9].0), "nothing tells the host it has the top 10 ({how})");
+                    }
+                };
+                // Every list: a proof, whatever the share asked for.
+                for (probes, tail) in [(0, 1.0), (lists, 1.0), (0, 0.5)] {
+                    let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
+                    check(&hits, &|_| true, true, &format!("{what}, query {i}, {probes} lists, share {tail}"));
+                }
+                // Some lists: those an unfiltered search of as many reads (asked for every row, it
+                // returns each row of each list it reads).
+                let every_row = [(&extra, None)];
+                for probes in [1, 2, lists / 4] {
+                    let unfiltered = seg.search_also(q, n, probes, Tolerance::default(), None, 1.0, if also.is_empty() { &[] } else { &every_row }, &mut scratch);
+                    let read: std::collections::HashSet<usize> = unfiltered.iter().map(|h| list_of[h.id as usize]).collect();
+                    assert!(!read.is_empty() && read.len() <= probes, "{probes} lists read as {} ({what}, query {i})", read.len());
+                    for tail in [1.0, 0.5] {
+                        let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
+                        check(&hits, &|list| read.contains(&list), tail == 1.0, &format!("{what}, query {i}, {probes} lists, share {tail}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn refuses_what_is_not_a_segment() {
     assert!(Segment::from_bytes(&[]).is_err());
