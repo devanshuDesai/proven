@@ -78,7 +78,8 @@ pub struct Segment<'a> {
     /// spend its lists on them, unless rows added since are filed there.
     pub(crate) empty: Vec<u32>,
     /// The basis rounded to f16, made by the first search that may use it (`scan::HalfBasis`):
-    /// held here, never stored.
+    /// held here, never stored. (Read only where a kernel reads the copy: x86.)
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) half: std::sync::OnceLock<Option<scan::HalfBasis>>,
 }
 
