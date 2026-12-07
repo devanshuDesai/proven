@@ -783,13 +783,25 @@ fn rotation_error(d: usize, dp: usize, kappa: f64) -> (f64, f64) {
 /// that need not prove counts them so (`HALF_DEVIATIONS`). Measured, the model holds: on 50
 /// queries at 3,072 dimensions |E a| was 1.96e-4 |a| (to 2.02e-4), the root of the entries' mean
 /// square rounding times sqrt(dp); at 1,536, 1.87e-4 (to 1.93e-4).
+///
+/// With the `int8-basis` feature (a prototype), the copy is int8 instead, a scale a row (the row's
+/// largest entry over 127): a quarter of the f32 bytes. Its roundings are on the row's grid, each
+/// within half a step s, a variance of s^2 / 12; the scale's product adds one rounding to the f32
+/// sums, and a row can be longer than the f32 basis's by more than the 1.01 in `rotation_error`
+/// allows (`stretch`).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct HalfBasis {
     bits: Vec<u16>,
-    /// What rounding one entry to f16 can have as standard deviation, at most.
+    /// The int8 copy and its rows' scales, with the `int8-basis` feature (`bits` is then empty).
+    #[cfg(feature = "int8-basis")]
+    bytes: (Vec<i8>, Vec<f32>),
+    /// What rounding one entry can have as standard deviation, at most.
     sigma: f64,
     /// The root of the most that a column's roundings' variances add up to.
     column: f64,
+    /// The most a row of the copy is longer than the f32 basis's, as a share (1 for f16: the 1.01
+    /// in `rotation_error` covers its 2^-11).
+    stretch: f64,
 }
 
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -801,6 +813,15 @@ impl HalfBasis {
         if !(most <= 2.0) {
             return None;
         }
+        #[cfg(feature = "int8-basis")]
+        return Some(HalfBasis::bytes_of(basis, d));
+        #[cfg(not(feature = "int8-basis"))]
+        return Some(HalfBasis::halves_of(basis, d, most));
+    }
+
+    /// The f16 copy of a basis whose largest entry is `most`.
+    #[cfg(not(feature = "int8-basis"))]
+    fn halves_of(basis: &[f32], d: usize, most: f32) -> HalfBasis {
         // Half the f16 spacing in [2^e, 2^(e + 1)) is 2^(e - 11), with e at least -14 (below it the
         // spacing is the subnormals', 2^-24); an entry that rounds up into the next power of two
         // was still rounded on its own spacing. A rounding within half a spacing h has a variance
@@ -809,11 +830,48 @@ impl HalfBasis {
         let mut columns = vec![0f64; d];
         basis.chunks_exact(d).for_each(|row| columns.iter_mut().zip(row).for_each(|(c, &x)| *c += var(x)));
         let column = columns.iter().fold(0f64, |m, &c| m.max(c)).sqrt();
-        Some(HalfBasis { bits: basis.iter().map(|&x| half_of(x)).collect(), sigma: var(most.max(f32::MIN_POSITIVE)).sqrt(), column })
+        HalfBasis { bits: basis.iter().map(|&x| half_of(x)).collect(), sigma: var(most.max(f32::MIN_POSITIVE)).sqrt(), column, stretch: 1.0 }
+    }
+
+    /// The int8 copy (`int8-basis`): row i as round(B_i / s_i), s_i its largest entry over 127.
+    #[cfg(feature = "int8-basis")]
+    fn bytes_of(basis: &[f32], d: usize) -> HalfBasis {
+        let (mut codes, mut scales) = (vec![0i8; basis.len()], Vec::with_capacity(basis.len() / d));
+        let (mut var, mut stretch, mut columns) = (0f64, 1f64, vec![0f64; d]);
+        for (row, out) in basis.chunks_exact(d).zip(codes.chunks_exact_mut(d)) {
+            let s = row.iter().fold(0f32, |m, &x| m.max(x.abs())) / 127.0;
+            scales.push(s);
+            if s == 0.0 {
+                continue; // (a row of padding: zeros, exactly)
+            }
+            let (mut long, mut copy) = (0f64, 0f64);
+            for (o, &x) in out.iter_mut().zip(row) {
+                *o = (x / s).round().clamp(-127.0, 127.0) as i8;
+                (long, copy) = (long + x as f64 * x as f64, copy + (s as f64 * *o as f64).powi(2));
+            }
+            stretch = stretch.max((copy / long).sqrt());
+            let v = s as f64 * s as f64 / 12.0;
+            var = var.max(v);
+            columns.iter_mut().zip(row).for_each(|(c, &x)| *c += if x == 0.0 { 0.0 } else { v });
+        }
+        HalfBasis { bits: Vec::new(), bytes: (codes, scales), sigma: var.sqrt(), column: columns.iter().fold(0f64, |m, &c| m.max(c)).sqrt(), stretch }
+    }
+
+    /// What the f32 sums of `rotate` on this copy can leave in A (`rotation_error`): for int8, one
+    /// rounding more (the scale's product) and rows up to `stretch` longer.
+    fn rotation_error(&self, d: usize, dp: usize, kappa: f64) -> (f64, f64) {
+        #[cfg(feature = "int8-basis")]
+        let d = if self.bytes.1.is_empty() { d } else { d + 16 };
+        let (relative, absolute) = rotation_error(d, dp, kappa);
+        (relative * self.stretch, absolute * self.stretch)
     }
 
     /// A from this copy (`rotate_half_plain`'s sums, on a kernel); `None` where there is none.
     fn rotate(&self, a: &[f32]) -> Option<Vec<f64>> {
+        #[cfg(all(target_arch = "x86_64", feature = "int8-basis"))]
+        if !self.bytes.1.is_empty() {
+            return x86::rotate_byte(x86::isa(), &self.bytes.0, &self.bytes.1, a);
+        }
         #[cfg(target_arch = "x86_64")]
         return x86::rotate_half(x86::isa(), &self.bits, a);
         #[cfg(not(target_arch = "x86_64"))]
@@ -825,7 +883,7 @@ impl HalfBasis {
 }
 
 /// x (finite, below 65,520 in size) rounded to the nearest f16, ties to even, as its bits.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(any(not(target_arch = "x86_64"), feature = "int8-basis"), allow(dead_code))]
 fn half_of(x: f32) -> u16 {
     let (sign, b) = (((x.to_bits() >> 16) & 0x8000) as u16, x.to_bits() & 0x7fff_ffff);
     if b < 0x3880_0000 {
@@ -850,9 +908,15 @@ fn from_half(h: u16) -> f32 {
 }
 
 /// `rotate` of the f16 copy in plain loops: each row widened to f32, then `dot_f32`'s sums.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "int8-basis")))]
 fn rotate_half_plain(basis: &[u16], a: &[f32]) -> Vec<f64> {
     basis.chunks_exact(a.len()).map(|row| dot_f32(&row.iter().map(|&h| from_half(h)).collect::<Vec<f32>>(), a) as f64).collect()
+}
+
+/// `rotate` of the int8 copy in plain loops: `dot_f32`'s sums of each row as f32, times its scale.
+#[cfg(all(test, feature = "int8-basis"))]
+fn rotate_byte_plain(codes: &[i8], scales: &[f32], a: &[f32]) -> Vec<f64> {
+    codes.chunks_exact(a.len()).zip(scales).map(|(row, &s)| (dot_f32(&row.iter().map(|&c| c as f32).collect::<Vec<f32>>(), a) * s) as f64).collect()
 }
 
 /// `dot` for a single row, where the scan goes a row at a time: on x86 the machine's own
@@ -1491,9 +1555,9 @@ impl Segment<'_> {
         // with its `sigma` and `column` (both 0 for the f32 basis, which every proof uses, and
         // with it what the search owes as it always was).
         let approximate = tail < 1.0 && radius.is_none();
-        let (rot, sigma, column) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
+        let (rot, sigma, column, (rot_rel, rot_abs)) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column, h.rotation_error(d, self.basis.len() / d, self.kappa)))) {
             Some(rotated) => rotated,
-            None => (rotate(self.basis, &a32), 0.0, 0.0),
+            None => (rotate(self.basis, &a32), 0.0, 0.0, rotation_error(d, self.basis.len() / d, self.kappa)),
         };
         let weights: Vec<f64> = rot.iter().zip(self.step).map(|(&y, &s)| y * s as f64).collect();
         let weights32: Vec<f32> = weights.iter().map(|&w| w as f32).collect(); // unrounded, for the last pass
@@ -1522,7 +1586,6 @@ impl Segment<'_> {
         // rounding moves A by |E a|, whose square has a mean of at most `column`^2 |a|^2; its
         // coordinates are independent, each with a deviation of at most `sigma` |a|, so |E a| is
         // past column |a| + HALF_DEVIATIONS sigma |a| with odds of e^-18 at most.)
-        let (rot_rel, rot_abs) = rotation_error(d, self.basis.len() / d, self.kappa);
         let moved = if sigma > 0.0 { rot_rel * an2.sqrt() + rot_abs + (column + HALF_DEVIATIONS * sigma) * an2.sqrt() } else { rot_rel * an2.sqrt() + rot_abs };
         let out2 = crate::build::uncoded(&rot, an2, self.kappa, moved);
         let past = |from: usize| (rot[from..].iter().map(|v| v * v).sum::<f64>() + out2).sqrt();
@@ -3050,6 +3113,7 @@ mod tests {
     /// The hand-written rotations of the f16 copy give the plain one's bits, and the copy's
     /// `sigma` is no less than any entry's rounding over sqrt 3.
     #[test]
+    #[cfg(not(feature = "int8-basis"))]
     fn the_half_rotation_kernels_match_the_plain_one() {
         let mut next = rng(0x2545_f491_4f6c_dd1d);
         for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (768, 768), (1000, 1008)] {
@@ -3078,6 +3142,31 @@ mod tests {
             }
         }
         assert!(HalfBasis::of(&[0.5, 2.5], 2).is_none() && HalfBasis::of(&[0.5, f32::NAN], 2).is_none());
+    }
+
+    /// The hand-written rotations of the int8 copy give the plain one's bits.
+    #[cfg(feature = "int8-basis")]
+    #[test]
+    fn the_byte_rotation_kernels_match_the_plain_one() {
+        let mut next = rng(0x1405_7b7e_f767_814f);
+        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (768, 768), (1000, 1008)] {
+            let mut basis: Vec<f32> = (0..dp * d).map(|_| (unit(&mut next) * 2.0 - 1.0) / (d as f32).sqrt()).collect();
+            basis[(dp - 1) * d..].iter_mut().for_each(|x| *x = 0.0); // a row of padding
+            let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
+            let copy = HalfBasis::of(&basis, d).unwrap();
+            let (codes, scales) = &copy.bytes;
+            for (i, row) in basis.chunks_exact(d).enumerate() {
+                for (j, &x) in row.iter().enumerate() {
+                    assert!(((x - scales[i] * codes[i * d + j] as f32).abs() as f64) <= copy.sigma * 12f64.sqrt() / 2.0 * 1.0001, "row {i}");
+                }
+            }
+            let want: Vec<u64> = rotate_byte_plain(codes, scales, &a).iter().map(|x| x.to_bits()).collect();
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels() {
+                assert_eq!(want, x86::rotate_byte(isa, codes, scales, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
+            }
+            assert!(copy.stretch >= 1.0 && copy.stretch < 1.01, "{}", copy.stretch);
+        }
     }
 
     /// `half_of` rounds as the machine's own conversion does (to nearest, ties to even), and
