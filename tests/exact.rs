@@ -338,8 +338,8 @@ fn refuses_what_is_not_a_segment() {
     assert!(build(&rows, 16, &[1, 2, 3], &BuildOptions::default()).is_err());
 }
 
-/// `write_with` writes what `write` does, and calls back after each 65,536 rows (and each 65,536
-/// rows' sketches, where the segment has them): where a host checks for a cancel.
+/// `write_with` writes what `write` does, and calls back after each 8,192 rows (and each 8,192
+/// sketch lanes, where the segment has them): where a host checks for a cancel.
 #[test]
 fn a_fold_written_with_a_callback_is_the_same() {
     let (n, d) = (140_000, 64);
@@ -353,8 +353,8 @@ fn a_fold_written_with_a_callback_is_the_same() {
     let mut calls = 0;
     fold.write_with(&mut with, || calls += 1);
     assert!(plain == with, "the same bytes");
-    // two for the rows; for the sketches, one per 65,536 lanes (each list's rows, padded to 16)
-    assert!((3..=4).contains(&calls), "{calls} calls for {n} rows");
+    // 17 for the rows; for the sketches, one per 8,192 lanes (each list's rows, padded to 16)
+    assert!((33..=36).contains(&calls), "{calls} calls for {n} rows");
 }
 
 /// Rows added after the build, folded into a segment of their own with some old and some added

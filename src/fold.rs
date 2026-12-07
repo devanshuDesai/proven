@@ -80,11 +80,11 @@ impl Fold<'_> {
         self.write_with(out, || {})
     }
 
-    /// `write`, calling `every` after each 65,536 rows written (and each 65,536 sketch lanes): a
+    /// `write`, calling `every` after each 8,192 rows written (and each 8,192 sketch lanes): a
     /// host that must answer a cancel or a termination in time checks for it there. If `every`
     /// does not return (it unwinds), `out` holds part of a segment, to be thrown away.
     pub fn write_with(&self, out: &mut [u8], mut every: impl FnMut()) {
-        const EVERY: usize = 1 << 16;
+        const EVERY: usize = 1 << 13;
         assert_eq!(out.len(), self.len, "the planned length");
         let (seg, nl, lists) = (self.seg, self.seg.levels.len(), self.seg.lists());
         let start = |section: usize| self.words[FIXED + 2 * section] as usize;
