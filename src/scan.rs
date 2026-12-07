@@ -24,6 +24,12 @@
 //!
 //! With `tail` below 1 (`search_with`) the unread part is weighed at less than its worst case: the
 //! rows returned still carry true bounds, but a row can be dismissed that a proof would keep.
+//! Such a search also rotates with an f16 copy of the basis where the machine has a kernel for it
+//! (`HalfBasis`, half the bytes to read), and counts what that rounding does to A the way it counts
+//! what the codes got wrong: as independent roundings, at `HALF_DEVIATIONS` standard deviations in
+//! the guard and in |a_out|, and in the variance `spread` reads. Its bounds then hold unless the
+//! basis's roundings line up against the query by more than that: true bounds in all but name, not
+//! a proof. A search that proves (`tail` 1, or all lists read, or `within`) uses the f32 basis.
 //!
 //! The bounds need |a| bmax and bmax^2 to be ordinary f32 numbers. `build` refuses data whose
 //! spread is outside 1e-12..1e12, and a query too far away for that gets every row back unbounded.
@@ -173,6 +179,15 @@ const HEDGE: f64 = 0.4;
 /// coordinate of 1,000 times the variance of the others (where nearly all of the error is in that
 /// coordinate, and most rows are near one deviation one way or the other).
 const SPREAD: f64 = 2.0;
+/// In a search that already drops rows without proof and rotates with the f16 copy of the basis
+/// (`HalfBasis`), how many standard deviations of what that rounding does to a row's <A, y> its
+/// bounds take (in `guard`), and to |A| (in `out2`). `sigma` is set by the coarsest spacing of any
+/// entry, where the typical rounding is a fifth of it (at 768 and 3,072 dimensions; at 1,536, a
+/// thirteenth), so six of them are past 28 of a typical rounding: a bound missed by that is about
+/// never. In the guard it is 1.1e-4 |a| bmax at 3,072 dimensions, against 6.6e-4 for f32's
+/// rounding (2,720 rows); 4.2e-4 against 2.4e-4 at 1,536 (1,232 rows), 2.1e-4 against 0.9e-4 at
+/// 768 (512 rows).
+const HALF_DEVIATIONS: f64 = 6.0;
 /// One list in this many of those a search reads goes first, nearest first, to set the bar.
 const SEED_SHARE: usize = 8;
 /// What a row is allowed for before it is dismissed on its sketch, per unit of `tail`. Two things
@@ -748,6 +763,98 @@ fn rotation_error(d: usize, dp: usize, kappa: f64) -> (f64, f64) {
     ((dp as f64).sqrt() * sum_error(d / 16 + 17) * (1.0 + kappa).sqrt() * 1.01, (dp as f64).sqrt() * d as f64 * 1.5e-45)
 }
 
+/// The basis rounded to f16 (to nearest, ties to even), for the searches that need not prove: the
+/// rotation is a pass over the whole basis for every query, from the last-level cache at best (at
+/// 3,072 dimensions 2,720 rows, 33 MB in f32; half of a backend's time at 32 lists), and this
+/// copy is half its bytes. Made from the stored f32 basis the first time such a search runs on a
+/// segment, and kept beside it (dp x d x 2 bytes: 17 MB at 3,072 dimensions, 3.8 MB at 1,536); the
+/// stored format is the same. Searches that prove, and encoding, use the f32 basis.
+///
+/// What it changes in A is not bounded the way f32 arithmetic is. Each entry is off by its
+/// rounding, E = B16 - B, at most half the f16 spacing there; |E a| is at most |E| |a| (spectral
+/// norm), and the cheap bound on that, |E|_F, is 1.1e-2 |a| at 3,072 dimensions, sixteen times
+/// what f32's rounding is charged there (`rotation_error`, 6.6e-4): charged so, it would widen
+/// every bound by that much. (|E| itself is 4.0e-4 there, measured; nothing cheap bounds it.) The
+/// roundings are what a row's codes are (`noise` in `scan`): about uniform within half a spacing,
+/// and independent, so a row's error in <A, y>, <E a, y> = sum e_ij a_j y_i, has mean 0 and a
+/// variance of sum var(e_ij) a_j^2 y_i^2, at most `sigma`^2 |a|^2 |y|^2 with `sigma` the
+/// standard deviation of a rounding on the coarsest spacing of any entry (half of it over sqrt 3);
+/// and |E a|^2 has a mean of sum_j a_j^2 (sum_i var(e_ij)), at most `column`^2 |a|^2. A search
+/// that need not prove counts them so (`HALF_DEVIATIONS`). Measured, the model holds: on 50
+/// queries at 3,072 dimensions |E a| was 1.96e-4 |a| (to 2.02e-4), the root of the entries' mean
+/// square rounding times sqrt(dp); at 1,536, 1.87e-4 (to 1.93e-4).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) struct HalfBasis {
+    bits: Vec<u16>,
+    /// What rounding one entry to f16 can have as standard deviation, at most.
+    sigma: f64,
+    /// The root of the most that a column's roundings' variances add up to.
+    column: f64,
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+impl HalfBasis {
+    /// `None` for a basis with an entry past 2 or not finite (a basis's rows are no longer than
+    /// sqrt(1 + kappa); f16 ends at 65,504).
+    fn of(basis: &[f32], d: usize) -> Option<HalfBasis> {
+        let most = basis.iter().fold(0f32, |m, &x| if x.abs() > m || x.is_nan() { x.abs() } else { m });
+        if !(most <= 2.0) {
+            return None;
+        }
+        // Half the f16 spacing in [2^e, 2^(e + 1)) is 2^(e - 11), with e at least -14 (below it the
+        // spacing is the subnormals', 2^-24); an entry that rounds up into the next power of two
+        // was still rounded on its own spacing. A rounding within half a spacing h has a variance
+        // of h^2 / 3; a zero is exact (the padding rows past d are all zeros).
+        let var = |x: f32| if x == 0.0 { 0.0 } else { 4f64.powi((((x.to_bits() >> 23) & 0xff) as i32 - 127).max(-14) - 11) / 3.0 };
+        let mut columns = vec![0f64; d];
+        basis.chunks_exact(d).for_each(|row| columns.iter_mut().zip(row).for_each(|(c, &x)| *c += var(x)));
+        let column = columns.iter().fold(0f64, |m, &c| m.max(c)).sqrt();
+        Some(HalfBasis { bits: basis.iter().map(|&x| half_of(x)).collect(), sigma: var(most.max(f32::MIN_POSITIVE)).sqrt(), column })
+    }
+
+    /// A from this copy (`rotate_half_plain`'s sums, on a kernel); `None` where there is none.
+    fn rotate(&self, a: &[f32]) -> Option<Vec<f64>> {
+        #[cfg(target_arch = "x86_64")]
+        return x86::rotate_half(x86::isa(), &self.bits, a);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = a;
+            None
+        }
+    }
+}
+
+/// x (finite, below 65,520 in size) rounded to the nearest f16, ties to even, as its bits.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn half_of(x: f32) -> u16 {
+    let (sign, b) = (((x.to_bits() >> 16) & 0x8000) as u16, x.to_bits() & 0x7fff_ffff);
+    if b < 0x3880_0000 {
+        // below 2^-14: a multiple of 2^-24 (scaling by 2^24 is exact); 1,024 of them is 2^-14, whose bits these are too
+        return sign | (f32::from_bits(b) * 16_777_216.0).round_ties_even() as u16;
+    }
+    // the exponent rebiased (127 to 15), the top ten of the 23 fraction bits, and the 13 below rounded
+    // into them (a carry out of the fraction moves the exponent up, as it should)
+    let (h, rest) = ((((b >> 23) - 112) << 10) | ((b >> 13) & 0x3ff), b & 0x1fff);
+    sign | (h + (rest > 0x1000 || (rest == 0x1000 && h & 1 == 1)) as u32) as u16
+}
+
+/// The f32 an f16's bits stand for (exact: every f16 is an f32).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn from_half(h: u16) -> f32 {
+    let (sign, e, m) = (((h & 0x8000) as u32) << 16, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    match e {
+        0 => f32::from_bits(sign | (m as f32 / 16_777_216.0).to_bits()),
+        31 => f32::from_bits(sign | 0x7f80_0000 | (m << 13)),
+        _ => f32::from_bits(sign | ((e + 112) << 23) | (m << 13)),
+    }
+}
+
+/// `rotate` of the f16 copy in plain loops: each row widened to f32, then `dot_f32`'s sums.
+#[cfg(test)]
+fn rotate_half_plain(basis: &[u16], a: &[f32]) -> Vec<f64> {
+    basis.chunks_exact(a.len()).map(|row| dot_f32(&row.iter().map(|&h| from_half(h)).collect::<Vec<f32>>(), a) as f64).collect()
+}
+
 /// `dot` for a single row, where the scan goes a row at a time: on x86 the machine's own
 /// instructions, chosen when the program runs (exact, so the same number).
 #[inline(always)]
@@ -1281,7 +1388,9 @@ impl Segment<'_> {
     /// (`Tail`; an `f64` is a share with the default hedge). A share of 1.0 proves. Less is a
     /// calibrated estimate for approximate search: a row can be dismissed that a proof would keep
     /// (when its unread part is more aligned with the query's than that), and the bounds of the
-    /// rows returned are still true bounds. Both go toward 1 as more of the lists are read
+    /// rows returned are still true bounds (save for the f16 copy of the basis such a search
+    /// rotates with, whose rounding they hold at six standard deviations: see the module's notes).
+    /// Both go toward 1 as more of the lists are read
     /// (`Tail`): a search of every list proves whatever the tail.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, scratch: &mut Scratch) -> Vec<Hit> {
@@ -1307,6 +1416,16 @@ impl Segment<'_> {
     /// every dismissal is a proof, so no row inside is missed.
     pub fn within(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, scratch: &mut Scratch) -> Vec<Hit> {
         self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), &[], scratch)
+    }
+
+    /// The basis's f16 copy (`HalfBasis`), made the first time a search asks for it; `None` where
+    /// no kernel reads one (there the f32 basis is used, and nothing is made).
+    fn half_basis(&self) -> Option<&HalfBasis> {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_rotate_half(x86::isa()) {
+            return self.half.get_or_init(|| HalfBasis::of(self.basis, self.d)).as_ref();
+        }
+        None
     }
 
     /// The share of the lists with rows (the segment's, or rows added since) that a search of
@@ -1367,7 +1486,15 @@ impl Segment<'_> {
         let a: Vec<f64> = query.iter().zip(self.mean).map(|(&x, &m)| x as f64 * scale - m as f64).collect();
         let an2: f64 = a.iter().map(|v| v * v).sum();
         let a32: Vec<f32> = a.iter().map(|&v| v as f32).collect();
-        let rot = rotate(self.basis, &a32);
+        // A search that need not prove (`tail` below 1 still, after `read`; no radius) rotates with
+        // the basis's f16 copy where the machine has a kernel for it (`HalfBasis`: half the bytes),
+        // with its `sigma` and `column` (both 0 for the f32 basis, which every proof uses, and
+        // with it what the search owes as it always was).
+        let approximate = tail < 1.0 && radius.is_none();
+        let (rot, sigma, column) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
+            Some(rotated) => rotated,
+            None => (rotate(self.basis, &a32), 0.0, 0.0),
+        };
         let weights: Vec<f64> = rot.iter().zip(self.step).map(|(&y, &s)| y * s as f64).collect();
         let weights32: Vec<f32> = weights.iter().map(|&w| w as f32).collect(); // unrounded, for the last pass
         // What a row's codes got wrong is, coordinate by coordinate, a rounding to its step: about
@@ -1390,8 +1517,14 @@ impl Segment<'_> {
         // What of the query the coded coordinates do not account for, |a_out|^2 at most
         // (`build::uncoded`: the rotation above was done in f32, so by `rotation_error` less is
         // counted as seen), and with it the length of the query past a coordinate, coded or not.
+        // (Rotated with the f16 copy, the f32 sums owe what they did: its rows are no longer than
+        // the f32 basis's by more than 2^-11, which the 1.01 in `rotation_error` covers. Its own
+        // rounding moves A by |E a|, whose square has a mean of at most `column`^2 |a|^2; its
+        // coordinates are independent, each with a deviation of at most `sigma` |a|, so |E a| is
+        // past column |a| + HALF_DEVIATIONS sigma |a| with odds of e^-18 at most.)
         let (rot_rel, rot_abs) = rotation_error(d, self.basis.len() / d, self.kappa);
-        let out2 = crate::build::uncoded(&rot, an2, self.kappa, rot_rel * an2.sqrt() + rot_abs);
+        let moved = if sigma > 0.0 { rot_rel * an2.sqrt() + rot_abs + (column + HALF_DEVIATIONS * sigma) * an2.sqrt() } else { rot_rel * an2.sqrt() + rot_abs };
+        let out2 = crate::build::uncoded(&rot, an2, self.kappa, moved);
         let past = |from: usize| (rot[from..].iter().map(|v| v * v).sum::<f64>() + out2).sqrt();
         let ql: Vec<QLevel> = self
             .levels
@@ -1422,7 +1555,12 @@ impl Segment<'_> {
         // on numbers no larger than |a| bmax + bmax^2.
         // (and the f64 arithmetic at the scale of |a|^2: a = query - mean rounded, |a|^2 a rounded sum
         // of d squares, and the bounds' and the bar's sums of terms up to |a|^2 + |b|^2 + 2 |a| |b|)
+        // Rotated with the f16 copy, also HALF_DEVIATIONS standard deviations of <E a, y>, a row's
+        // part of its rounding: sigma |a| |y| at most, and |y| <= sqrt(1 + kappa) bmax.
         let guard = (2.0 * self.kappa * (1.0 + self.kappa) + rot_rel) * an2.sqrt() * bmax + rot_abs * bmax + 1e-5 * (an2.sqrt() * bmax + bmax * bmax) + (d as f64 + 8.0) * f64::EPSILON * (an2 + bmax * bmax) + f64::MIN_POSITIVE;
+        let guard = if sigma > 0.0 { guard + HALF_DEVIATIONS * sigma * (1.0 + self.kappa).sqrt() * an2.sqrt() * bmax } else { guard };
+        // (and the variance of that part of a row's <A, y>, per unit of |y|^2, for `spread`)
+        let basis_var = sigma * sigma * (1.0 + self.kappa) * an2;
         if !(an2.sqrt() * bmax < 1e30) {
             // Too far (or not finite) for f32 bounds to mean anything: rule nothing out.
             let all = |ids: &[u64], bits: Option<&[u64]>| -> Vec<Hit> {
@@ -1726,9 +1864,11 @@ impl Segment<'_> {
         // ever comes to (on Cohere's embeddings two deviations are a twentieth of the half-width,
         // and the hedge rules), in a few, or when one coordinate carries most of the query, much
         // of it (two deviations are all of it on 6,000 rows of 16 dimensions and rank 3, where the
-        // hedge alone left 14% of the neighbours out at any number of lists).
+        // hedge alone left 14% of the neighbours out at any number of lists). (With the f16 copy,
+        // what its rounding does to the row's <A, y> is a second error of the same kind, independent
+        // of the first: its variance adds, at most `basis_var` |y|^2, with |y|^2 = 2 (|b|^2 / 2).)
         let spread = |levels: &[Level], r: usize, lower: f64, upper: f64| -> f64 {
-            let var: f64 = levels.iter().zip(&noise).map(|(l, f)| f * (l.num(r)[1] as f64).powi(2)).sum();
+            let var: f64 = levels.iter().zip(&noise).map(|(l, f)| f * (l.num(r)[1] as f64).powi(2)).sum::<f64>() + basis_var * 2.0 * levels[0].num(r)[3] as f64;
             let half = (upper - lower) / 4.0; // the bounds' half-width on <A, B>
             if half > 0.0 { hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { hedge }
         };
@@ -2904,6 +3044,77 @@ mod tests {
             for isa in kernels() {
                 assert_eq!(want, x86::rotate(isa, &basis, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
             }
+        }
+    }
+
+    /// The hand-written rotations of the f16 copy give the plain one's bits, and the copy's
+    /// `sigma` is no less than any entry's rounding over sqrt 3.
+    #[test]
+    fn the_half_rotation_kernels_match_the_plain_one() {
+        let mut next = rng(0x2545_f491_4f6c_dd1d);
+        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (768, 768), (1000, 1008)] {
+            // entries of a unit row's size, a few large, a few tiny (f16 subnormals) and zeros
+            let basis: Vec<f32> = (0..dp * d)
+                .map(|i| match i % 97 {
+                    0 => 0.0,
+                    1 => (unit(&mut next) - 0.5) * 1e-5,
+                    2 => unit(&mut next) * 2.0 - 1.0,
+                    _ => (unit(&mut next) * 2.0 - 1.0) / (d as f32).sqrt(),
+                })
+                .collect();
+            let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
+            let half = HalfBasis::of(&basis, d).unwrap();
+            for (&x, &h) in basis.iter().zip(&half.bits) {
+                // (a tie is off by all of half a spacing: sigma sqrt 3 itself, to the f64 rounding of both)
+                assert!(((x - from_half(h)).abs() as f64) <= half.sigma * 3f64.sqrt() * (1.0 + 1e-12), "{x} as {}", from_half(h));
+            }
+            let want: Vec<u64> = rotate_half_plain(&half.bits, &a).iter().map(|x| x.to_bits()).collect();
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels().into_iter().filter(|&isa| x86::has_rotate_half(isa)) {
+                assert_eq!(want, x86::rotate_half(isa, &half.bits, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
+            }
+            if let Some(got) = half.rotate(&a) {
+                assert_eq!(want, got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}");
+            }
+        }
+        assert!(HalfBasis::of(&[0.5, 2.5], 2).is_none() && HalfBasis::of(&[0.5, f32::NAN], 2).is_none());
+    }
+
+    /// `half_of` rounds as the machine's own conversion does (to nearest, ties to even), and
+    /// `from_half` undoes it for every finite f16.
+    #[test]
+    fn halves_round_to_nearest_even() {
+        for h in (0..=u16::MAX).filter(|h| (h >> 10) & 0x1f != 0x1f) {
+            assert_eq!(half_of(from_half(h)), h, "{h:#06x}");
+        }
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let mut xs: Vec<f32> = (0..200_000).map(|_| f32::from_bits(next() as u32 & 0x7fff_ffff)).filter(|x| *x < 65_504.0).collect();
+        xs.extend((0..200_000).map(|_| (unit(&mut next) * 2.0 - 1.0) * 2f32.powi((next() % 40) as i32 - 30)));
+        // every midpoint between two neighbouring f16s, and a step either side of it
+        for h in 0u16..0x7bff {
+            let mid = ((from_half(h) as f64 + from_half(h + 1) as f64) / 2.0) as f32;
+            xs.extend([mid, mid.next_up(), mid.next_down()]);
+        }
+        for &x in &xs {
+            let h = half_of(x);
+            // the nearest f16 (in size: its neighbours' are no nearer), the even one on a tie
+            let (size, got) = ((x as f64).abs(), from_half(h & 0x7fff) as f64);
+            for other in [from_half((h & 0x7fff).saturating_sub(1)) as f64, from_half((h & 0x7fff) + 1) as f64] {
+                assert!((size - got).abs() < (size - other).abs() || ((size - got).abs() == (size - other).abs() && h & 1 == 0), "{x} as {got}");
+            }
+            assert_eq!(h & 0x8000 != 0, x.is_sign_negative(), "{x}");
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("f16c") {
+                // SAFETY: the machine has F16C (checked).
+                let machine = unsafe { f16c(x) };
+                assert_eq!(h, machine, "{x}");
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "f16c")]
+        unsafe fn f16c(x: f32) -> u16 {
+            use std::arch::x86_64::*;
+            _mm_extract_epi16::<0>(_mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set1_ps(x))) as u16
         }
     }
 }

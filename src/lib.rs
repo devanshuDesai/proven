@@ -77,6 +77,9 @@ pub struct Segment<'a> {
     /// keeps its place), and a query far from the data can rank them nearest: a search does not
     /// spend its lists on them, unless rows added since are filed there.
     pub(crate) empty: Vec<u32>,
+    /// The basis rounded to f16, made by the first search that may use it (`scan::HalfBasis`):
+    /// held here, never stored.
+    pub(crate) half: std::sync::OnceLock<Option<scan::HalfBasis>>,
 }
 
 /// A sign bit for each of a row's leading coordinates and four 16-bit numbers, sixteen rows to a
@@ -332,7 +335,7 @@ impl<'a> Segment<'a> {
             return Err(bad("arrays do not fit the header"));
         }
         let empty = (0..lists).filter(|&i| off[i] == off[i + 1] && copies.off[i] == copies.off[i + 1]).map(|i| i as u32).collect();
-        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty })
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new() })
     }
 
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`

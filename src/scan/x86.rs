@@ -765,6 +765,90 @@ unsafe fn rotate_avx2(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
     }
 }
 
+/// `rotate_avx512` on the basis's f16 copy (`super::HalfBasis`): each sixteen entries of a row
+/// widened to f32 (exactly) as they are loaded, then the same sums in the same order, so each
+/// coordinate is bit for bit `super::rotate_half_plain`'s. Half the bytes of the f32 basis.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn rotate_half_avx512(basis: &[u16], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    let mut rest = [0f32; 16];
+    for block in basis.chunks_exact(4 * d) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [_mm512_setzero_ps(); 4];
+        let mut j = 0;
+        // SAFETY: every load is of 16 floats or 16 halves starting at most d - 16 in `a` or a
+        // d-long row of the block.
+        while j + 16 <= d {
+            let av = _mm512_loadu_ps(q.add(j));
+            for (r, s) in s.iter_mut().enumerate() {
+                *s = fma16(*s, _mm512_cvtph_ps(_mm256_loadu_si256(p.add(r * d + j).cast())), av);
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm512_storeu_ps(lanes.as_mut_ptr(), *s);
+            let tail = &mut rest[..d - j];
+            tail.iter_mut().zip(&block[r * d + j..(r + 1) * d]).for_each(|(x, &h)| *x = super::from_half(h));
+            out.push(super::finish_dot(&lanes, tail, &a[j..]) as f64);
+        }
+    }
+}
+
+/// `rotate_half_avx512` with a row's sixteen running sums in two 256-bit registers.
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn rotate_half_avx2(basis: &[u16], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    let mut rest = [0f32; 16];
+    for block in basis.chunks_exact(4 * d) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [[_mm256_setzero_ps(); 2]; 4];
+        let mut j = 0;
+        // SAFETY: every load is of 8 floats or 8 halves starting at most d - 8 in `a` or a d-long
+        // row of the block.
+        while j + 16 <= d {
+            let av = [_mm256_loadu_ps(q.add(j)), _mm256_loadu_ps(q.add(j + 8))];
+            for (r, s) in s.iter_mut().enumerate() {
+                for h in 0..2 {
+                    s[h] = fma8(s[h], _mm256_cvtph_ps(_mm_loadu_si128(p.add(r * d + j + 8 * h).cast())), av[h]);
+                }
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), s[0]);
+            _mm256_storeu_ps(lanes.as_mut_ptr().add(8), s[1]);
+            let tail = &mut rest[..d - j];
+            tail.iter_mut().zip(&block[r * d + j..(r + 1) * d]).for_each(|(x, &h)| *x = super::from_half(h));
+            out.push(super::finish_dot(&lanes, tail, &a[j..]) as f64);
+        }
+    }
+}
+
+/// Whether `rotate_half` has a kernel for `isa` on this machine (AVX2 also needs F16C).
+pub(super) fn has_rotate_half(isa: Isa) -> bool {
+    isa == Isa::Vnni || (isa == Isa::Avx2 && is_x86_feature_detected!("f16c"))
+}
+
+/// `super::rotate_half_plain` on the kernel `isa` picks, if it has one; `None` otherwise.
+pub(super) fn rotate_half(isa: Isa, basis: &[u16], a: &[f32]) -> Option<Vec<f64>> {
+    assert!(isa <= self::isa());
+    if !has_rotate_half(isa) || a.is_empty() || basis.len() % (4 * a.len()) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(basis.len() / a.len());
+    // SAFETY: the machine has what the kernel is compiled for (asserted; `Vnni` implies AVX-512F,
+    // and F16C was checked for `Avx2`).
+    unsafe {
+        match isa {
+            Isa::Vnni => rotate_half_avx512(basis, a, &mut out),
+            _ => rotate_half_avx2(basis, a, &mut out),
+        }
+    }
+    Some(out)
+}
+
 /// `rotate` on the kernel `isa` picks, if it has one; `None` otherwise.
 pub(super) fn rotate(isa: Isa, basis: &[f32], a: &[f32]) -> Option<Vec<f64>> {
     assert!(isa <= self::isa());
