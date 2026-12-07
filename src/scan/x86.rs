@@ -466,39 +466,53 @@ pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32,
     true
 }
 
-/// `super::Lead`'s bound for every centre into `ub` (padded to sixteen, as `half` and `rest` are),
-/// and the centre whose bound is highest (the first of equals).
+/// `super::Lead`'s bound for every centre into each row's `ub` (padded to sixteen, as `half` and
+/// `rest` are), and for each row the centre whose bound is highest (the first of equals). A row is
+/// (w, scale, sw). The centres go by in chunks of 32 blocks (36 KB), each read for every row before
+/// the next, so many rows read them from memory once; each row's bounds are computed alike
+/// whatever the other rows.
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
-unsafe fn lead_bounds_vnni(blocks: &[u8], half: &[f32], rest: &[f32], w: &[i8], scale: f32, sw: f32, ub: &mut [f32]) -> usize {
+unsafe fn lead_bounds_vnni(blocks: &[u8], half: &[f32], rest: &[f32], rows: &[(&[i8], f32, f32)], ubs: &mut [Vec<f32>]) -> Vec<usize> {
     const G: usize = super::LEAD / 4;
+    const CHUNK: usize = 32;
     let n = half.len();
-    assert!(n > 0 && n % 16 == 0 && rest.len() == n && ub.len() == n && blocks.len() == n * super::LEAD && w.len() > super::LEAD);
-    // four of w's bytes in every lane, for each four coordinates; and 128 sum(w), which moving the
-    // codes up by 128 adds to every sum
-    let ws: [__m512i; G] = std::array::from_fn(|g| _mm512_set1_epi32(i32::from_le_bytes(std::array::from_fn(|j| w[4 * g + j] as u8))));
-    let bias = _mm512_set1_epi32(128 * w[..super::LEAD].iter().map(|&x| x as i32).sum::<i32>());
-    let (scales, sws) = (_mm512_set1_ps(scale), _mm512_set1_ps(sw));
-    let (mut best, mut at) = (_mm512_set1_ps(f32::NEG_INFINITY), _mm512_setzero_si512());
-    for b in 0..n / 16 {
-        // SAFETY: block b's 16 LEAD bytes and centres 16 b..16 b + 16 of `half`, `rest` and `ub` exist (asserted).
-        let p = blocks.as_ptr().add(b * 16 * super::LEAD);
-        let (mut s0, mut s1) = (_mm512_setzero_si512(), _mm512_setzero_si512());
-        for g in (0..G).step_by(2) {
-            s0 = _mm512_dpbusd_epi32(s0, _mm512_loadu_si512(p.add(64 * g).cast()), ws[g]);
-            s1 = _mm512_dpbusd_epi32(s1, _mm512_loadu_si512(p.add(64 * g + 64).cast()), ws[g + 1]);
+    assert!(n > 0 && n % 16 == 0 && rest.len() == n && blocks.len() == n * super::LEAD && ubs.len() == rows.len());
+    assert!(ubs.iter().all(|ub| ub.len() == n) && rows.iter().all(|r| r.0.len() > super::LEAD));
+    let mut state = vec![(_mm512_set1_ps(f32::NEG_INFINITY), _mm512_setzero_si512()); rows.len()];
+    for c0 in (0..n / 16).step_by(CHUNK) {
+        for ((&(w, scale, sw), ub), (best, at)) in rows.iter().zip(ubs.iter_mut()).zip(state.iter_mut()) {
+            // four of w's bytes in every lane, for each four coordinates; and 128 sum(w), which
+            // moving the codes up by 128 adds to every sum
+            let ws: [__m512i; G] = std::array::from_fn(|g| _mm512_set1_epi32(i32::from_le_bytes(std::array::from_fn(|j| w[4 * g + j] as u8))));
+            let bias = _mm512_set1_epi32(128 * w[..super::LEAD].iter().map(|&x| x as i32).sum::<i32>());
+            let (scales, sws) = (_mm512_set1_ps(scale), _mm512_set1_ps(sw));
+            for b in c0..(c0 + CHUNK).min(n / 16) {
+                // SAFETY: block b's 16 LEAD bytes and centres 16 b..16 b + 16 of `half`, `rest` and `ub` exist (asserted).
+                let p = blocks.as_ptr().add(b * 16 * super::LEAD);
+                let (mut s0, mut s1) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+                for g in (0..G).step_by(2) {
+                    s0 = _mm512_dpbusd_epi32(s0, _mm512_loadu_si512(p.add(64 * g).cast()), ws[g]);
+                    s1 = _mm512_dpbusd_epi32(s1, _mm512_loadu_si512(p.add(64 * g + 64).cast()), ws[g + 1]);
+                }
+                let dots = _mm512_sub_epi32(_mm512_add_epi32(s0, s1), bias);
+                let r = _mm512_sub_ps(_mm512_mul_ps(scales, _mm512_cvtepi32_ps(dots)), _mm512_loadu_ps(half.as_ptr().add(16 * b)));
+                let u = _mm512_fmadd_ps(sws, _mm512_loadu_ps(rest.as_ptr().add(16 * b)), r);
+                _mm512_storeu_ps(ub.as_mut_ptr().add(16 * b), u);
+                let up = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(u, *best);
+                *best = _mm512_mask_blend_ps(up, *best, u);
+                *at = _mm512_mask_blend_epi32(up, *at, _mm512_set1_epi32(b as i32));
+            }
         }
-        let dots = _mm512_sub_epi32(_mm512_add_epi32(s0, s1), bias);
-        let r = _mm512_sub_ps(_mm512_mul_ps(scales, _mm512_cvtepi32_ps(dots)), _mm512_loadu_ps(half.as_ptr().add(16 * b)));
-        let u = _mm512_fmadd_ps(sws, _mm512_loadu_ps(rest.as_ptr().add(16 * b)), r);
-        _mm512_storeu_ps(ub.as_mut_ptr().add(16 * b), u);
-        let up = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(u, best);
-        best = _mm512_mask_blend_ps(up, best, u);
-        at = _mm512_mask_blend_epi32(up, at, _mm512_set1_epi32(b as i32));
     }
-    let (mut bv, mut bb) = ([0f32; 16], [0i32; 16]);
-    _mm512_storeu_ps(bv.as_mut_ptr(), best);
-    _mm512_storeu_si512(bb.as_mut_ptr().cast(), at);
-    (0..16).map(|i| (bv[i], 16 * bb[i] as usize + i)).fold((f32::NEG_INFINITY, 0), |m, (v, l)| if v > m.0 || (v == m.0 && l < m.1) { (v, l) } else { m }).1
+    state
+        .iter()
+        .map(|&(best, at)| {
+            let (mut bv, mut bb) = ([0f32; 16], [0i32; 16]);
+            _mm512_storeu_ps(bv.as_mut_ptr(), best);
+            _mm512_storeu_si512(bb.as_mut_ptr().cast(), at);
+            (0..16).map(|i| (bv[i], 16 * bb[i] as usize + i)).fold((f32::NEG_INFINITY, 0), |m, (v, l)| if v > m.0 || (v == m.0 && l < m.1) { (v, l) } else { m }).1
+        })
+        .collect()
 }
 
 /// Pushes (0, l) for each centre l below `lists` whose bound in `ub` is at least `bar`, in order.
@@ -519,10 +533,10 @@ unsafe fn lead_over_vnni(ub: &[f32], lists: usize, bar: f32, out: &mut Vec<(f32,
 }
 
 /// `lead_bounds_vnni`; only on a machine with the kernel (`isa` is `Vnni`).
-pub(super) fn lead_bounds(blocks: &[u8], half: &[f32], rest: &[f32], w: &[i8], scale: f32, sw: f32, ub: &mut [f32]) -> usize {
+pub(super) fn lead_bounds(blocks: &[u8], half: &[f32], rest: &[f32], rows: &[(&[i8], f32, f32)], ubs: &mut [Vec<f32>]) -> Vec<usize> {
     assert!(isa() == Isa::Vnni);
     // SAFETY: the machine has what the kernel is compiled for (asserted).
-    unsafe { lead_bounds_vnni(blocks, half, rest, w, scale, sw, ub) }
+    unsafe { lead_bounds_vnni(blocks, half, rest, rows, ubs) }
 }
 
 /// `lead_over_vnni`; only on a machine with the kernel (`isa` is `Vnni`).
@@ -827,8 +841,27 @@ pub(super) fn prefetch<const HINT: i32>(at: *const u8) {
 /// loop's, and are added up as it adds them.
 #[target_feature(enable = "avx2,avx512f")]
 unsafe fn rotate_avx512(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    for block in basis.chunks_exact(4 * a.len()) {
+        rotate_block_avx512(block, a, out);
+    }
+}
+
+/// `rotate_avx512` for several rows, each the same A, bit for bit: a block of four rows of the
+/// basis (12 KB at 768 dimensions) is read once from memory for all of them.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn rotate_many_avx512(basis: &[f32], rows: &[&[f32]], outs: &mut [Vec<f64>]) {
+    for block in basis.chunks_exact(4 * rows[0].len()) {
+        for (a, out) in rows.iter().zip(outs.iter_mut()) {
+            rotate_block_avx512(block, a, out);
+        }
+    }
+}
+
+/// One block of `rotate_avx512`: the four sums of four rows of the basis with `a`.
+#[inline(always)]
+unsafe fn rotate_block_avx512(block: &[f32], a: &[f32], out: &mut Vec<f64>) {
     let d = a.len();
-    for block in basis.chunks_exact(4 * d) {
+    {
         let (p, q) = (block.as_ptr(), a.as_ptr());
         let mut s = [_mm512_setzero_ps(); 4];
         let mut j = 0;
@@ -851,8 +884,26 @@ unsafe fn rotate_avx512(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
 /// `rotate_avx512` with a row's sixteen running sums in two 256-bit registers.
 #[target_feature(enable = "avx2")]
 unsafe fn rotate_avx2(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    for block in basis.chunks_exact(4 * a.len()) {
+        rotate_block_avx2(block, a, out);
+    }
+}
+
+/// `rotate_many_avx512` on `rotate_avx2`'s sums.
+#[target_feature(enable = "avx2")]
+unsafe fn rotate_many_avx2(basis: &[f32], rows: &[&[f32]], outs: &mut [Vec<f64>]) {
+    for block in basis.chunks_exact(4 * rows[0].len()) {
+        for (a, out) in rows.iter().zip(outs.iter_mut()) {
+            rotate_block_avx2(block, a, out);
+        }
+    }
+}
+
+/// One block of `rotate_avx2`.
+#[inline(always)]
+unsafe fn rotate_block_avx2(block: &[f32], a: &[f32], out: &mut Vec<f64>) {
     let d = a.len();
-    for block in basis.chunks_exact(4 * d) {
+    {
         let (p, q) = (block.as_ptr(), a.as_ptr());
         let mut s = [[_mm256_setzero_ps(); 2]; 4];
         let mut j = 0;
@@ -960,6 +1011,25 @@ pub(super) fn rotate_half(isa: Isa, basis: &[u16], a: &[f32]) -> Option<Vec<f64>
 }
 
 /// `rotate` on the kernel `isa` picks, if it has one; `None` otherwise.
+/// `rotate` for several rows of the same length, each the same A, bit for bit; `None` where
+/// `rotate` would give `None`.
+pub(super) fn rotate_many(isa: Isa, basis: &[f32], rows: &[&[f32]]) -> Option<Vec<Vec<f64>>> {
+    assert!(isa <= self::isa());
+    let d = rows.first()?.len();
+    if isa < Isa::Avx2 || d == 0 || basis.len() % (4 * d) != 0 || rows.iter().any(|a| a.len() != d) {
+        return None;
+    }
+    let mut outs: Vec<Vec<f64>> = rows.iter().map(|_| Vec::with_capacity(basis.len() / d)).collect();
+    // SAFETY: the machine has what the kernel is compiled for (asserted; `Vnni` implies AVX-512F).
+    unsafe {
+        match isa {
+            Isa::Vnni => rotate_many_avx512(basis, rows, &mut outs),
+            _ => rotate_many_avx2(basis, rows, &mut outs),
+        }
+    }
+    Some(outs)
+}
+
 pub(super) fn rotate(isa: Isa, basis: &[f32], a: &[f32]) -> Option<Vec<f64>> {
     assert!(isa <= self::isa());
     if isa < Isa::Avx2 || a.is_empty() || basis.len() % (4 * a.len()) != 0 {

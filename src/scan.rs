@@ -762,6 +762,16 @@ fn rotate(basis: &[f32], a: &[f32]) -> Vec<f64> {
     basis.chunks_exact(d).map(|row| dot_f32(row, a) as f64).collect()
 }
 
+/// `rotate` for each of several rows of the same length: the same A for each, bit for bit, the
+/// basis read once for all of them where a kernel does it.
+fn rotate_many(basis: &[f32], rows: &[&[f32]]) -> Vec<Vec<f64>> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = x86::rotate_many(x86::isa(), basis, rows) {
+        return out;
+    }
+    rows.iter().map(|a| rotate(basis, a)).collect()
+}
+
 /// How far `rotate` can leave the rotated query from the exact one, as a share of |a| (plus an
 /// absolute part for underflow). A term passes through at most d/16 additions in its running sum
 /// and 17 after it; a row of the basis is no longer than sqrt(1 + kappa), so a coordinate is off by
@@ -911,29 +921,47 @@ impl Lead {
     /// `Segment::nearest_list`, from the bounds.
     #[cfg(target_arch = "x86_64")]
     fn nearest(&self, seg: &Segment, w: &[i8], scale: f32) -> u32 {
+        self.nearest_many(seg, &[(w.to_vec(), scale)])[0]
+    }
+
+    /// `nearest` for each of several routes: the centres' leading coordinates read once for up to
+    /// sixteen of them at a time.
+    #[cfg(target_arch = "x86_64")]
+    fn nearest_many(&self, seg: &Segment, routes: &[(Vec<i8>, f32)]) -> Vec<u32> {
         thread_local! {
-            static BOUNDS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+            static BOUNDS: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let rest = w[LEAD..].iter().zip(&self.inverse).map(|(&x, &i)| (x as f64 * i).powi(2)).sum::<f64>().sqrt();
-        let sw = ((scale as f64 * rest * (1.0 + 1e-9)) as f32).next_up();
         BOUNDS.with(|b| {
-            let mut ub = b.borrow_mut();
-            ub.resize(self.half.len(), 0.0);
-            let top = x86::lead_bounds(&self.blocks, &self.half, &self.rest, w, scale, sw, &mut ub);
-            // The rank of the centre whose bound is highest: the centre ranked first ranks at least
-            // that, so its bound reaches it, give or take what f32 arithmetic moves a rank and a
-            // bound by (a few roundings each of terms no larger than `most` says: 1e-5 of them is
-            // more than a hundred times that).
-            let mut one = [(0f32, top)];
-            rank_some(&seg.cent, w, scale, &mut one);
-            let wn = w.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
-            let slack = 1e-5 * (scale as f64 * wn * self.most.0 + self.most.1 + sw as f64 * self.most.2) + 1e-30;
-            let bar = ((-one[0].0 as f64 - slack) as f32).next_down();
-            let mut order = Vec::new();
-            x86::lead_over(&ub, seg.lists(), bar, &mut order);
-            rank_some(&seg.cent, w, scale, &mut order);
-            // the highest rank, the last of equals (as `nearest_whole`): `order` is by list
-            order.iter().fold((f32::INFINITY, top), |m, &(r, l)| if r <= m.0 { (r, l) } else { m }).1 as u32
+            let mut ubs = b.borrow_mut();
+            let mut lists = Vec::with_capacity(routes.len());
+            for group in routes.chunks(16) {
+                if ubs.len() < group.len() {
+                    ubs.resize_with(group.len(), Vec::new);
+                }
+                ubs.iter_mut().for_each(|ub| ub.resize(self.half.len(), 0.0));
+                let rows: Vec<(&[i8], f32, f32)> = group.iter().map(|(w, scale)| {
+                    let rest = w[LEAD..].iter().zip(&self.inverse).map(|(&x, &i)| (x as f64 * i).powi(2)).sum::<f64>().sqrt();
+                    (&w[..], *scale, ((*scale as f64 * rest * (1.0 + 1e-9)) as f32).next_up())
+                }).collect();
+                let tops = x86::lead_bounds(&self.blocks, &self.half, &self.rest, &rows, &mut ubs[..group.len()]);
+                for ((&(w, scale, sw), ub), top) in rows.iter().zip(ubs.iter()).zip(tops) {
+                    // The rank of the centre whose bound is highest: the centre ranked first ranks at
+                    // least that, so its bound reaches it, give or take what f32 arithmetic moves a
+                    // rank and a bound by (a few roundings each of terms no larger than `most` says:
+                    // 1e-5 of them is more than a hundred times that).
+                    let mut one = [(0f32, top)];
+                    rank_some(&seg.cent, w, scale, &mut one);
+                    let wn = w.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+                    let slack = 1e-5 * (scale as f64 * wn * self.most.0 + self.most.1 + sw as f64 * self.most.2) + 1e-30;
+                    let bar = ((-one[0].0 as f64 - slack) as f32).next_down();
+                    let mut order = Vec::new();
+                    x86::lead_over(ub, seg.lists(), bar, &mut order);
+                    rank_some(&seg.cent, w, scale, &mut order);
+                    // the highest rank, the last of equals (as `nearest_whole`): `order` is by list
+                    lists.push(order.iter().fold((f32::INFINITY, top), |m, &(r, l)| if r <= m.0 { (r, l) } else { m }).1 as u32);
+                }
+            }
+            lists
         })
     }
 }
@@ -1499,6 +1527,35 @@ impl Segment<'_> {
     /// nearest. `None` for a row the bounds cannot cover (not finite, zero under cosine, or more
     /// than 1e12 from the mean).
     pub fn encode(&self, vector: &[f32]) -> Option<Encoded> {
+        let (norm2, a) = self.centred(vector)?;
+        // Rotated in f32, as a query is (the build's f64 would cost an insert twenty times this). What
+        // that rounding can move the rotated row by is added to each level's error and tail norm, so
+        // the stored numbers still bound the row from the right side.
+        let y = rotate(self.basis, &a);
+        // the nearest centre, ranked as a search ranks them
+        let (route, t) = self.route(&y);
+        let list = self.nearest_list(&route, t);
+        Some(self.encoded(&y, norm2, list))
+    }
+
+    /// `encode` for each of several rows, each encoded the same, bit for bit: the basis is read
+    /// once for all of them (where `encode` reads it whole for each row), and so are the centres'
+    /// leading coordinates (`Lead`). For a host adding many rows at once (a COPY, an INSERT ...
+    /// SELECT): on Cohere's 1M rows at 768 dimensions, a row of 32 at a time took a third of
+    /// the time of one row alone.
+    pub fn encode_many(&self, vectors: &[&[f32]]) -> Vec<Option<Encoded>> {
+        let centred: Vec<Option<(f64, Vec<f32>)>> = vectors.iter().map(|v| self.centred(v)).collect();
+        let rows: Vec<&[f32]> = centred.iter().flatten().map(|(_, a)| &a[..]).collect();
+        let ys = rotate_many(self.basis, &rows);
+        let routes: Vec<(Vec<i8>, f32)> = ys.iter().map(|y| self.route(y)).collect();
+        let lists = self.nearest_lists(&routes);
+        let mut done = ys.iter().zip(lists).zip(centred.iter().flatten()).map(|((y, list), &(norm2, _))| self.encoded(y, norm2, list));
+        centred.iter().map(|c| c.as_ref().and_then(|_| done.next())).collect()
+    }
+
+    /// A row less the mean (scaled to length 1 first under cosine), in f32, and its squared norm
+    /// (from f64); `None` for a row the bounds cannot cover (`encode`).
+    fn centred(&self, vector: &[f32]) -> Option<(f64, Vec<f32>)> {
         assert_eq!(vector.len(), self.d, "row dimension");
         let scale = match self.metric {
             Metric::L2 => 1.0,
@@ -1509,23 +1566,22 @@ impl Segment<'_> {
         if !(scale.is_finite() && norm2.is_finite() && norm2.sqrt() <= 1e12) {
             return None;
         }
-        // Rotated in f32, as a query is (the build's f64 would cost an insert twenty times this). What
-        // that rounding can move the rotated row by is added to each level's error and tail norm, so
-        // the stored numbers still bound the row from the right side.
-        let y = rotate(self.basis, &a.iter().map(|&v| v as f32).collect::<Vec<f32>>());
+        Some((norm2, a.iter().map(|&v| v as f32).collect()))
+    }
+
+    /// The rest of `encode`, from the rotated row: its codes and numbers, and its sketch about the
+    /// centre of the list it is filed under.
+    fn encoded(&self, y: &[f64], norm2: f64, list: u32) -> Encoded {
         let (relative, absolute) = rotation_error(self.d, y.len(), self.kappa);
         let moved = relative * norm2.sqrt() + absolute;
         let widths: Vec<usize> = self.levels.iter().map(|l| l.hi - l.lo).collect();
         let bits: Vec<usize> = self.levels.iter().map(|l| l.bits).collect();
         let (mut codes, mut numbers) = (vec![0i8; y.len()], vec![0f32; 3 * widths.len() + 1]);
-        crate::build::encode(&y, norm2, self.kappa, moved, self.step, &widths, &bits, &mut codes, &mut numbers);
+        crate::build::encode(y, norm2, self.kappa, moved, self.step, &widths, &bits, &mut codes, &mut numbers);
         for level in numbers[..3 * widths.len()].chunks_exact_mut(3) {
             (level[1], level[2]) = ((level[1] as f64 + moved) as f32, (level[2] as f64 + moved) as f32);
             (level[1], level[2]) = (level[1].next_up(), level[2].next_up());
         }
-        // the nearest centre, ranked as a search ranks them
-        let (route, t) = self.route(&y);
-        let list = self.nearest_list(&route, t);
         // its sketch, about its list's centre as the scan decodes it (from the f32 rotation: a sketch
         // only ever decides what a search that guesses reads first)
         let (mut sketch, mut sketch_numbers) = (Vec::new(), [0f32; 4]);
@@ -1533,9 +1589,9 @@ impl Segment<'_> {
             let l = list as usize;
             let centre: Vec<f32> = self.cent.codes[l * self.cd..][..self.cd].iter().zip(self.step).map(|(&c, &st)| c as f32 * st).collect();
             sketch = vec![0u8; s.dims / 8];
-            sketch_numbers = crate::build::sketch(&y, norm2, self.kappa, &centre, self.cent.meta[l][3], s.dims, &mut sketch);
+            sketch_numbers = crate::build::sketch(y, norm2, self.kappa, &centre, self.cent.meta[l][3], s.dims, &mut sketch);
         }
-        Some(Encoded { list, norm: ((norm2.sqrt() * (1.0 + 1e-12)) as f32).next_up(), codes, numbers, sketch, sketch_numbers })
+        Encoded { list, norm: ((norm2.sqrt() * (1.0 + 1e-12)) as f32).next_up(), codes, numbers, sketch, sketch_numbers }
     }
 
     /// A rotated row's leading coordinates as `rank` takes a query's: int8 weights and their scale.
@@ -1554,6 +1610,15 @@ impl Segment<'_> {
             return lead.nearest(self, w, scale);
         }
         self.nearest_whole(w, scale)
+    }
+
+    /// `nearest_list` for each of several routes.
+    fn nearest_lists(&self, routes: &[(Vec<i8>, f32)]) -> Vec<u32> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(lead) = self.lead.get_or_init(|| Lead::of(self)).as_ref() {
+            return lead.nearest_many(self, routes);
+        }
+        routes.iter().map(|(w, scale)| self.nearest_whole(w, *scale)).collect()
     }
 
     /// `nearest_list` from every centre ranked whole.
@@ -2845,6 +2910,53 @@ mod tests {
         }
         for (w, scale) in &routes {
             assert_eq!(seg.nearest_list(w, *scale), seg.nearest_whole(w, *scale), "scale {scale}, route {w:?}");
+        }
+    }
+
+    /// A segment of `n` clustered rows of `d` dimensions in `lists` lists (as words, to read it from),
+    /// and the rows.
+    fn clustered(n: usize, d: usize, lists: usize, metric: Metric, seed: u64) -> (Vec<u64>, Vec<f32>) {
+        let mut next = rng(seed);
+        let mut unit = move || (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+        let fall = |j: usize| 1.0 / (1.0 + j as f32 * 0.05);
+        let clusters = 300;
+        let centres: Vec<f32> = (0..clusters * d).map(|i| unit() * fall(i % d)).collect();
+        let rows: Vec<f32> = (0..n * d).map(|i| centres[(i / d * 7919) % clusters * d + i % d] + 0.3 * unit() * fall(i % d)).collect();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let bytes = crate::build(&rows, d, &ids, &crate::BuildOptions { lists, metric, ..Default::default() }).unwrap();
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        // SAFETY: the words hold at least bytes.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+        (words, rows)
+    }
+
+    /// Encoding rows many at a time encodes each as encoding it alone does, bit for bit (list,
+    /// codes, numbers, sketch): with and without `Lead` (1,100 lists and 300), at a dimension that is
+    /// a multiple of 16 and one that is not (160 and 100), under L2 and cosine, rows that
+    /// cannot be encoded among them, in batches of 1 to 40.
+    #[test]
+    fn encoding_rows_many_at_a_time_is_encoding_each_alone() {
+        for (d, lists, metric) in [(160, 1100, Metric::L2), (160, 1100, Metric::Cosine), (160, 300, Metric::L2), (100, 1100, Metric::L2)] {
+            let (words, rows) = clustered(24_000, d, lists, metric, 0x5851_f42d_4c95_7f2d);
+            // SAFETY: the words' bytes, 8-aligned.
+            let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+            let mut next = rng(0x14057b7ef767814f);
+            let mut vectors: Vec<Vec<f32>> = (0..300).map(|i| rows[(i * 104_729) % 24_000 * d..][..d].iter().map(|&x| x + ((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4).collect()).collect();
+            vectors[5] = vec![f32::NAN; d];
+            vectors[17] = vec![0.0; d];
+            vectors[18] = vec![1e30; d];
+            let mut at = 0;
+            for size in [1, 3, 16, 17, 40, 1, 32, 100, 90] {
+                let batch: Vec<&[f32]> = vectors[at..at + size].iter().map(|v| &v[..]).collect();
+                let many = seg.encode_many(&batch);
+                assert_eq!(many.len(), size);
+                for (v, m) in batch.iter().zip(&many) {
+                    assert_eq!(format!("{:?}", seg.encode(v)), format!("{m:?}"), "{d} dimensions, {lists} lists, {metric:?}, a batch of {size}");
+                }
+                at += size;
+            }
+            // (not finite: none; 1e30 in every coordinate: past 1e12 from the mean under L2, of length 1 under cosine)
+            assert!(seg.encode(&vectors[5]).is_none() && seg.encode(&vectors[18]).is_none() == (metric == Metric::L2));
         }
     }
 

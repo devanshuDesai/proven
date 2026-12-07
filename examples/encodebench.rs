@@ -1,4 +1,5 @@
-//! encodebench SEGMENT VECTORS [rows] [rounds]: the time `Segment::encode` takes to file one row.
+//! encodebench SEGMENT VECTORS [rows] [rounds] [batch]: the time `Segment::encode` takes to file one
+//! row (or `Segment::encode_many`, `batch` rows at a time, where `batch` is above 1).
 //!
 //! SEGMENT is a segment's bytes (a host's cache file of one, say); VECTORS little-endian f32 rows
 //! of its dimension, of which `rows` (20,000 by default) spread over the file are encoded once a
@@ -12,6 +13,7 @@ use std::time::Instant;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (rows, rounds) = (a.get(2).map_or(20_000, |s| s.parse().unwrap()), a.get(3).map_or(5, |s| s.parse().unwrap()));
+    let batch: usize = a.get(4).map_or(1, |s| s.parse().unwrap());
     let bytes = std::fs::read(&a[0]).unwrap();
     let mut words = vec![0u64; bytes.len().div_ceil(8)];
     // SAFETY: the words hold at least bytes.len() bytes.
@@ -34,9 +36,18 @@ fn main() {
     for round in 0..rounds {
         let t = Instant::now();
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for v in &vectors {
-            let e = seg.encode(v).unwrap();
-            hash = (hash ^ e.list as u64).wrapping_mul(0x0100_0000_01b3);
+        if batch <= 1 {
+            for v in &vectors {
+                let e = seg.encode(v).unwrap();
+                hash = (hash ^ e.list as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+        } else {
+            for group in vectors.chunks(batch) {
+                let refs: Vec<&[f32]> = group.iter().map(|v| &v[..]).collect();
+                for e in seg.encode_many(&refs) {
+                    hash = (hash ^ e.unwrap().list as u64).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
         }
         println!("round {round}: {:.1} us a row, lists hash {hash:016x}", t.elapsed().as_secs_f64() / rows as f64 * 1e6);
     }

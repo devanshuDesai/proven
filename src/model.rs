@@ -211,6 +211,11 @@ impl<'a> Model<'a> {
         self.seg.encode(vector)
     }
 
+    /// As `Segment::encode_many`.
+    pub fn encode_many(&self, vectors: &[&[f32]]) -> Vec<Option<Encoded>> {
+        self.seg.encode_many(vectors)
+    }
+
     /// Bytes of the segment `reencoder` makes.
     pub fn segment_len(&self) -> usize {
         let levels: Vec<usize> = self.seg.levels.iter().map(|l| l.hi - l.lo).collect();
