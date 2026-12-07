@@ -805,11 +805,17 @@ impl HalfBasis {
         // spacing is the subnormals', 2^-24); an entry that rounds up into the next power of two
         // was still rounded on its own spacing. A rounding within half a spacing h has a variance
         // of h^2 / 3; a zero is exact (the padding rows past d are all zeros).
-        let var = |x: f32| if x == 0.0 { 0.0 } else { 4f64.powi((((x.to_bits() >> 23) & 0xff) as i32 - 127).max(-14) - 11) / 3.0 };
-        let mut columns = vec![0f64; d];
-        basis.chunks_exact(d).for_each(|row| columns.iter_mut().zip(row).for_each(|(c, &x)| *c += var(x)));
+        // (h^2 = 2^(2e - 22), built from its bits: `powi` cost 200 ms a segment at 3,072 dimensions)
+        let var = |x: f32| if x == 0.0 { 0.0 } else { f64::from_bits(((2 * ((((x.to_bits() >> 23) & 0xff) as i64 - 127).max(-14) - 11) + 1023) as u64) << 52) / 3.0 };
+        let (mut bits, mut columns) = (Vec::with_capacity(basis.len()), vec![0f64; d]);
+        for row in basis.chunks_exact(d) {
+            for (c, &x) in columns.iter_mut().zip(row) {
+                *c += var(x);
+                bits.push(half_of(x));
+            }
+        }
         let column = columns.iter().fold(0f64, |m, &c| m.max(c)).sqrt();
-        Some(HalfBasis { bits: basis.iter().map(|&x| half_of(x)).collect(), sigma: var(most.max(f32::MIN_POSITIVE)).sqrt(), column })
+        Some(HalfBasis { bits, sigma: var(most.max(f32::MIN_POSITIVE)).sqrt(), column })
     }
 
     /// A from this copy (`rotate_half_plain`'s sums, on a kernel); `None` where there is none.
