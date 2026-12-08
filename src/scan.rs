@@ -1991,10 +1991,10 @@ impl Segment<'_> {
         // added since are not counted.)
         // Reading on is not enough where the kept rows lie far from the query: the centres then
         // rank their lists poorly (there, 0.57 of the true 10, and 0.98 only from half the lists).
-        // So under a sparse filter, where the nearest lists hold fewer than half the kept rows they
-        // would on average, the search reads every list instead: the kept rows one at a time, at
-        // most one row in eight, and a proof. (There, 1.2 ms for 0.57 of the true 10 became
-        // about 3 ms for all of them: the lists' ranking is done twice.)
+        // So under a sparse filter, where the nearest lists hold fewer of the kept rows than they
+        // would on average by more than chance explains (three standard deviations of the count,
+        // or half of it if that is more), the search reads every list instead: the kept rows one
+        // at a time, at most one row in eight, and a proof. (The lists' ranking is then done twice.)
         if let Some(bits) = include.filter(|_| !every && radius.is_none() && probes < lists) {
             let ones = |lo: usize, hi: usize| -> usize {
                 if lo >= hi {
@@ -2011,7 +2011,7 @@ impl Segment<'_> {
             let held = |list: usize| ones(self.off[list] as usize, self.off[list + 1] as usize);
             let want = (read * ones(0, self.n) as f64).ceil() as usize;
             let have: usize = order.iter().map(|o| held(o.1)).sum();
-            if sparse && have * 2 < want {
+            if sparse && (have as f64) < (want as f64 / 2.0).max(want as f64 - 3.0 * (want as f64).sqrt()) {
                 return self.scan(query, k, 0, tol, include, asked, radius, also, scratch);
             }
             if have < want {

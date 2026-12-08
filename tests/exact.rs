@@ -328,7 +328,8 @@ fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
 /// lists that hold a row it keeps, and a search of some lists reads the nearest of all lists,
 /// whether they hold such rows or not, as an unfiltered search does: as many as it was asked for,
 /// or more, nearest first, until they hold as many kept rows as that many lists do on average; and
-/// every list where the lists asked for hold fewer than half that many. Either way every bound
+/// every list where the lists asked for hold fewer than that by more than chance explains (three
+/// standard deviations of the count, or half of it if that is more). Either way every bound
 /// holds, only rows the filter keeps come back, a search of every list scores to the true top k of
 /// the rows kept, and a proving search of some lists to the top k of the rows kept in the lists
 /// that an unfiltered search of that many lists reads. Filters that keep
@@ -414,7 +415,7 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
                     // that many lists do on average.
                     let want = (probes as f64 / (lists - empty) as f64 * held(&(0..lists).collect()) as f64).ceil() as usize;
                     let have = held(&asked);
-                    if have * 2 < want {
+                    if (have as f64) < (want as f64 / 2.0).max(want as f64 - 3.0 * (want as f64).sqrt()) {
                         read_all += 1;
                         for tail in [1.0, 0.5] {
                             let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
