@@ -235,16 +235,38 @@ fn assign(x: &[f32], cent: &[f32], cd: usize, out: &mut [u32]) {
     for (xb, ob) in x.chunks(at_once * cd).zip(out.chunks_mut(at_once)) {
         let s = &mut scores[..ob.len() * lists];
         times_transposed_f32(xb, cent, cd, s);
-        ob.par_iter_mut().zip(s.par_chunks_exact(lists)).for_each(|(o, row)| {
-            let mut best = (f32::INFINITY, 0);
-            for (i, (&dot, &n)) in row.iter().zip(&norms).enumerate() {
-                if n - 2.0 * dot < best.0 {
-                    best = (n - 2.0 * dot, i as u32);
-                }
-            }
-            *o = best.1;
-        });
+        ob.par_iter_mut().zip(s.par_chunks_exact(lists)).for_each(|(o, row)| *o = nearest(row, &norms));
     }
+}
+
+/// The first `i` with the smallest `norms[i] - 2 dots[i]` (0 if none is below infinity): what a
+/// scan in order that keeps a strictly smaller value finds. Each of `LANES` lanes keeps its own
+/// first smallest, so that the loop runs on vector registers; the lanes then give the smallest
+/// value, ties to the lowest place, and the rows past the last full chunk are scanned after.
+fn nearest(dots: &[f32], norms: &[f32]) -> u32 {
+    const LANES: usize = 16;
+    let (mut val, mut at) = ([f32::INFINITY; LANES], [0u32; LANES]);
+    let full = dots.len() / LANES * LANES;
+    for (c, (dc, nc)) in dots[..full].chunks_exact(LANES).zip(norms[..full].chunks_exact(LANES)).enumerate() {
+        for k in 0..LANES {
+            let v = nc[k] - 2.0 * dc[k];
+            let less = v < val[k];
+            val[k] = if less { v } else { val[k] };
+            at[k] = if less { (c * LANES + k) as u32 } else { at[k] };
+        }
+    }
+    let mut best = (f32::INFINITY, 0u32);
+    for k in 0..LANES {
+        if val[k] < best.0 || (val[k] == best.0 && at[k] < best.1) {
+            best = (val[k], at[k]);
+        }
+    }
+    for (i, (&dot, &n)) in dots.iter().zip(norms).enumerate().skip(full) {
+        if n - 2.0 * dot < best.0 {
+            best = (n - 2.0 * dot, i as u32);
+        }
+    }
+    best.1
 }
 
 /// Lloyd's k-means on a strided sample of `x` (n x cd); returns the centroids (lists x cd), of no
@@ -740,16 +762,16 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     matmul(gram.as_mut(), Accum::Replace, b, b.transpose(), 1.0, Par::rayon(0));
     let kappa = (0..real).flat_map(|i| (0..real).map(move |j| (i, j))).map(|(i, j)| (gram[(i, j)] - (i == j) as u8 as f64).powi(2)).sum::<f64>().sqrt();
 
-    // Pass 1: rotate every row, keep the leading coordinates, partition on them.
-    let mut rot = vec![0f64; BLOCK * dp];
+    // Pass 1: rotate every row onto the leading coordinates (the basis's first cd rows), partition on them.
+    let mut rot = vec![0f64; BLOCK * cd];
     let mut lead = vec![0i8; n * cd];
     for s in (0..n).step_by(BLOCK) {
         check(cancel)?;
         let rows = s..(s + BLOCK).min(n);
         block(input, rows.clone(), o.metric, Some(&mean), &mut v, &mut buf)?;
-        let y = &mut rot[..rows.len() * dp];
-        times_transposed_f64(&buf, &basis64, d, y);
-        for (r, row) in rows.zip(y.chunks_exact(dp)) {
+        let y = &mut rot[..rows.len() * cd];
+        times_transposed_f64(&buf, &basis64[..cd * d], d, y);
+        for (r, row) in rows.zip(y.chunks_exact(cd)) {
             lead[r * cd..][..cd].iter_mut().zip(row).zip(&step).for_each(|((o, &v), &s)| *o = (v / s as f64).round().clamp(-127.0, 127.0) as i8);
         }
     }
@@ -1066,5 +1088,47 @@ mod four_bit_tail_tests {
         // two levels, or a block under 64: all int8
         assert_eq!(four_bit_tail(&[128, 128]), (vec![128, 128], vec![8, 8]));
         assert_eq!(four_bit_tail(&[16, 16, 16]), (vec![16, 16, 16], vec![8, 8, 8]));
+    }
+}
+
+#[cfg(test)]
+mod nearest_tests {
+    use super::nearest;
+
+    /// The scan `nearest` stands for: in order, keeping a strictly smaller value.
+    fn in_order(dots: &[f32], norms: &[f32]) -> u32 {
+        let mut best = (f32::INFINITY, 0);
+        for (i, (&dot, &n)) in dots.iter().zip(norms).enumerate() {
+            if n - 2.0 * dot < best.0 {
+                best = (n - 2.0 * dot, i as u32);
+            }
+        }
+        best.1
+    }
+
+    #[test]
+    fn finds_what_a_scan_in_order_finds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [0usize, 1, 5, 15, 16, 17, 31, 32, 33, 100, 1000, 3001] {
+            for case in 0..40 {
+                // few distinct values, so that ties are common; some infinities, NaNs and signed zeros
+                let pick = |r: u64| match r % 23 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => -0.0,
+                    3 => 0.0,
+                    v => (v % 7) as f32 - 3.0,
+                };
+                let dots: Vec<f32> = (0..len).map(|_| pick(next())).collect();
+                let norms: Vec<f32> = (0..len).map(|_| if case % 5 == 0 { f32::INFINITY } else { pick(next()) }).collect();
+                assert_eq!(nearest(&dots, &norms), in_order(&dots, &norms), "len {len} case {case}");
+            }
+        }
     }
 }
