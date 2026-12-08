@@ -1984,17 +1984,20 @@ impl Segment<'_> {
         // elsewhere. The nearest kept rows then lie past the `probes` nearest lists, and a search
         // of those finds few of them (Cohere 1M in 100 topics, queries of other topics, a filter
         // that keeps one far topic: 0.34 of the true 10 with `probes` set for 0.9). So the search
-        // reads on, nearest list first, until the lists it reads hold as many kept rows as
-        // `probes` lists do on average: as many as a filter that kept rows at random would leave
-        // them. Where they hold that many already (a filter of the query's own topic, or of rows
-        // at random), it reads the `probes` lists it did before. (The rows' second copies and rows
-        // added since are not counted.)
+        // reads on, nearest list first, until the lists it reads hold as many kept rows as a
+        // filter that kept rows at random would leave in the `probes` nearest: their rows times
+        // the share of all rows kept (by their own sizes, not the average list's, so that a query
+        // whose nearest lists are small is not taken for one far from its filter). Where they hold
+        // that many already (a filter of the query's own topic, or of rows at random), it reads
+        // the `probes` lists it did before. (The rows' second copies and rows added since are not
+        // counted.)
         // Reading on is not enough where the kept rows lie far from the query: the centres then
         // rank their lists poorly (there, 0.57 of the true 10, and 0.98 only from half the lists).
-        // So under a sparse filter, where the nearest lists hold fewer of the kept rows than they
-        // would on average by more than chance explains (three standard deviations of the count,
-        // or half of it if that is more), the search reads every list instead: the kept rows one
-        // at a time, at most one row in eight, and a proof. (The lists' ranking is then done twice.)
+        // So under a sparse filter, where the nearest lists hold fewer of the kept rows than that
+        // by more than chance explains (three standard deviations of the count), the search reads
+        // every list instead: the kept rows one at a time, at most one row in eight, and a proof.
+        // (The lists' ranking is then done twice.) A filter that keeps rows at random does so in
+        // about one search in 700.
         if let Some(bits) = include.filter(|_| !every && radius.is_none() && probes < lists) {
             let ones = |lo: usize, hi: usize| -> usize {
                 if lo >= hi {
@@ -2009,21 +2012,41 @@ impl Segment<'_> {
                 (first..=last).map(|w| (bits[w] & mask(w)).count_ones() as usize).sum()
             };
             let held = |list: usize| ones(self.off[list] as usize, self.off[list + 1] as usize);
-            let want = (read * ones(0, self.n) as f64).ceil() as usize;
+            let in_lists: usize = order.iter().map(|o| (self.off[o.1 + 1] - self.off[o.1]) as usize).sum();
+            let want = (in_lists as f64 * ones(0, self.n) as f64 / self.n.max(1) as f64).ceil() as usize;
             let have: usize = order.iter().map(|o| held(o.1)).sum();
-            if sparse && (have as f64) < (want as f64 / 2.0).max(want as f64 - 3.0 * (want as f64).sqrt()) {
-                return self.scan(query, k, 0, tol, include, asked, radius, also, scratch);
+            if sparse && (have as f64) < want as f64 - 3.0 * (want as f64).sqrt() {
+                // (with no read-ahead: a search of every list under a sparse filter reads a row
+                // or two of a list, as the kernel asks for them itself)
+                let advise = scratch.advise.take();
+                let hits = self.scan(query, k, 0, tol, include, asked, radius, also, scratch);
+                scratch.advise = advise;
+                return hits;
             }
             if have < want {
-                // The kept rows' lists, nearest first, and the reach of the one that brings them to `want`.
-                let mut holding: Vec<(f32, usize)> = (0..lists).filter(|&l| reach[l] > f32::NEG_INFINITY).filter_map(|l| Some((reach[l], held(l))).filter(|h| h.1 > 0)).collect();
-                holding.sort_unstable_by_key(|h| std::cmp::Reverse(key(h.0)));
-                let mut sum = 0;
-                let edge = holding.iter().find(|h| {
-                    sum += h.1;
-                    sum >= want
-                });
-                let edge = edge.map_or(f32::NEG_INFINITY, |h| h.0);
+                // The lists past those asked for, nearest first, in batches that double (a
+                // selection, not a sort of every list), to the one that brings the kept rows to
+                // `want`; every list read is at least as near.
+                let mut asked_for = vec![false; lists];
+                order.iter().for_each(|o| asked_for[o.1] = true);
+                let mut rest: Vec<(f32, usize)> = (0..lists).filter(|&l| reach[l] > f32::NEG_INFINITY && !asked_for[l]).map(|l| (reach[l], l)).collect();
+                let (mut sum, mut edge) = (have, f32::NEG_INFINITY);
+                let (mut start, mut batch) = (0, probes.max(16));
+                while start < rest.len() {
+                    let end = (start + batch).min(rest.len());
+                    if end < rest.len() {
+                        rest[start..].select_nth_unstable_by_key(end - start - 1, |h| std::cmp::Reverse(key(h.0)));
+                    }
+                    rest[start..end].sort_unstable_by_key(|h| std::cmp::Reverse(key(h.0)));
+                    if let Some(h) = rest[start..end].iter().find(|h| {
+                        sum += held(h.1);
+                        sum >= want
+                    }) {
+                        edge = h.0;
+                        break;
+                    }
+                    (start, batch) = (end, batch.saturating_mul(2));
+                }
                 order.clear();
                 order.extend(reach.iter().enumerate().filter(|&(_, &x)| x >= edge && x > f32::NEG_INFINITY).map(|(list, &x)| (-x, list)));
                 probes = order.len();

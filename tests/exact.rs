@@ -360,6 +360,7 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
     ];
     let mut scratch = Scratch::default();
     let (mut read_on, mut read_all) = (0, 0); // (searches that read past the lists asked for, and every list)
+    let (mut random, mut random_all) = (0, 0); // (searches under a filter that keeps rows at random; of those, of every list)
     for (name, keeps) in &filters {
         let mut bits = vec![0u64; built.div_ceil(64)];
         seg.ids().iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
@@ -407,16 +408,19 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
                 };
                 // The built rows the filter keeps in a set of lists; the lists with no rows to read.
                 let held = |read: &std::collections::HashSet<usize>| (0..built).filter(|&id| keeps(id as u64) && read.contains(&list_of[id])).count();
-                let empty = (0..lists).filter(|&l| off[l] == off[l + 1] && (also.is_empty() || !(built..n).any(|id| list_of[id] == l))).count();
                 for probes in [1, 2, lists / 4] {
                     let asked = lists_read(probes, &mut scratch);
                     assert!(!asked.is_empty() && asked.len() <= probes, "{probes} lists read as {} ({what}, query {i})", asked.len());
                     // As many as were asked for, or the fewest nearest that hold as many kept rows as
-                    // that many lists do on average.
-                    let want = (probes as f64 / (lists - empty) as f64 * held(&(0..lists).collect()) as f64).ceil() as usize;
+                    // a filter that kept rows at random would leave in them: their rows times the
+                    // share kept.
+                    let in_asked = (0..built).filter(|&id| asked.contains(&list_of[id])).count();
+                    let want = (in_asked as f64 * held(&(0..lists).collect()) as f64 / built as f64).ceil() as usize;
                     let have = held(&asked);
-                    if (have as f64) < (want as f64 / 2.0).max(want as f64 - 3.0 * (want as f64).sqrt()) {
+                    random += (*name == "one row in 100" || *name == "one row in 1,000") as usize;
+                    if (have as f64) < want as f64 - 3.0 * (want as f64).sqrt() {
                         read_all += 1;
+                        random_all += (*name == "one row in 100" || *name == "one row in 1,000") as usize;
                         for tail in [1.0, 0.5] {
                             let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
                             check(&hits, &|_| true, true, &format!("{what}, query {i}, {probes} lists read as every list, share {tail}"));
@@ -443,6 +447,9 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
         }
     }
     assert!(read_on > 0 && read_all > 0, "searches that read past the lists asked for: {read_on}; every list: {read_all}");
+    // A filter that keeps rows at random seldom looks far from the query (three standard deviations
+    // short: about one search in 700).
+    assert!(random_all * 50 <= random, "of {random} searches under filters that keep rows at random, {random_all} read every list");
 }
 
 #[test]
