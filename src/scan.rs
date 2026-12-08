@@ -1705,6 +1705,7 @@ impl Segment<'_> {
     /// `radius`, everything within it (the bar is fixed from the start).
     #[allow(clippy::too_many_arguments)]
     fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        let asked = tail;
         let Tail { share: tail, hedge, half_basis } = tail;
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
         let bmax = also.iter().fold(self.bmax, |m, (extra, _)| m.max(extra.bmax));
@@ -1988,6 +1989,12 @@ impl Segment<'_> {
         // them. Where they hold that many already (a filter of the query's own topic, or of rows
         // at random), it reads the `probes` lists it did before. (The rows' second copies and rows
         // added since are not counted.)
+        // Reading on is not enough where the kept rows lie far from the query: the centres then
+        // rank their lists poorly (there, 0.57 of the true 10, and 0.98 only from half the lists).
+        // So under a sparse filter, where the nearest lists hold fewer than half the kept rows they
+        // would on average, the search reads every list instead: the kept rows one at a time, at
+        // most one row in eight, and a proof. (There, 1.2 ms for 0.57 of the true 10 became
+        // about 3 ms for all of them: the lists' ranking is done twice.)
         if let Some(bits) = include.filter(|_| !every && radius.is_none() && probes < lists) {
             let ones = |lo: usize, hi: usize| -> usize {
                 if lo >= hi {
@@ -2004,6 +2011,9 @@ impl Segment<'_> {
             let held = |list: usize| ones(self.off[list] as usize, self.off[list + 1] as usize);
             let want = (read * ones(0, self.n) as f64).ceil() as usize;
             let have: usize = order.iter().map(|o| held(o.1)).sum();
+            if sparse && have * 2 < want {
+                return self.scan(query, k, 0, tol, include, asked, radius, also, scratch);
+            }
             if have < want {
                 // The kept rows' lists, nearest first, and the reach of the one that brings them to `want`.
                 let mut holding: Vec<(f32, usize)> = (0..lists).filter(|&l| reach[l] > f32::NEG_INFINITY).filter_map(|l| Some((reach[l], held(l))).filter(|h| h.1 > 0)).collect();
