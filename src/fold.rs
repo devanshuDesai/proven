@@ -68,6 +68,10 @@ impl Fold<'_> {
     pub fn rows(&self) -> usize {
         self.rows.len()
     }
+    /// As `Segment::off`, for the segment planned: its rows of list i at places off[i]..off[i + 1].
+    pub fn off(&self) -> &[u64] {
+        &self.off
+    }
     pub fn source(&self, i: usize) -> Source {
         match self.rows[i] {
             (0, r) => Source::Built(r as usize),

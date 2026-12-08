@@ -525,6 +525,13 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
         let mut got: Vec<u64> = folded.ids().to_vec();
         got.sort();
         assert_eq!(got, live, "the folded segment holds exactly the rows kept");
+        assert_eq!(fold.off(), folded.off(), "the planned lists are the written segment's");
+        assert_eq!(seg.off().len(), folded.off().len(), "the same lists");
+        for l in 0..seg.lists() {
+            let added = |e: &proven::Extra, b: &[u64]| (0..e.rows()).filter(|&p| b[p / 64] >> (p % 64) & 1 == 1 && seg.encode(&rows[row_of(e.ids()[p]) * d..][..d]).unwrap().list == l as u32).count() as u64;
+            let kept = (seg.off()[l]..seg.off()[l + 1]).filter(|&r| !gone(seg.ids()[r as usize])).count() as u64;
+            assert_eq!(folded.off()[l + 1] - folded.off()[l], kept + added(&first, &b1) + added(&second, &b2), "list {l}'s rows");
+        }
         for i in 0..folded.rows() {
             let id = match fold.source(i) {
                 proven::Source::Built(r) => seg.ids()[r],

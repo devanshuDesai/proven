@@ -431,6 +431,11 @@ impl<'a> Segment<'a> {
     pub fn ids(&self) -> &'a [u64] {
         self.ids
     }
+    /// Where each list's rows are in the row order: those of list i at places off[i]..off[i + 1].
+    /// A host can read the lists' lengths from it (as a measure of how many rows a search reads).
+    pub fn off(&self) -> &[u64] {
+        self.off
+    }
     /// Rows in the longest list: what a `Scratch` is sized for.
     pub fn longest_list(&self) -> usize {
         self.off.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0)
