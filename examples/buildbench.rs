@@ -2,7 +2,8 @@
 //! prints an FNV-1a hash of the segment's bytes, so that two commits can be checked to build the
 //! same bytes.
 //!
-//! Usage: buildbench FILE DIMS N [OUT]   (OUT: also write the segment there)
+//! Usage: buildbench FILE DIMS N [OUT]   (OUT: also write the segment there; WINDOW=bytes sets
+//! `BuildOptions::window`)
 
 use proven::{build, BuildOptions, Metric};
 use std::io::Read;
@@ -18,6 +19,7 @@ fn main() {
     let ids: Vec<u64> = (0..n as u64).collect();
     let mut o = BuildOptions::default();
     o.metric = Metric::Cosine;
+    o.window = std::env::var("WINDOW").map_or(0, |w| w.parse().unwrap());
     let t = Instant::now();
     let seg = build(&v, d, &ids, &o).unwrap();
     let s = t.elapsed().as_secs_f64();

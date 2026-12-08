@@ -76,11 +76,20 @@ pub struct BuildOptions {
     /// arithmetic and the answers are the same. On by default; a fold, and a segment made again
     /// from its model, always keep records where there are sketches.
     pub records: bool,
+    /// The most bytes of the segment one pass of the encoding writes into (0: no limit). The
+    /// encoding writes each row at its place, in list order, so one pass over the rows in the
+    /// order given writes all over the segment; where `make` gives a file mapped into memory and
+    /// the system cannot keep all of it in memory, its pages are then written out and read back
+    /// many times (Cohere 1M in 512 MiB: 9 GB written for a 608 MB segment). With a window, the
+    /// encoding passes over the rows as many times as windows are needed, each pass encoding the
+    /// rows whose places fall in its window: each page is then written in one pass, and the rows
+    /// are read as many times. The bytes are the same.
+    pub window: usize,
 }
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0 }
     }
 }
 
@@ -214,10 +223,20 @@ pub(crate) fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usi
 }
 
 /// `x` (rows x d, row-major) times the transpose of `b` (k x d, row-major), into `out` (rows x k).
+/// A row's results do not depend on the rows beside it: faer sums one row (a product of a matrix
+/// and a vector) in another order than it sums each row of several, so one row is multiplied as
+/// two, itself twice, and the first result kept. (A row is then encoded the same in any block: a
+/// build in windows, a cache made again from the table, a last block of one row.)
 macro_rules! times_transposed {
     ($name:ident, $t:ty) => {
         pub(crate) fn $name(x: &[$t], b: &[$t], d: usize, out: &mut [$t]) {
             let (rows, k) = (x.len() / d, b.len() / d);
+            if rows == 1 {
+                let (two, mut both) = ([x, x].concat(), vec![0 as $t; 2 * k]);
+                $name(&two, b, d, &mut both);
+                out[..k].copy_from_slice(&both[..k]);
+                return;
+            }
             matmul(MatMut::from_row_major_slice_mut(out, rows, k), Accum::Replace, MatRef::from_row_major_slice(x, rows, d), MatRef::from_row_major_slice(b, k, d).transpose(), 1.0, Par::rayon(0));
         }
     };
@@ -846,7 +865,16 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     // Pass 2: rotate again and encode each row straight into its place in list order.
     let mut coder = Coder::new(words, o.metric, kappa, &mean, basis64, &step, levels, bits, decoded, &cent_meta, &off, &sk_off, sk, cancel);
     let at = |r: usize| Placed { place: place[r], list: list[r] as usize, id: ids[r], copy: (copy_at[r] != u32::MAX).then_some(copy_at[r] as usize) };
-    coder.add(input, 0..n, at, out)?;
+    // (windows of places, each about o.window bytes of the segment, as the rows' share of it goes)
+    let windows = if o.window == 0 { 1 } else { len.div_ceil(o.window).clamp(1, n) };
+    if windows == 1 {
+        coder.add(input, 0..n, at, out)?;
+    } else {
+        for w in 0..windows {
+            let places = w * n / windows..(w + 1) * n / windows;
+            coder.add(input, (0..n).filter(|&r| places.contains(&place[r])), &at, out)?;
+        }
+    }
     coder.finish(n2, out)?;
     Ok(made)
 }
@@ -966,18 +994,23 @@ impl<'m> Coder<'m> {
     }
 
     /// Encodes `input`'s rows `rows`, row r where `at(r)` says, into `out` (the segment's bytes).
-    pub(crate) fn add<R: Rows + ?Sized>(&mut self, input: &R, rows: std::ops::Range<usize>, at: impl Fn(usize) -> Placed, out: &mut [u8]) -> io::Result<()> {
+    pub(crate) fn add<R: Rows + ?Sized>(&mut self, input: &R, rows: impl IntoIterator<Item = usize>, at: impl Fn(usize) -> Placed, out: &mut [u8]) -> io::Result<()> {
         let (d, dp, nl, sk) = (self.mean.len(), self.levels.iter().sum::<usize>(), self.levels.len(), self.sk);
         let cd = self.decoded.len() / self.cent_meta.len().max(1);
         let (copies_at, sketch_at, block_bytes) = (7 + 2 * nl, 10 + 4 * nl, 2 * sk + 128);
         let (mut buf, mut v, mut rot) = (Vec::with_capacity(BLOCK * d), vec![0f32; d], vec![0f64; BLOCK * dp]);
         let (mut row_codes, mut row_numbers) = (vec![0i8; BLOCK * dp], vec![0f32; BLOCK * (3 * nl + 1)]);
         let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
-        for s in rows.clone().step_by(BLOCK) {
+        let (mut rows, mut rs) = (rows.into_iter(), Vec::with_capacity(BLOCK));
+        loop {
+            rs.clear();
+            rs.extend(rows.by_ref().take(BLOCK));
+            if rs.is_empty() {
+                break;
+            }
             check(self.cancel)?;
-            let rs = s..(s + BLOCK).min(rows.end);
-            block(input, rs.clone(), self.metric, Some(self.mean), &mut v, &mut buf)?;
-            let placed: Vec<Placed> = rs.clone().map(&at).collect();
+            block(input, rs.iter().copied(), self.metric, Some(self.mean), &mut v, &mut buf)?;
+            let placed: Vec<Placed> = rs.iter().map(|&r| at(r)).collect();
             let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
             self.bmax = norms.iter().fold(self.bmax, |m, n2| m.max(n2.sqrt()));
             let y = &mut rot[..rs.len() * dp];
@@ -1128,6 +1161,36 @@ mod nearest_tests {
                 let dots: Vec<f32> = (0..len).map(|_| pick(next())).collect();
                 let norms: Vec<f32> = (0..len).map(|_| if case % 5 == 0 { f32::INFINITY } else { pick(next()) }).collect();
                 assert_eq!(nearest(&dots, &norms), in_order(&dots, &norms), "len {len} case {case}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use crate::{build, BuildOptions, Metric};
+
+    #[test]
+    fn a_window_builds_the_same_bytes() {
+        let (n, d) = (6000, 48);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let rows: Vec<f32> = (0..n * d)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 40) as f32 / (1u64 << 23) as f32 - 1.0) + ((i / d) % 9) as f32 * 0.3
+            })
+            .collect();
+        let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 1).collect();
+        for (metric, copies, records) in [(Metric::L2, 0.0, true), (Metric::Cosine, 0.2, true), (Metric::L2, 0.1, false)] {
+            let mut o = BuildOptions::default();
+            (o.metric, o.copies, o.records, o.lists) = (metric, copies, records, 40);
+            let whole = build(&rows, d, &ids, &o).unwrap();
+            // (n windows: one row each, so blocks of one row)
+            for parts in [2, 3, 7, 1000, n] {
+                o.window = whole.len() / parts + 1;
+                assert!(build(&rows, d, &ids, &o).unwrap() == whole, "{metric:?} copies {copies} records {records}: {parts} windows");
             }
         }
     }
