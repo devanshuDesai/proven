@@ -17,7 +17,7 @@ mod model;
 mod fold;
 mod scan;
 
-pub use build::{build, build_rows, build_to, BuildOptions, Rows};
+pub use build::{build, build_rows, build_to, nearest_rows, BuildOptions, Rows};
 pub use fold::{Fold, Source};
 pub use model::{Model, Reencoder, MODEL_VERSION};
 pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tail, Tolerance};

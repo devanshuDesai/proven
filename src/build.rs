@@ -1106,6 +1106,73 @@ impl<'m> Coder<'m> {
     }
 }
 
+/// The `k` rows of `input` nearest each of the rows `queries`, by exact distance (cosine: between
+/// the rows' directions), the query's own row left out, nearest first; and with `keep` (bit r of
+/// word r / 64 for row r), the `k` nearest of the rows it keeps as well (else empty lists).
+///
+/// One pass over the rows, a block at a time, for all the queries at once: a test of a search's
+/// recall without a search of every row for each query, which reads the rows as many times as
+/// there are queries. The pass ranks by f32 products and keeps `k + 8`; those are then ranked by
+/// the f64 sum of squared differences, ties by row, so f32's rounding does not change the answer.
+pub fn nearest_rows<R: Rows + ?Sized>(input: &R, queries: &[usize], k: usize, metric: Metric, keep: Option<&[u64]>, cancel: Option<&AtomicBool>) -> io::Result<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
+    let (n, d, nq, m) = (input.len(), input.dim(), queries.len(), k + 8);
+    if nq == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let (mut v, mut buf) = (vec![0f32; d], Vec::with_capacity(BLOCK * d));
+    block(input, queries.iter().copied(), metric, None, &mut v, &mut buf)?;
+    let q64 = buf.clone();
+    let q32: Vec<f32> = q64.iter().map(|&x| x as f32).collect();
+    let qn: Vec<f32> = q64.chunks_exact(d).map(|q| q.iter().map(|x| x * x).sum::<f64>() as f32).collect();
+    // Each query's nearest so far, (distance, row), unordered, and the farthest of them once full.
+    type Near = Vec<(f32, usize)>;
+    let lists = if keep.is_some() { 2 } else { 1 };
+    let mut near: Vec<Near> = vec![Vec::with_capacity(m + 1); lists * nq];
+    let (mut x32, mut dots) = (Vec::with_capacity(BLOCK * d), vec![0f32; nq * BLOCK]);
+    for s in (0..n).step_by(BLOCK) {
+        check(cancel)?;
+        let rows = s..(s + BLOCK).min(n);
+        block(input, rows.clone(), metric, None, &mut v, &mut buf)?;
+        x32.clear();
+        x32.extend(buf.iter().map(|&x| x as f32));
+        let xn: Vec<f32> = buf.chunks_exact(d).map(|x| x.iter().map(|x| x * x).sum::<f64>() as f32).collect();
+        let b = rows.len();
+        let dots = &mut dots[..nq * b];
+        times_transposed_f32(&q32, &x32, d, dots);
+        near.par_iter_mut().enumerate().for_each(|(c, near)| {
+            let (which, i) = (c / nq, c % nq);
+            {
+                let mut worst = if near.len() == m { near.iter().fold(f32::MIN, |w, a| w.max(a.0)) } else { f32::INFINITY };
+                for (j, &dot) in dots[i * b..][..b].iter().enumerate() {
+                    let (r, dist) = (s + j, xn[j] + qn[i] - 2.0 * dot);
+                    if dist >= worst || r == queries[i] || (which == 1 && keep.unwrap()[r / 64] >> (r % 64) & 1 == 0) {
+                        continue;
+                    }
+                    near.push((dist, r));
+                    if near.len() > m {
+                        let at = (0..near.len()).max_by(|&a, &c| near[a].0.total_cmp(&near[c].0)).unwrap();
+                        near.swap_remove(at);
+                    }
+                    if near.len() == m {
+                        worst = near.iter().fold(f32::MIN, |w, a| w.max(a.0));
+                    }
+                }
+            }
+        });
+    }
+    // Again in f64, from the rows themselves.
+    let mut out: Vec<Vec<usize>> = Vec::with_capacity(lists * nq);
+    for (c, near) in near.iter().enumerate() {
+        let q = &q64[(c % nq) * d..][..d];
+        block(input, near.iter().map(|a| a.1), metric, None, &mut v, &mut buf)?;
+        let mut exact: Vec<(f64, usize)> = buf.chunks_exact(d).zip(near).map(|(x, a)| (x.iter().zip(q).map(|(x, q)| (x - q) * (x - q)).sum(), a.1)).collect();
+        exact.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        out.push(exact.into_iter().take(k).map(|a| a.1).collect());
+    }
+    let kept = if lists == 2 { out.split_off(nq) } else { vec![Vec::new(); nq] };
+    Ok((out, kept))
+}
+
 #[cfg(test)]
 mod four_bit_tail_tests {
     use super::four_bit_tail;
@@ -1163,6 +1230,51 @@ mod nearest_tests {
                 assert_eq!(nearest(&dots, &norms), in_order(&dots, &norms), "len {len} case {case}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod nearest_rows_tests {
+    use super::*;
+
+    #[test]
+    fn the_pass_finds_what_a_scan_of_each_query_finds() {
+        let (n, d) = (3000, 40);
+        let mut s = 7u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        // clusters, and a few rows twice, so that there are near ties and exact ones
+        let centres: Vec<f32> = (0..8 * d).map(|_| 4.0 * next()).collect();
+        let mut x: Vec<f32> = (0..n * d).map(|i| centres[(i / d) % 8 * d + i % d] + next()).collect();
+        for r in 0..20 {
+            let (a, b) = (r * 37, r * 37 + 1);
+            let row = x[a * d..][..d].to_vec();
+            x[b * d..][..d].copy_from_slice(&row);
+        }
+        let rows = Slice { vectors: &x, d };
+        let keep: Vec<u64> = (0..n.div_ceil(64)).map(|w| 0x9e37_79b9_7f4a_7c15u64.rotate_left(w as u32 * 7)).collect();
+        let queries: Vec<usize> = (0..n).step_by(13).collect();
+        for metric in [Metric::L2, Metric::Cosine] {
+            let (all, kept) = nearest_rows(&rows, &queries, 10, metric, Some(&keep), None).unwrap();
+            let unit = |r: usize| match metric {
+                Metric::L2 => 1.0,
+                Metric::Cosine => 1.0 / x[r * d..][..d].iter().map(|&v| v as f64 * v as f64).sum::<f64>().sqrt(),
+            };
+            let dist = |a: usize, b: usize| -> f64 { (0..d).map(|i| (x[a * d + i] as f64 * unit(a) - x[b * d + i] as f64 * unit(b)).powi(2)).sum() };
+            for (i, &q) in queries.iter().enumerate() {
+                for (which, got) in [(0, &all[i]), (1, &kept[i])] {
+                    let mut want: Vec<(f64, usize)> = (0..n).filter(|&r| r != q && (which == 0 || keep[r / 64] >> (r % 64) & 1 == 1)).map(|r| (dist(q, r), r)).collect();
+                    want.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let want: Vec<usize> = want.into_iter().take(10).map(|a| a.1).collect();
+                    assert_eq!(got, &want, "{metric:?} query {q} kept {which}");
+                }
+            }
+        }
+        // no keep: the kept lists are empty
+        let (all, kept) = nearest_rows(&rows, &queries[..3], 5, Metric::L2, None, None).unwrap();
+        assert!(all.iter().all(|a| a.len() == 5) && kept.iter().all(|a| a.is_empty()));
     }
 }
 
