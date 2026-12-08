@@ -1841,7 +1841,7 @@ impl Segment<'_> {
         let lead = &weights[..self.cd];
         let t = (lead.iter().fold(0f64, |m, x| m.max(x.abs())) / 127.0).max(1e-300);
         let route: Vec<i8> = lead.iter().map(|x| (x / t).round() as i8).collect();
-        let probes = if probes == 0 { lists } else { probes.min(lists) };
+        let mut probes = if probes == 0 { lists } else { probes.min(lists) };
         // (a search of every list under a sparse filter: see below)
         let every = sparse && probes == lists;
         let nearer = |a: &(f32, usize), b: &(f32, usize)| a.partial_cmp(b).unwrap();
@@ -1977,6 +1977,47 @@ impl Segment<'_> {
             let edge = nth(&order, probes - 1);
             let mut spare = order.iter().filter(|o| key(o.0) <= edge).count() - probes; // ties at the edge
             order.retain(|o| key(o.0) < edge || (key(o.0) == edge && (spare == 0 || { spare -= 1; false })));
+        }
+        // Under a filter, the lists nearest the query may hold fewer of the rows it keeps than lists
+        // hold on average: the filter keeps a topic far from the query, or a tenant whose rows lie
+        // elsewhere. The nearest kept rows then lie past the `probes` nearest lists, and a search
+        // of those finds few of them (Cohere 1M in 100 topics, queries of other topics, a filter
+        // that keeps one far topic: 0.34 of the true 10 with `probes` set for 0.9). So the search
+        // reads on, nearest list first, until the lists it reads hold as many kept rows as
+        // `probes` lists do on average: as many as a filter that kept rows at random would leave
+        // them. Where they hold that many already (a filter of the query's own topic, or of rows
+        // at random), it reads the `probes` lists it did before. (The rows' second copies and rows
+        // added since are not counted.)
+        if let Some(bits) = include.filter(|_| !every && radius.is_none() && probes < lists) {
+            let ones = |lo: usize, hi: usize| -> usize {
+                if lo >= hi {
+                    return 0;
+                }
+                let (first, last) = (lo / 64, (hi - 1) / 64);
+                let mask = |w: usize| {
+                    let low = if w == first { u64::MAX << (lo % 64) } else { u64::MAX };
+                    let high = if w == last { u64::MAX >> (63 - (hi - 1) % 64) } else { u64::MAX };
+                    low & high
+                };
+                (first..=last).map(|w| (bits[w] & mask(w)).count_ones() as usize).sum()
+            };
+            let held = |list: usize| ones(self.off[list] as usize, self.off[list + 1] as usize);
+            let want = (read * ones(0, self.n) as f64).ceil() as usize;
+            let have: usize = order.iter().map(|o| held(o.1)).sum();
+            if have < want {
+                // The kept rows' lists, nearest first, and the reach of the one that brings them to `want`.
+                let mut holding: Vec<(f32, usize)> = (0..lists).filter(|&l| reach[l] > f32::NEG_INFINITY).filter_map(|l| Some((reach[l], held(l))).filter(|h| h.1 > 0)).collect();
+                holding.sort_unstable_by_key(|h| std::cmp::Reverse(key(h.0)));
+                let mut sum = 0;
+                let edge = holding.iter().find(|h| {
+                    sum += h.1;
+                    sum >= want
+                });
+                let edge = edge.map_or(f32::NEG_INFINITY, |h| h.0);
+                order.clear();
+                order.extend(reach.iter().enumerate().filter(|&(_, &x)| x >= edge && x > f32::NEG_INFINITY).map(|(list, &x)| (-x, list)));
+                probes = order.len();
+            }
         }
         // The nearest few lists go first, nearest first: they set the bar. (`probes` stays the lists
         // asked for, all of them or fewer: what `every` lists, the lists that hold rows to read, is

@@ -326,12 +326,13 @@ fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
 
 /// Under a sparse filter (fewer than one row in eight kept) a search of every list reads only the
 /// lists that hold a row it keeps, and a search of some lists reads the nearest of all lists,
-/// whether they hold such rows or not, as an unfiltered search does. Either way every bound holds,
-/// only rows the filter keeps come back, a search of every list scores to the true top k of the
-/// rows kept, and a proving search of some lists to the top k of the rows kept in the lists that
-/// an unfiltered search of as many lists reads. Filters that keep one row in 100 and one in 1,000,
-/// none, and the rows of three lists only; alone, and with rows added since the build, kept by
-/// bits of their own or all of them.
+/// whether they hold such rows or not, as an unfiltered search does: as many as it was asked for,
+/// or more, nearest first, until they hold as many kept rows as that many lists do on average.
+/// Either way every bound holds, only rows the filter keeps come back, a search of every list
+/// scores to the true top k of the rows kept, and a proving search of some lists to the top k of
+/// the rows kept in the lists that an unfiltered search of that many lists reads. Filters that keep
+/// one row in 100 and one in 1,000, none, and the rows of three lists only; alone, and with rows
+/// added since the build, kept by bits of their own or all of them.
 #[test]
 fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
     let (n, built, d) = (24_000, 20_000, 48);
@@ -356,6 +357,7 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
         ("three lists", Box::new(|id| few.contains(&list_of[id as usize]))),
     ];
     let mut scratch = Scratch::default();
+    let mut read_on = 0; // (searches that read past the lists asked for)
     for (name, keeps) in &filters {
         let mut bits = vec![0u64; built.div_ceil(64)];
         seg.ids().iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
@@ -397,10 +399,30 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
                 // Some lists: those an unfiltered search of as many reads (asked for every row, it
                 // returns each row of each list it reads).
                 let every_row = [(&extra, None)];
+                let lists_read = |probes: usize, scratch: &mut Scratch| -> std::collections::HashSet<usize> {
+                    let unfiltered = seg.search_also(q, n, probes, Tolerance::default(), None, 1.0, if also.is_empty() { &[] } else { &every_row }, scratch);
+                    unfiltered.iter().map(|h| list_of[h.id as usize]).collect()
+                };
+                // The built rows the filter keeps in a set of lists; the lists with no rows to read.
+                let held = |read: &std::collections::HashSet<usize>| (0..built).filter(|&id| keeps(id as u64) && read.contains(&list_of[id])).count();
+                let empty = (0..lists).filter(|&l| off[l] == off[l + 1] && (also.is_empty() || !(built..n).any(|id| list_of[id] == l))).count();
                 for probes in [1, 2, lists / 4] {
-                    let unfiltered = seg.search_also(q, n, probes, Tolerance::default(), None, 1.0, if also.is_empty() { &[] } else { &every_row }, &mut scratch);
-                    let read: std::collections::HashSet<usize> = unfiltered.iter().map(|h| list_of[h.id as usize]).collect();
-                    assert!(!read.is_empty() && read.len() <= probes, "{probes} lists read as {} ({what}, query {i})", read.len());
+                    let asked = lists_read(probes, &mut scratch);
+                    assert!(!asked.is_empty() && asked.len() <= probes, "{probes} lists read as {} ({what}, query {i})", asked.len());
+                    // As many as were asked for, or the fewest nearest that hold as many kept rows as
+                    // that many lists do on average.
+                    let want = (probes as f64 / (lists - empty) as f64 * held(&(0..lists).collect()) as f64).ceil() as usize;
+                    let read = if held(&asked) >= want {
+                        asked
+                    } else {
+                        read_on += 1;
+                        let (mut lo, mut hi) = (probes, lists); // held(lists_read(lo)) < want <= held(lists_read(hi))
+                        while hi - lo > 1 {
+                            let mid = (lo + hi) / 2;
+                            if held(&lists_read(mid, &mut scratch)) >= want { hi = mid } else { lo = mid }
+                        }
+                        lists_read(hi, &mut scratch)
+                    };
                     for tail in [1.0, 0.5] {
                         let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
                         check(&hits, &|list| read.contains(&list), tail == 1.0, &format!("{what}, query {i}, {probes} lists, share {tail}"));
@@ -409,6 +431,7 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
             }
         }
     }
+    assert!(read_on > 0, "no search read past the lists asked for");
 }
 
 #[test]
