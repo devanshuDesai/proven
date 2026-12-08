@@ -1128,15 +1128,33 @@ pub fn nearest_rows<R: Rows + ?Sized>(input: &R, queries: &[usize], k: usize, me
     type Near = Vec<(f32, usize)>;
     let lists = if keep.is_some() { 2 } else { 1 };
     let mut near: Vec<Near> = vec![Vec::with_capacity(m + 1); lists * nq];
-    let (mut x32, mut dots) = (Vec::with_capacity(BLOCK * d), vec![0f32; nq * BLOCK]);
+    let (mut x32, mut xn, mut dots) = (vec![0f32; BLOCK * d], vec![0f32; BLOCK], vec![0f32; nq * BLOCK]);
     for s in (0..n).step_by(BLOCK) {
         check(cancel)?;
-        let rows = s..(s + BLOCK).min(n);
-        block(input, rows.clone(), metric, None, &mut v, &mut buf)?;
-        x32.clear();
-        x32.extend(buf.iter().map(|&x| x as f32));
-        let xn: Vec<f32> = buf.chunks_exact(d).map(|x| x.iter().map(|x| x * x).sum::<f64>() as f32).collect();
-        let b = rows.len();
+        let b = (n - s).min(BLOCK);
+        // (each row as `block` gives it, read on every thread)
+        x32[..b * d].par_chunks_exact_mut(d).zip(&mut xn[..b]).enumerate().try_for_each_init(
+            || vec![0f32; d],
+            |v, (j, (x, norm))| {
+                input.row(s + j, v);
+                if v.iter().any(|v| !v.is_finite()) {
+                    return Err(invalid("vectors must be finite".into()));
+                }
+                let scale = match metric {
+                    Metric::L2 => 1.0,
+                    Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
+                };
+                let mut sum = 0f64;
+                x.iter_mut().zip(v.iter()).for_each(|(o, &a)| {
+                    let a = a as f64 * scale;
+                    sum += a * a;
+                    *o = a as f32;
+                });
+                *norm = sum as f32;
+                Ok(())
+            },
+        )?;
+        let (x32, xn) = (&x32[..b * d], &xn[..b]);
         let dots = &mut dots[..nq * b];
         times_transposed_f32(&q32, &x32, d, dots);
         near.par_iter_mut().enumerate().for_each(|(c, near)| {
