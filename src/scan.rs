@@ -35,7 +35,9 @@
 //! spread is outside 1e-12..1e12, and a query too far away for that gets every row back unbounded.
 
 use crate::build::FIRST_PIECES;
-use crate::{pack4, unpack4, Level, Metric, Segment, Sketch, NIBBLE};
+use crate::check;
+use crate::{pack4, unpack4, Damage, Level, Metric, Segment, Sketch, NIBBLE};
+use std::cell::Cell;
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
@@ -413,6 +415,11 @@ pub struct Scratch {
     /// The lists the last search's answer depends on, if it read some of them (`lists_used`).
     used: Vec<u32>,
     used_some: bool,
+    /// Bytes the searches made with these buffers checked against their stored checksums (in a
+    /// segment with read checks), summed as `swept` is.
+    pub checked: u64,
+    /// What the last search found damaged (`damage`).
+    damage: Option<Damage>,
 }
 
 impl Scratch {
@@ -433,6 +440,100 @@ impl Scratch {
     /// `Model::bmax`, the least `Segment::bmax` of its segments) in place of the whole index.
     pub fn lists_used(&self) -> Option<&[u32]> {
         self.used_some.then_some(&self.used[..])
+    }
+
+    /// Bytes the last search made with these buffers read that do not match their stored checksum
+    /// (a segment with read checks, `Segment::checked`), if any: the first unit it found so. That
+    /// search returned no rows (an empty list, which a search that finds nothing wrong never
+    /// returns for k above 0 over a segment with rows): its answer must not be used, and the host
+    /// should raise an error and make the segment again.
+    pub fn damage(&self) -> Option<Damage> {
+        self.damage
+    }
+}
+
+/// A search's read checks (`check`): each unit is checked where the search reads it, before its
+/// bytes decide anything. The first that fails is kept, and the search stops and returns nothing.
+struct Guard<'s, 'a> {
+    seg: &'s Segment<'a>,
+    checks: Option<&'s check::Checks<'a>>,
+    /// Bytes checked.
+    bytes: Cell<u64>,
+    damage: Cell<Option<Damage>>,
+}
+
+impl<'s, 'a> Guard<'s, 'a> {
+    fn new(seg: &'s Segment<'a>) -> Self {
+        Guard { seg, checks: seg.checks.as_ref(), bytes: Cell::new(0), damage: Cell::new(None) }
+    }
+
+    #[inline(always)]
+    fn ok(&self) -> bool {
+        self.damage.get().is_none()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail(&self, damage: Damage) -> bool {
+        if self.ok() {
+            self.damage.set(Some(damage));
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn count(&self, bytes: usize) {
+        self.bytes.set(self.bytes.get() + bytes as u64);
+    }
+
+    /// A section read whole (`check`'s slots).
+    fn small(&self, slot: usize) -> bool {
+        let Some(c) = self.checks else { return true };
+        let b = self.seg.slot_bytes(slot);
+        self.count(b.len());
+        check::crc(&[b]) as u64 == c.small[slot] || self.fail(Damage::Section(check::SLOT_NAMES[slot]))
+    }
+
+    /// A list's offsets (its rows', its copies' and its sketch blocks').
+    #[inline]
+    fn dir(&self, list: usize) -> bool {
+        let Some(c) = self.checks else { return true };
+        self.count(48);
+        check::dir_unit(self.seg, list) == c.lists[list][0] || self.fail(Damage::List { list, sketches: false })
+    }
+
+    /// A list's sketch blocks.
+    #[inline]
+    fn sketch(&self, list: usize) -> bool {
+        let Some(c) = self.checks else { return true };
+        let b = check::sketch_bytes(self.seg, list);
+        self.count(b.len());
+        check::crc(&[b]) == c.lists[list][1] || self.fail(Damage::List { list, sketches: true })
+    }
+
+    /// Row r of store `s` (0 the segment's rows, 1 their copies; the host's added rows are not
+    /// checked) at level `li`: its numbers and codes, and at the last level its id.
+    #[inline]
+    fn row(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, r: usize) -> bool {
+        let Some(c) = self.checks else { return true };
+        let stored = match s {
+            0 => c.rows,
+            1 => c.copies,
+            _ => return true,
+        };
+        let (nl, l) = (levels.len(), &levels[li]);
+        let last = li + 1 == nl;
+        self.count(16 + l.bytes() + 8 * last as usize);
+        check::row_unit(l, r, last.then(|| &ids[r])) == stored[r * nl + li] || self.fail(Damage::Row { row: r, level: li, copy: s == 1 })
+    }
+
+    /// `row` for several rows.
+    #[inline]
+    fn rows(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, rows: impl IntoIterator<Item = usize>) -> bool {
+        if self.checks.is_none() || s >= 2 {
+            return true;
+        }
+        rows.into_iter().all(|r| self.row(s, levels, ids, li, r))
     }
 }
 
@@ -1709,7 +1810,9 @@ impl Segment<'_> {
     fn half_basis(&self) -> Option<&HalfBasis> {
         #[cfg(target_arch = "x86_64")]
         if x86::has_rotate_half(x86::isa()) {
-            return self.half.get_or_init(|| HalfBasis::of(self.basis, self.d)).as_ref();
+            // (made from the stored basis once, checked then: a damaged basis makes none, and the
+            // search rotates with the stored one, which it checks as it reads it)
+            return self.half.get_or_init(|| self.checks.as_ref().is_none_or(|c| check::crc(&[self.slot_bytes(check::BASIS)]) as u64 == c.small[check::BASIS]).then(|| HalfBasis::of(self.basis, self.d)).flatten()).as_ref();
         }
         None
     }
@@ -1726,9 +1829,25 @@ impl Segment<'_> {
     }
 
     /// The scan behind both: the k nearest (the bar is the k-th upper bound found so far), or, with
-    /// `radius`, everything within it (the bar is fixed from the start).
+    /// `radius`, everything within it (the bar is fixed from the start). With read checks, what
+    /// it reads is checked as it is read (`Guard`); on damage it returns nothing and says so in
+    /// `scratch.damage`.
     #[allow(clippy::too_many_arguments)]
     fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        scratch.damage = None;
+        let guard = Guard::new(self);
+        let hits = self.scan_checked(query, k, probes, tol, include, tail, radius, also, scratch, &guard);
+        scratch.checked += guard.bytes.get();
+        // (a search of every list under a sparse filter is a scan of its own, with its own guard)
+        scratch.damage = scratch.damage.or(guard.damage.get());
+        if scratch.damage.is_some() {
+            return Vec::new();
+        }
+        hits
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_checked(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
         scratch.used_some = false; // (until it is known which lists it reads: `lists_used`)
         let asked = tail;
         let Tail { share: tail, hedge, half_basis } = tail;
@@ -1771,6 +1890,10 @@ impl Segment<'_> {
             Metric::L2 => 1.0,
             Metric::Cosine => 1.0 / query.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
         };
+        // (the sections every search reads whole: the mean and the steps here, the centres below)
+        if !checks.small(check::MEAN) || !checks.small(check::STEP) {
+            return Vec::new();
+        }
         let a: Vec<f64> = query.iter().zip(self.mean).map(|(&x, &m)| x as f64 * scale - m as f64).collect();
         let an2: f64 = a.iter().map(|v| v * v).sum();
         let a32: Vec<f32> = a.iter().map(|&v| v as f32).collect();
@@ -1781,7 +1904,12 @@ impl Segment<'_> {
         let approximate = half_basis && tail < 1.0 && radius.is_none();
         let (rot, sigma, column) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
             Some(rotated) => rotated,
-            None => (rotate(self.basis, &a32), 0.0, 0.0),
+            None => {
+                if !checks.small(check::BASIS) {
+                    return Vec::new();
+                }
+                (rotate(self.basis, &a32), 0.0, 0.0)
+            }
         };
         let weights: Vec<f64> = rot.iter().zip(self.step).map(|(&y, &s)| y * s as f64).collect();
         let weights32: Vec<f32> = weights.iter().map(|&w| w as f32).collect(); // unrounded, for the last pass
@@ -1854,13 +1982,24 @@ impl Segment<'_> {
             let all = |ids: &[u64], bits: Option<&[u64]>| -> Vec<Hit> {
                 (0..ids.len()).filter(|&r| bits.is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1)).map(|r| Hit { id: ids[r], lower: 0.0, upper: f64::INFINITY }).collect()
             };
+            if !checks.small(check::IDS) {
+                return Vec::new();
+            }
             let mut hits = all(self.ids, include);
             also.iter().for_each(|&(extra, bits)| hits.extend(all(&extra.ids, bits)));
             return hits;
         }
 
+        // The centres, which the lists are ranked by; and under a filter, the lists' offsets and the
+        // copies' (read for many lists at once below).
+        if radius.is_none() && (!checks.small(check::CENT_CODES) || !checks.small(check::CENT_META)) {
+            return Vec::new();
+        }
+        if include.is_some() && (!checks.small(check::OFF) || !checks.small(check::COPY_OFF) || !checks.small(check::COPY_SRC)) {
+            return Vec::new();
+        }
         let lists = self.lists();
-        let Scratch { alive, rows: included, picked, held, holders, swept, outlasted, finished, passed, past, seen, reach, keys, advise, used, used_some } = scratch;
+        let Scratch { alive, rows: included, picked, held, holders, swept, outlasted, finished, passed, past, seen, reach, keys, advise, used, used_some, .. } = scratch;
         // Rank the lists. Their centres are kept as rows keep their first level, so this is the same
         // sweep: the weights of the leading coordinates as int8, one dot product a centre, and
         // |centre|^2 / 2 - <A, centre> orders them by distance. (Rounding only reorders near-ties.)
@@ -2368,7 +2507,7 @@ impl Segment<'_> {
         // (the first list's front rows, in row order (`FRONT_PER_K`); whether the batch now read is
         // that list again, for the rest of its rows; where that batch starts, once the front is read)
         let (mut front, mut again, mut back_to) = (Vec::<usize>::new(), false, None::<usize>);
-        while next < order.len() {
+        'scan: while next < order.len() {
             // One list at a time until k rows are bounded (the bar comes from the nearest lists);
             // after that, lists by the batch, so that what a sweep costs to set up is paid once for
             // several short lists. Under a sparse filter, in a search of every list, as many lists
@@ -2388,6 +2527,10 @@ impl Segment<'_> {
             let (start, mut covered) = (next, 0);
             // (a list read again after its front: on its own)
             while next < order.len() && (next == start || (!this_again && set(&heap) && if sparse { every && start >= near && picked[next + 1] - picked[start] <= SPARSE_AHEAD } else { covered < BATCH })) {
+                // (each list's offsets checked before they are used: the rows read, the copies, the sketch blocks)
+                if !checks.dir(order[next].1) {
+                    break 'scan;
+                }
                 covered += (self.off[order[next].1 + 1] - self.off[order[next].1]) as usize;
                 next += 1;
             }
@@ -2412,6 +2555,9 @@ impl Segment<'_> {
                 // itself, lists ahead: asking for whole lists made 4,096 lists at one row in 100
                 // take 6.2 ms.)
                 for &(_, list) in order.iter().skip(next).take(next - start) {
+                    if !checks.dir(list) {
+                        break 'scan;
+                    }
                     for (i, (levels, off, ..)) in stores.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i, s))) {
                         match &sketch {
                             Some((s, _)) if i == 0 => prefetch_span(&s.blocks[s.off[list] as usize * s.block_bytes()..s.off[list + 1] as usize * s.block_bytes()]),
@@ -2462,6 +2608,9 @@ impl Segment<'_> {
                     let list = order[start].1;
                     let leaning = leaned!(start, off[list] as usize..off[list + 1] as usize); // (a batch of lists has none that leans)
                     let q0 = leaning.map_or(q0, |k| &lq[k][0]);
+                    if !checks.rows(s, levels, ids, 0, included[from..to].iter().copied()) {
+                        break 'scan;
+                    }
                     first_rows(first, &included[from..to], q0, &mut |r, ub, known| {
                         touch_row(first, r);
                         if ub >= cut {
@@ -2505,6 +2654,9 @@ impl Segment<'_> {
                             // row is kept, starting with the rows of the lists already read.
                             keeping = true;
                             for &(x, list) in &order[round_from..start] {
+                                if !checks.sketch(list) {
+                                    break 'scan;
+                                }
                                 sketch_sweep(sk, list, off[list] as usize..off[list + 1] as usize, qs, -x, cut, &mut |r, ub| {
                                     if included(r) && (front.is_empty() || front.binary_search(&r).is_err()) {
                                         seen.push(key(ub - x));
@@ -2541,6 +2693,9 @@ impl Segment<'_> {
                         }
                         let floor = cut.max(guard);
                         for &(x, list) in &order[start..next] {
+                            if !checks.sketch(list) {
+                                break 'scan;
+                            }
                             #[cfg(feature = "pages")]
                             touch(&sk.blocks[sk.off[list] as usize * sk.block_bytes()..sk.off[list + 1] as usize * sk.block_bytes()]);
                             // (`ub - x` is the most the sketch allows the row: x is minus the list's reach)
@@ -2574,6 +2729,9 @@ impl Segment<'_> {
                         }
                         (sketched, past_read) = (true, past_read + if this_again { 0 } else { past.len() });
                         *passed += past.len() as u64;
+                        if !checks.rows(s, levels, ids, 0, past.iter().copied()) {
+                            break 'scan;
+                        }
                         // (four rows at a time where written by hand, each as `first_of` gives it)
                         let mut each = |r: usize, ub: f32, known: f32| {
                             touch_row(first, r);
@@ -2608,6 +2766,9 @@ impl Segment<'_> {
                     } else if let Some(best) = sketch.as_ref().filter(|_| s == 0 && front.is_empty() && !this_again && radius.is_none() && batch_lean.is_empty() && found.is_empty() && next == start + 1).and_then(|(sk, qs)| {
                         // No bar yet: the list's rows its sketch allows most, if it has more
                         let (x, list) = order[start];
+                        if !checks.sketch(list) {
+                            return None; // (and the search stops below)
+                        }
                         let mut allowed: Vec<(f32, usize)> = Vec::new();
                         #[cfg(feature = "pages")]
                         touch(&sk.blocks[sk.off[list] as usize * sk.block_bytes()..sk.off[list + 1] as usize * sk.block_bytes()]);
@@ -2625,6 +2786,9 @@ impl Segment<'_> {
                         })
                     }) {
                         // ... read to every level first (`FRONT_PER_K`); the list is read again after them
+                        if !checks.rows(s, levels, ids, 0, best.iter().copied()) {
+                            break 'scan;
+                        }
                         if let Some(advise) = mapped_advice {
                             best.iter().for_each(|&r| advise_row(first, r, advise));
                         }
@@ -2635,6 +2799,9 @@ impl Segment<'_> {
                         });
                         (front, back_to, fronting) = (best, Some(start), true);
                     } else {
+                        if !checks.ok() || !checks.rows(s, levels, ids, 0, runs.iter().flat_map(|rows| rows.clone())) {
+                            break 'scan;
+                        }
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
                         if let Some(advise) = mapped_advice.filter(|_| s == 0 && self.sketch.is_some()) {
                             // (the first level, read row by row where rows have sketches: these lists whole)
@@ -2705,6 +2872,9 @@ impl Segment<'_> {
                 } else if levels.len() > 1 {
                     // The second level for all of the list's survivors at once; the few rows past it go on one by one.
                     alive.iter().for_each(|a| touch_row(&levels[1], a.1));
+                    if !checks.rows(s, levels, ids, 1, alive.iter().map(|a| a.1)) {
+                        break 'scan;
+                    }
                     if let Some(advise) = mapped_advice.filter(|_| !sketched) {
                         alive.iter().for_each(|a| advise_row(&levels[1], a.1, advise));
                     }
@@ -2740,6 +2910,9 @@ impl Segment<'_> {
                 // can read there; each would otherwise wait for the disk in turn (at 4 GB for Cohere's
                 // 10M rows, 40 to 55 such waits a query). The loop is the same, and so is the answer.
                 if let Some(advise) = mapped_advice.filter(|_| from + 1 < levels.len()) {
+                    if !checks.rows(s, levels, ids, from, alive.iter().filter(|a| a.0 >= cut).map(|a| a.1)) {
+                        break 'scan;
+                    }
                     let (l, deeper) = (&levels[from], &levels[from + 1]);
                     for &(_, r, known) in alive.iter().filter(|a| a.0 >= cut) {
                         let q = &(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] })[from];
@@ -2768,7 +2941,10 @@ impl Segment<'_> {
                         }
                         continue;
                     }
-                    for (l, q) in levels.iter().zip(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] }).skip(from) {
+                    for (li, (l, q)) in levels.iter().zip(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] }).enumerate().skip(from) {
+                        if !checks.row(s, levels, ids, li, r) {
+                            break 'scan;
+                        }
                         touch_row(l, r);
                         let [l1, err, rho, half] = *l.num(r);
                         let (dot, fine) = level_dots(l, q, r);
@@ -2829,8 +3005,18 @@ impl Segment<'_> {
                 (next, again) = (at, true); // the rest of the first list, with the bar its front set
             }
         }
+        if !checks.ok() {
+            return Vec::new();
+        }
         // (the row to close with, as its id and its own true lower bound; not one that is also
-        // among the rows found, which a row met as its copy can be)
+        // among the rows found, which a row met as its copy can be: checked whole first, as it
+        // may have been ruled out before its deeper levels were read)
+        if let Some((s, r)) = beyond {
+            let (levels, _, ids, _, _) = stores[s].unwrap();
+            if !(0..levels.len()).all(|li| checks.row(s, levels, ids, li, r)) {
+                return Vec::new();
+            }
+        }
         let beyond = beyond
             .map(|(s, r)| {
                 let (levels, _, ids, _, _) = stores[s].unwrap();

@@ -51,7 +51,7 @@ impl<'s> Segment<'s> {
         let bits: Vec<usize> = self.levels.iter().map(|l| l.bits).collect();
         let dp = widths.iter().sum::<usize>() as u64;
         let head = [0, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
-        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), sk > 0);
+        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), sk > 0, true);
         Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len }
     }
 }
@@ -167,5 +167,10 @@ impl Fold<'_> {
         (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), bmax.to_bits(), 0, seg.sketch.as_ref().map_or(0, |s| s.dims as u64));
         (0..4).for_each(|k| words[20 + k] = units[k].to_bits());
         out[..8 * words.len()].copy_from_slice(bytes_of(&words));
+        if out[..8] == *b"PROVEN07" {
+            // ponytail: the rows copied from the old segment are not checked as they are read here,
+            // so bytes damaged there would be sealed with fresh checksums; check them first.
+            crate::check::seal(out).expect("a fold's own layout");
+        }
     }
 }

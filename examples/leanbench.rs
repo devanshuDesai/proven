@@ -86,13 +86,36 @@ fn main() {
         let mut times = Vec::new();
         let mut hits = 0;
         for _ in 0..reps {
-            s.swept = 0; s.outlasted = 0; s.finished = 0; s.passed = 0; hits = 0;
+            s.swept = 0; s.outlasted = 0; s.finished = 0; s.passed = 0; s.checked = 0; hits = 0;
             let t = std::time::Instant::now();
             for i in 0..nq { hits += seg.search_with(query(i), k, p, Tolerance::default(), None, tails, &mut s).len(); }
             times.push(t.elapsed().as_secs_f64() * 1e6 / nq as f64);
         }
         let best = times.iter().fold(f64::INFINITY, |m, &t| m.min(t));
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!("lists {} probes {p}: {best:.1} us/q (median of reps {:.1})  swept {} outlasted {} finished {} passed {} hits {}", seg.lists(), times[times.len() / 2], s.swept / nq as u64, s.outlasted / nq as u64, s.finished / nq as u64, s.passed / nq as u64, hits / nq);
+        assert!(s.damage().is_none(), "{}", s.damage().unwrap());
+        println!("lists {} probes {p}: {best:.1} us/q (median of reps {:.1})  swept {} outlasted {} finished {} passed {} hits {} checked {} B", seg.lists(), times[times.len() / 2], s.swept / nq as u64, s.outlasted / nq as u64, s.finished / nq as u64, s.passed / nq as u64, hits / nq, s.checked / nq as u64);
+        #[cfg(feature = "pages")]
+        {
+            // (untimed: the distinct bytes of the segment each search read, and their 4 KiB pages)
+            let (mut read, mut pages) = (0usize, 0usize);
+            proven::touched();
+            for i in 0..nq {
+                seg.search_with(query(i), k, p, Tolerance::default(), None, tails, &mut s);
+                let mut t = proven::touched();
+                t.sort_unstable();
+                let mut end = 0;
+                let mut page_set = std::collections::HashSet::new();
+                for (at, len) in t {
+                    if len == 0 { continue; }
+                    (at / 4096..=(at + len - 1) / 4096).for_each(|pg| { page_set.insert(pg); });
+                    let from = at.max(end);
+                    if at + len > from { read += at + len - from; }
+                    end = end.max(at + len);
+                }
+                pages += page_set.len();
+            }
+            println!("  read {} B in {} pages a search", read / nq, pages / nq);
+        }
     }
 }

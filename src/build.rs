@@ -4,7 +4,7 @@
 //! rotated coordinates, what each code got wrong, the norms of the uncovered coordinates, and how
 //! far the stored basis is from orthonormal.
 
-use crate::{pack4, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAX_LEVELS};
+use crate::{pack4, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAX_LEVELS};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rayon::prelude::*;
@@ -85,11 +85,15 @@ pub struct BuildOptions {
     /// rows whose places fall in its window: each page is then written in one pass, and the rows
     /// are read as many times. The bytes are the same.
     pub window: usize,
+    /// Where rows lie in records (`records`), keep a CRC-32C of every unit of bytes a search reads
+    /// (`MAGIC_07`, see `check`): each search then checks what it reads and reports bytes that
+    /// changed since the build (`Scratch::damage`) instead of answering from them. On by default.
+    pub checks: bool,
 }
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0 }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0, checks: true }
     }
 }
 
@@ -607,14 +611,20 @@ pub(crate) fn bytes_of<T>(v: &[T]) -> &[u8] {
 /// `record_bytes`): its numbers for every level, then its codes for every level. Each level's two
 /// sections then say where row 0's codes and numbers are, and that there are `n` rows; the step
 /// from a row's to the next's is a record. The copies keep a section a level.
-pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, records: bool) -> (Vec<u64>, usize) {
+///
+/// With `checks` (and `records`), `MAGIC_07`: after those sections, the read checks' (`check`): the
+/// sections read whole, per list (four u32), per row and per copy (a u32 a level), which
+/// `check::seal` fills once the rest is written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, records: bool, checks: bool) -> (Vec<u64>, usize) {
     let (d, dp, lists, cd, nl) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize, levels.len());
     let row = |i: usize| levels[i] * bits[i] / 8; // code bytes a row
-    let sections = 12 + 4 * nl;
+    let checks = checks && records;
+    let sections = 12 + 4 * nl + if checks { crate::check::SECTIONS } else { 0 };
     let mut words = vec![0u64; FIXED + 2 * sections];
     words[..8].copy_from_slice(&head);
     let four = bits.iter().any(|&b| b != 8);
-    words[0] = if records { MAGIC_06 } else if four { MAGIC } else { MAGIC_04 };
+    words[0] = if checks { MAGIC_07 } else if records { MAGIC_06 } else if four { MAGIC } else { MAGIC_04 };
     levels.iter().zip(bits).enumerate().for_each(|(i, (&w, &b))| words[8 + i] = if four || records { w as u64 | (b as u64) << 32 } else { w as u64 });
     let mut at = (8 * words.len()).next_multiple_of(64);
     let mut next = 0; // the next section
@@ -657,6 +667,12 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
     });
     put!(&mut words, 8 * (lists + 1), lists + 1);
     put!(&mut words, sketch_bytes, sketch_bytes);
+    if checks {
+        put!(&mut words, 8 * crate::check::SMALL, crate::check::SMALL);
+        put!(&mut words, 16 * lists, lists);
+        put!(&mut words, 4 * n * nl, n * nl);
+        put!(&mut words, 4 * n2 * nl, n2 * nl);
+    }
     assert_eq!(next, sections);
     (words, at)
 }
@@ -667,7 +683,7 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
 pub(crate) fn row_at(words: &[u64], li: usize, p: usize) -> (usize, usize) {
     let nl = words[6] as usize;
     let (codes, numbers) = (words[FIXED + 2 * (7 + 2 * li)] as usize, words[FIXED + 2 * (8 + 2 * li)] as usize);
-    if words[0] == MAGIC_06 {
+    if words[0] == MAGIC_06 || words[0] == MAGIC_07 {
         let rec = crate::record_bytes((0..nl).map(|i| ((words[8 + i] & 0xffff_ffff) * (words[8 + i] >> 32) / 8) as usize));
         (codes + p * rec, numbers + p * rec)
     } else {
@@ -863,7 +879,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     // The bytes are laid out before the rows are encoded, so each row is written once, where it stays.
     let nl = levels.len();
     let small: [&[u8]; 6] = [bytes_of(&mean), bytes_of(&basis), bytes_of(&step), bytes_of(&cent_codes), bytes_of(&cent_meta), bytes_of(&off)];
-    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes, o.records && sk > 0);
+    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes, o.records && sk > 0, o.checks);
     let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
     let start = |section: usize| words[FIXED + 2 * section] as usize;
     let mut made = make(len)?;
@@ -889,7 +905,14 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
         }
     }
     coder.finish(n2, out)?;
+    if words_magic(out) == MAGIC_07 {
+        crate::check::seal(out)?;
+    }
     Ok(made)
+}
+
+fn words_magic(out: &[u8]) -> u64 {
+    u64::from_ne_bytes(out[..8].try_into().unwrap())
 }
 
 /// Each list's rows, in the order `BuildOptions::order` stores them: split at the median of their

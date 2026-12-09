@@ -38,7 +38,7 @@ fn empty_layout(seg: &Segment) -> (Vec<u64>, usize) {
     let levels: Vec<usize> = seg.levels.iter().map(|l| l.hi - l.lo).collect();
     let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
     let dp = levels.iter().sum::<usize>() as u64;
-    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, false);
+    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, false, false);
     let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
     let units = seg.sketch.as_ref().map_or([0f32; 4], |s| s.units);
     (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), seg.bmax.to_bits(), 0, sk as u64);
@@ -138,6 +138,7 @@ fn hollow<'a>(seg: &Segment<'a>, n: usize, sk_off: &'a [u64], off: &'a [u64]) ->
         empty: Vec::new(),
         half: std::sync::OnceLock::new(),
         lead: std::sync::OnceLock::new(),
+        checks: None,
     }
 }
 
@@ -227,7 +228,7 @@ impl<'a> Model<'a> {
         let levels: Vec<usize> = self.seg.levels.iter().map(|l| l.hi - l.lo).collect();
         let bits: Vec<usize> = self.seg.levels.iter().map(|l| l.bits).collect();
         let sk = self.seg.sketch.as_ref().map_or(0, |s| s.dims);
-        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), sk > 0).1
+        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), sk > 0, true).1
     }
 
     fn head(&self) -> [u64; 8] {
@@ -248,7 +249,7 @@ impl<'a> Model<'a> {
         let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
         let nl = levels.len();
         let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
-        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), sk > 0);
+        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), sk > 0, true);
         let start = |section: usize| words[FIXED + 2 * section] as usize;
         let out = &mut out[..len];
         let small: [&[u8]; 6] = [bytes_of(seg.mean), bytes_of(seg.basis), bytes_of(seg.step), bytes_of(seg.cent.codes), bytes_of(seg.cent.meta), bytes_of(&self.off)];
@@ -324,6 +325,10 @@ impl Reencoder<'_> {
     /// Writes what depends on every row (the sketches' units and numbers, the largest distance
     /// from the mean) and the header. Rows never given count for nothing.
     pub fn finish(self) -> io::Result<()> {
-        self.coder.finish(0, self.out)
+        self.coder.finish(0, self.out)?;
+        if self.out[..8] == *b"PROVEN07" {
+            crate::check::seal(self.out)?;
+        }
+        Ok(())
     }
 }

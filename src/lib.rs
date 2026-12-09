@@ -13,6 +13,7 @@
 //! reads a segment from bytes the host owns, and names rows by the host's ids.
 
 mod build;
+mod check;
 mod model;
 mod fold;
 mod scan;
@@ -38,9 +39,39 @@ const MAGIC_04: u64 = u64::from_le_bytes(*b"PROVEN04");
 /// search reads the levels of a row past its sketch from one page, not a page a level. Level words
 /// are `MAGIC`'s. Builds with sketches write it.
 const MAGIC_06: u64 = u64::from_le_bytes(*b"PROVEN06");
+/// `MAGIC_06`'s layout with read checks: four more sections after its table's (`check`), holding
+/// a CRC-32C for every unit of bytes a search reads, which a search checks as it reads the unit.
+/// Its first 12 + 4 levels sections are `MAGIC_06`'s, byte for byte: a reader of that format reads
+/// it as such if the magic says so (and checks nothing).
+const MAGIC_07: u64 = u64::from_le_bytes(*b"PROVEN07");
 /// Header words before the section table.
 const FIXED: usize = 24;
 const MAX_LEVELS: usize = 8;
+
+/// Bytes a search read that do not match their stored checksum (`Scratch::damage`): the search
+/// returned nothing (an empty list), and the host should treat the segment as damaged (as an
+/// ERROR for the query, and the cache file as one to make again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damage {
+    /// A section read whole (its name).
+    Section(&'static str),
+    /// A list's offsets, or (`sketches`) its sketch blocks.
+    List { list: usize, sketches: bool },
+    /// A row's numbers and codes at a level (with its id, at the last level), in the segment's row
+    /// order; `copy` for a second copy (in the copies' order).
+    Row { row: usize, level: usize, copy: bool },
+}
+
+impl std::fmt::Display for Damage {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Damage::Section(name) => write!(f, "proven segment: the {name} do not match their checksum"),
+            Damage::List { list, sketches: false } => write!(f, "proven segment: list {list}'s offsets do not match their checksum"),
+            Damage::List { list, sketches: true } => write!(f, "proven segment: list {list}'s sketches do not match their checksum"),
+            Damage::Row { row, level, copy } => write!(f, "proven segment: {} {row} at level {level} does not match its checksum", if *copy { "copy" } else { "row" }),
+        }
+    }
+}
 
 /// What a segment's distances mean.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +115,8 @@ pub struct Segment<'a> {
     /// The centres' leading coordinates again, made by the first `encode` that may use them
     /// (`scan::Lead`): held here, never stored. (Made only where a kernel reads them: x86.)
     pub(crate) lead: std::sync::OnceLock<Option<scan::Lead>>,
+    /// The stored checksums of what a search reads (`MAGIC_07`), if the segment keeps them.
+    pub(crate) checks: Option<check::Checks<'a>>,
 }
 
 /// A sign bit for each of a row's leading coordinates and four 16-bit numbers, sixteen rows to a
@@ -235,7 +268,7 @@ fn strided<'a, T>(bytes: &'a [u8], table: &[u64], section: usize, stride: usize,
 /// host that stores the segment in pieces reads to name its rows without reading the rest.
 pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
     let word = |i: usize| head.get(8 * i..8 * i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(|| bad("too short"));
-    if ![MAGIC, MAGIC_04, MAGIC_06].contains(&(word(0)? as u64)) {
+    if ![MAGIC, MAGIC_04, MAGIC_06, MAGIC_07].contains(&(word(0)? as u64)) {
         return Err(bad("not a segment"));
     }
     Ok((word(FIXED + 12)?, word(FIXED + 13)?))
@@ -246,17 +279,29 @@ pub const HEAD_BYTES: usize = 8 * (FIXED + 14);
 
 impl<'a> Segment<'a> {
     /// Reads a segment from bytes aligned to 8. Checks the header and that every array fits; reads
-    /// nothing else.
-    // ponytail: no checksums yet; add a CRC per section before a host trusts bytes from disk.
+    /// nothing else. A segment with read checks (`MAGIC_07`) has its header and section table
+    /// checked against their checksum here (once: what is read of them is kept), and every other
+    /// unit when a search reads it (`Scratch::damage`).
     pub fn from_bytes(bytes: &'a [u8]) -> io::Result<Self> {
+        Self::parse(bytes, true)
+    }
+
+    /// Whether the segment keeps read checks (`MAGIC_07`): its searches check what they read.
+    pub fn checked(&self) -> bool {
+        self.checks.is_some()
+    }
+
+    /// `from_bytes`; `verify` false skips the header's checksum (for `check::seal`, which writes it).
+    pub(crate) fn parse(bytes: &'a [u8], verify: bool) -> io::Result<Self> {
         if bytes.len() < 8 * FIXED || bytes.as_ptr() as usize % 8 != 0 {
             return Err(bad("too short or not aligned to 8 bytes"));
         }
         // SAFETY: at least FIXED aligned words (checked above).
         let h = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), FIXED) };
-        if ![MAGIC, MAGIC_04, MAGIC_06].contains(&h[0]) {
+        if ![MAGIC, MAGIC_04, MAGIC_06, MAGIC_07].contains(&h[0]) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a proven segment, or one from another format version"));
         }
+        let records = h[0] == MAGIC_06 || h[0] == MAGIC_07;
         let (n, d, dp, lists, cd, nlevels) = (h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize, h[5] as usize, h[6] as usize);
         let metric = match h[7] {
             0 => Metric::L2,
@@ -266,7 +311,7 @@ impl<'a> Segment<'a> {
         if nlevels == 0 || nlevels > MAX_LEVELS || dp % 16 != 0 || dp == 0 || cd > dp || cd == 0 || cd % 16 != 0 || lists == 0 {
             return Err(bad("inconsistent header"));
         }
-        let sections = 12 + 4 * nlevels;
+        let sections = 12 + 4 * nlevels + if h[0] == MAGIC_07 { check::SECTIONS } else { 0 };
         if bytes.len() < 8 * (FIXED + 2 * sections) {
             return Err(bad("truncated section table"));
         }
@@ -288,7 +333,7 @@ impl<'a> Segment<'a> {
             shape.push((lo, hi, bits));
             lo = hi;
         }
-        if h[0] == MAGIC_06 {
+        if records {
             // A row's record: its numbers for every level, then its codes for every level. (Every
             // sum checked: a damaged header may say anything.)
             let widths = shape.iter().map(|&(lo, hi, bits)| (hi - lo).checked_mul(bits).map(|x| x / 8)).collect::<Option<Vec<usize>>>().ok_or_else(|| bad("a level's width"))?;
@@ -339,7 +384,20 @@ impl<'a> Segment<'a> {
             return Err(bad("arrays do not fit the header"));
         }
         let empty = (0..lists).filter(|&i| off[i] == off[i + 1] && copies.off[i] == copies.off[i + 1]).map(|i| i as u32).collect();
-        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new() })
+        let checks = if h[0] == MAGIC_07 {
+            let at = 12 + 4 * nlevels;
+            let c = check::Checks { small: view(bytes, t, at)?, lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)? };
+            if c.small.len() != check::SMALL || c.lists.len() != lists || Some(c.rows.len()) != n.checked_mul(nlevels) || Some(c.copies.len()) != n2.checked_mul(nlevels) {
+                return Err(bad("the checksums do not fit the header"));
+            }
+            if verify && check::crc(&[&bytes[..8 * (FIXED + 2 * sections)]]) as u64 != c.small[check::HEAD] {
+                return Err(bad("the header and section table do not match their checksum"));
+            }
+            Some(c)
+        } else {
+            None
+        };
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks })
     }
 
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`
