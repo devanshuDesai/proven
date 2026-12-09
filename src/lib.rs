@@ -436,10 +436,11 @@ impl<'a> Segment<'a> {
     pub fn off(&self) -> &[u64] {
         self.off
     }
-    /// The largest |row - mean| among the built rows, rounded up. Every bound a search hands out
-    /// owes something to the largest such length among the rows it reads (built and added), so a
-    /// row added farther out than this can change what a search of other lists returns
-    /// (`Scratch::lists_read`).
+    /// The largest |row - mean| among the segment's rows, rounded up. Every bound a search hands
+    /// out owes something to the largest such length among the rows it reads (the segment's and
+    /// those added), so a row added farther out than this can change what a search of other lists
+    /// returns (`Scratch::lists_used`). A fold's segment keeps the largest of its segment's and
+    /// the added rows' (`Model::bmax` is the least).
     pub fn bmax(&self) -> f64 {
         self.bmax
     }

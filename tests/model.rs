@@ -218,6 +218,32 @@ fn k2_reencode_keeps_exactness() {
 }
 
 #[test]
+fn k4_reencode_without_the_farthest_row_keeps_bmax() {
+    // A row added no farther out than `Model::bmax` changes no search of other lists (a host's
+    // serializable locks rely on it), so every segment of a model keeps a bmax at least that
+    // large: one made again without its farthest row too, and the fold that leaves the row out.
+    for (n, d, metric) in [(20_000, 64, Metric::L2), (20_000, 100, Metric::Cosine)] {
+        let b = built(n, d, metric, 13 + d as u64);
+        let model_words = b.model_words();
+        let model = Model::from_bytes(bytes(&model_words)).unwrap();
+        let seg = b.segment();
+        assert_eq!(model.bmax(), seg.bmax());
+        let row_of = b.row_of_place();
+        let norm = |p: usize| seg.encode(&b.rows[row_of[p] * d..][..d]).unwrap().norm as f64;
+        let far = (0..n).max_by(|&a, &c| norm(a).partial_cmp(&norm(c)).unwrap()).unwrap();
+        let rest = (0..n).filter(|&p| p != far).map(norm).fold(0f64, f64::max);
+        assert!(rest < model.bmax(), "{metric:?}: the farthest row sets bmax ({rest} of {})", model.bmax());
+        let order: Vec<u32> = (0..n as u32).filter(|&p| p as usize != far).collect();
+        let (again, present) = reencode(&b, &model, 2, &order, 5000, false, None);
+        assert_eq!(Segment::from_bytes(bytes(&again)).unwrap().bmax(), model.bmax(), "{metric:?}: made again");
+        let f = folded(&again, &present);
+        let f = Segment::from_bytes(bytes(&f)).unwrap();
+        assert_eq!(f.rows(), n - 1);
+        assert_eq!(f.bmax(), model.bmax(), "{metric:?}: folded without the row");
+    }
+}
+
+#[test]
 fn k3_model_encode_is_segment_encode() {
     let b = built(30_000, 96, Metric::L2, 5);
     let seg = b.segment();

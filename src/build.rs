@@ -970,7 +970,8 @@ pub(crate) struct Coder<'m> {
     /// Rotate by a plain loop instead of the GEMM (another order of summation, as another CPU's
     /// GEMM may use): a test of what that changes.
     pub(crate) plain: bool,
-    bmax: f64,
+    /// The largest |row - mean| of the rows given (or more: `Model::reencoder`).
+    pub(crate) bmax: f64,
     given: usize,
     sk_numbers: Vec<[f32; 4]>, // by place, until their largest are known
 }

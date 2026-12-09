@@ -190,6 +190,12 @@ impl<'a> Model<'a> {
     pub fn lists(&self) -> usize {
         self.seg.lists()
     }
+    /// The built segment's `Segment::bmax`. A fold's segment keeps the largest of its segment's and
+    /// the added rows', so every segment folded from the built one has one at least this large: a
+    /// row added no farther out changes no search's (`Scratch::lists_used`).
+    pub fn bmax(&self) -> f64 {
+        self.seg.bmax
+    }
     pub fn metric(&self) -> Metric {
         self.seg.metric
     }
@@ -257,7 +263,10 @@ impl<'a> Model<'a> {
         let cd = seg.cd;
         let decoded = seg.cent.codes.iter().enumerate().map(|(i, &c)| c as f32 * seg.step[i % cd]).collect();
         let basis64 = seg.basis.iter().map(|&v| v as f64).collect();
-        let coder = Coder::new(words, seg.metric, seg.kappa, seg.mean, basis64, seg.step, levels, bits, decoded, seg.cent.meta, &self.off, &self.sk_off, sk, None);
+        let mut coder = Coder::new(words, seg.metric, seg.kappa, seg.mean, basis64, seg.step, levels, bits, decoded, seg.cent.meta, &self.off, &self.sk_off, sk, None);
+        // The built segment's bmax, at least, whatever rows are given: every segment of the model
+        // keeps one as large (`Model::bmax`). Given every row, it is what the build found.
+        coder.bmax = seg.bmax;
         Ok(Reencoder { coder, out, ids, list_of, present: vec![0u64; n.div_ceil(64)] })
     }
 

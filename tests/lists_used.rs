@@ -1,5 +1,5 @@
-//! `Scratch::lists_read`: the lists a search of some of them read. Rows added to any other list
-//! (one that holds built rows, with rows no farther from the mean than the built rows) change
+//! `Scratch::lists_used`: the lists a search of some of them read, and those it passed over as
+//! empty. Rows added to any other list, no farther from the mean than the segment's rows, change
 //! nothing it returns, bit for bit; a row added to a list it read can. A database host locks those
 //! lists under serializable transactions in place of the whole index.
 
@@ -54,35 +54,49 @@ fn rows_added_to_lists_a_search_did_not_read_change_nothing() {
         let seg = segment(&words);
         let (off, lists) = (seg.off(), seg.lists());
         let holds = |l: usize| off[l + 1] > off[l];
-        let encoded: Vec<Encoded> = rows[n * d..(n + added) * d].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        // The rows added: from the data, and every 15th one made to land in a list that holds no
+        // built row (midway between rows of two clusters), so that some lists hold added rows only.
+        let mut vecs: Vec<f32> = rows[n * d..(n + added) * d].to_vec();
+        let midway = (0..n - 1).map(|i| (0..d).map(|j| (rows[i * d + j] + rows[(i + 1) * d + j]) / 2.0).collect::<Vec<f32>>());
+        let made: Vec<Vec<f32>> = midway.filter(|v| seg.encode(v).is_some_and(|e| !holds(e.list as usize) && e.norm as f64 <= seg.bmax())).take(added / 15).collect();
+        assert!(made.len() >= 40, "{metric:?}: {} rows made for empty lists", made.len());
+        made.iter().enumerate().for_each(|(k, v)| vecs[15 * k * d..][..d].copy_from_slice(v));
+        let encoded: Vec<Encoded> = vecs.chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
         // rows added before the searches (half of them), and candidates for rows added after
         let (before, after) = encoded.split_at(added / 2);
         let first: Vec<(u64, &Encoded)> = before.iter().enumerate().map(|(i, e)| ((n + i) as u64, e)).collect();
         let x1 = extra(&seg, &first);
         let mut scratch = Scratch::default();
-        let (mut searches, mut moved_in) = (0, 0);
+        // the lists that hold no row, built or added: passed over by every search of some lists
+        let mut added_to = vec![false; lists];
+        before.iter().for_each(|e| added_to[e.list as usize] = true);
+        let empty: Vec<u32> = (0..lists as u32).filter(|&l| !holds(l as usize) && !added_to[l as usize]).collect();
+        let (mut searches, mut moved_in, mut grown) = (0, 0, 0);
         for (qi, q) in rows[(n + added) * d..].chunks_exact(d).enumerate() {
             for probes in [4, 16, 64] {
                 for tail in [0.5, 1.0] {
                     let tol = Tolerance::default();
                     let hits = seg.search_also(q, 10, probes, tol, None, tail, &[(&x1, None)], &mut scratch);
-                    let read: Vec<u32> = scratch.lists_read().expect("a search of some lists names them").to_vec();
+                    let used: Vec<u32> = scratch.lists_used().expect("a search of some lists names them").to_vec();
                     let mut set = vec![false; lists];
-                    read.iter().for_each(|&l| set[l as usize] = true);
-                    assert!(read.len() >= probes && read.len() < lists, "{metric:?} query {qi}: {} lists read for {probes}", read.len());
-                    assert!(read.iter().all(|&l| holds(l as usize)), "{metric:?}: only lists with rows are read");
-                    // rows added to lists it did not read, that hold rows, no farther out than the built rows
+                    used.iter().for_each(|&l| set[l as usize] = true);
+                    let read = used.len() - empty.len();
+                    assert!(read >= probes && used.len() < lists, "{metric:?} query {qi}: {read} lists read for {probes}");
+                    assert!(used[..read].iter().all(|&l| !empty.contains(&l)) && used[read..] == empty[..], "{metric:?}: the lists read, then every empty one");
+                    // rows added to lists it did not use (some of which hold only added rows), no
+                    // farther out than the segment's rows
                     let later: Vec<(u64, &Encoded)> = after
                         .iter()
                         .enumerate()
-                        .filter(|(_, e)| !set[e.list as usize] && holds(e.list as usize) && e.norm as f64 <= seg.bmax())
+                        .filter(|(_, e)| !set[e.list as usize] && e.norm as f64 <= seg.bmax())
                         .map(|(i, e)| ((n + added / 2 + i) as u64, e))
                         .collect();
+                    grown += later.iter().filter(|(_, e)| !holds(e.list as usize)).count();
                     assert!(later.len() > after.len() / 2, "{metric:?}: {} of {} rows go elsewhere", later.len(), after.len());
                     let x2 = extra(&seg, &later);
                     let again = seg.search_also(q, 10, probes, tol, None, tail, &[(&x1, None), (&x2, None)], &mut scratch);
                     assert_eq!(again, hits, "{metric:?} query {qi}, {probes} lists, tail {tail}: rows added elsewhere changed the search");
-                    assert_eq!(scratch.lists_read(), Some(&read[..]), "{metric:?}: the same lists read");
+                    assert_eq!(scratch.lists_used(), Some(&used[..]), "{metric:?}: the same lists used");
                     // the query itself, added: its list is read, and the search returns it first
                     let own = seg.encode(q).unwrap();
                     if set[own.list as usize] {
@@ -96,16 +110,28 @@ fn rows_added_to_lists_a_search_did_not_read_change_nothing() {
             }
         }
         assert!(moved_in * 10 >= searches * 9, "{metric:?}: the query's own list was read in {moved_in} of {searches} searches");
+        assert!(!empty.is_empty() && grown > 0, "{metric:?}: {} empty lists; {grown} rows added to lists with added rows only", empty.len());
+        // A row added to an empty list moves the list among the nearest: a search for the row reads
+        // the list and finds it, where the same search without it passed the list over (which is
+        // why a host locks the empty lists too).
+        let (i, lone) = after.iter().enumerate().find(|(_, e)| empty.contains(&e.list)).expect("a row bound for an empty list");
+        let q = &vecs[(added / 2 + i) * d..][..d];
+        seg.search_also(q, 10, 4, Tolerance::default(), None, 0.5, &[(&x1, None)], &mut scratch);
+        let used = scratch.lists_used().unwrap().to_vec();
+        let read = used.len() - empty.len();
+        assert!(!used[..read].contains(&lone.list) && used[read..].contains(&lone.list), "{metric:?}: the row's list passed over as empty");
+        let x4 = extra(&seg, &[(u64::MAX, lone)]);
+        let found = seg.search_also(q, 10, 4, Tolerance::default(), None, 0.5, &[(&x1, None), (&x4, None)], &mut scratch);
+        assert_eq!(found.first().map(|h| h.id), Some(u64::MAX), "{metric:?}: the row in its once empty list is found first");
         // Every list, a radius, or a filter: no list named.
-        let q = &rows[(n + added) * d..][..d];
         seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, &[(&x1, None)], &mut scratch);
-        assert_eq!(scratch.lists_read(), None, "every list");
+        assert_eq!(scratch.lists_used(), None, "every list");
         seg.search_also(q, 10, lists, Tolerance::default(), None, 0.5, &[(&x1, None)], &mut scratch);
-        assert_eq!(scratch.lists_read(), None, "as many lists as there are");
+        assert_eq!(scratch.lists_used(), None, "as many lists as there are");
         let all = vec![u64::MAX; n.div_ceil(64)];
         seg.search_also(q, 10, 16, Tolerance::default(), Some(&all), 0.5, &[(&x1, None)], &mut scratch);
-        assert_eq!(scratch.lists_read(), None, "a filter");
+        assert_eq!(scratch.lists_used(), None, "a filter");
         seg.within_also(q, 0.5, Tolerance::default(), None, &[(&x1, None)], &mut scratch);
-        assert_eq!(scratch.lists_read(), None, "a radius");
+        assert_eq!(scratch.lists_used(), None, "a radius");
     }
 }
