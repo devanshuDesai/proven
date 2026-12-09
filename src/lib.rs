@@ -436,6 +436,13 @@ impl<'a> Segment<'a> {
     pub fn off(&self) -> &[u64] {
         self.off
     }
+    /// The largest |row - mean| among the built rows, rounded up. Every bound a search hands out
+    /// owes something to the largest such length among the rows it reads (built and added), so a
+    /// row added farther out than this can change what a search of other lists returns
+    /// (`Scratch::lists_read`).
+    pub fn bmax(&self) -> f64 {
+        self.bmax
+    }
     /// Rows in the longest list: what a `Scratch` is sized for.
     pub fn longest_list(&self) -> usize {
         self.off.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0)

@@ -410,6 +410,30 @@ pub struct Scratch {
     /// The lists' first levels and sketches are read in runs, which the system reads ahead by
     /// itself; asking for them too gained nothing.)
     pub advise: Option<fn(&[u8])>,
+    /// The lists the last search read, if it read some of them (`lists_read`).
+    read: Vec<u32>,
+    read_some: bool,
+}
+
+impl Scratch {
+    /// The lists the last search made with these buffers read, if it read some of them and was
+    /// given no filter (`include` None): the nearest `probes` lists that hold rows. `None` if it
+    /// read every list, was given a filter (which lists it reads on to then depends on how many
+    /// kept rows each holds), searched within a radius, or ruled on rows without reading lists (a
+    /// query too far out for bounds).
+    ///
+    /// What such a search returns depends on the rows of these lists, and on rows elsewhere only
+    /// through: which lists hold rows (a list with none is ranked past every other, so a row added
+    /// to one can move it among the nearest); the largest |row - mean| of the built rows and every
+    /// added row (`Segment::bmax` for the built ones), which every bound owes something to; and how
+    /// many lists hold rows (the share read, which moves `tail` toward 1). So a row added to a list that holds rows, and no farther from
+    /// the mean than the built rows, changes nothing for it unless its list is named here. A host
+    /// whose transactions must be serializable can lock these lists (and, for every such search,
+    /// rows added to an empty list or farther out than `Segment::bmax`) in place of the whole
+    /// index.
+    pub fn lists_read(&self) -> Option<&[u32]> {
+        self.read_some.then_some(&self.read[..])
+    }
 }
 
 /// What a query needs per level: int8 weights and the multipliers of the row's numbers.
@@ -1705,6 +1729,7 @@ impl Segment<'_> {
     /// `radius`, everything within it (the bar is fixed from the start).
     #[allow(clippy::too_many_arguments)]
     fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        scratch.read_some = false; // (until it is known which lists it reads: `lists_read`)
         let asked = tail;
         let Tail { share: tail, hedge, half_basis } = tail;
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
@@ -1835,7 +1860,7 @@ impl Segment<'_> {
         }
 
         let lists = self.lists();
-        let Scratch { alive, rows: included, picked, held, holders, swept, outlasted, finished, passed, past, seen, reach, keys, advise } = scratch;
+        let Scratch { alive, rows: included, picked, held, holders, swept, outlasted, finished, passed, past, seen, reach, keys, advise, read: lists_read, read_some } = scratch;
         // Rank the lists. Their centres are kept as rows keep their first level, so this is the same
         // sweep: the weights of the leading coordinates as int8, one dot product a centre, and
         // |centre|^2 / 2 - <A, centre> orders them by distance. (Rounding only reorders near-ties.)
@@ -2056,6 +2081,13 @@ impl Segment<'_> {
         // asked for, all of them or fewer: what `every` lists, the lists that hold rows to read, is
         // not a search of some lists.)
         let to_read = order.len();
+        // (the lists it reads, all of them, for `Scratch::lists_read`: only a sparse filter's
+        // search leaves any out below, and a search under a filter names none)
+        if include.is_none() && radius.is_none() && to_read < lists {
+            lists_read.clear();
+            lists_read.extend(order.iter().map(|o| o.1 as u32));
+            *read_some = true;
+        }
         let seeds = if radius.is_some() { 0 } else { (to_read / SEED_SHARE).max(8).min(to_read) };
         let mut seeded = 0; // (the lists that go first: more than `seeds` where some tie at the edge)
         if seeds > 0 {
