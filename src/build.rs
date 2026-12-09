@@ -203,21 +203,34 @@ impl Rows for Slice<'_> {
 /// `rows` of `x` as f64, scaled to unit length for cosine, minus `mean` if given; an error if one
 /// is not finite. `v` holds a row as it is read.
 pub(crate) fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut Vec<f64>) -> io::Result<()> {
-    out.clear();
-    for r in rows {
-        x.row(r, v);
-        if v.iter().any(|v| !v.is_finite()) {
-            return Err(invalid("vectors must be finite".into()));
-        }
-        let v = &*v;
-        let scale = match metric {
-            Metric::L2 => 1.0,
-            Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
-        };
-        match mean {
-            Some(m) => out.extend(v.iter().zip(m).map(|(&x, &m)| x as f64 * scale - m as f64)),
-            None => out.extend(v.iter().map(|&x| x as f64 * scale)),
-        }
+    let rows: Vec<usize> = rows.into_iter().collect();
+    let d = v.len();
+    // (every float is written below: a buffer used before is not zeroed again)
+    out.truncate(rows.len() * d);
+    out.resize(rows.len() * d, 0.0);
+    // Rows are made one by one, each by the same sums in the same order, so a row's floats do not
+    // depend on the threads; but its sum of squares is a chain of additions the compiler may not
+    // reorder, so many rows take a thread each.
+    if rows.len() < 64 {
+        return out.chunks_exact_mut(d).zip(&rows).try_for_each(|(o, &r)| block_row(x, r, metric, mean, v, o));
+    }
+    out.par_chunks_exact_mut(d).zip(rows.par_iter()).try_for_each_init(|| vec![0f32; d], |v, (o, &r)| block_row(x, r, metric, mean, v, o))
+}
+
+/// Row `r` of `x`, as `block` makes it, into `out`.
+fn block_row(x: &(impl Rows + ?Sized), r: usize, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut [f64]) -> io::Result<()> {
+    x.row(r, v);
+    if v.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("vectors must be finite".into()));
+    }
+    let v = &*v;
+    let scale = match metric {
+        Metric::L2 => 1.0,
+        Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
+    };
+    match mean {
+        Some(m) => out.iter_mut().zip(v.iter().zip(m)).for_each(|(o, (&x, &m))| *o = x as f64 * scale - m as f64),
+        None => out.iter_mut().zip(v).for_each(|(o, &x)| *o = x as f64 * scale),
     }
     Ok(())
 }
@@ -974,6 +987,19 @@ pub(crate) struct Coder<'m> {
     pub(crate) bmax: f64,
     given: usize,
     sk_numbers: Vec<[f32; 4]>, // by place, until their largest are known
+    /// The buffers of `add`, kept for its next call: new ones' pages would each be faulted in again.
+    bufs: Option<CoderBufs>,
+}
+
+/// `Coder::add`'s buffers: a block's rows, rotated rows, and their codes, numbers and sketches.
+struct CoderBufs {
+    buf: Vec<f64>,
+    v: Vec<f32>,
+    rot: Vec<f64>,
+    row_codes: Vec<i8>,
+    row_numbers: Vec<f32>,
+    row_bits: Vec<u8>,
+    row_sketch: Vec<[f32; 4]>,
 }
 
 impl<'m> Coder<'m> {
@@ -982,7 +1008,7 @@ impl<'m> Coder<'m> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(words: Vec<u64>, metric: Metric, kappa: f64, mean: &'m [f32], basis64: Vec<f64>, step: &'m [f32], levels: Vec<usize>, bits: Vec<usize>, decoded: Vec<f32>, cent_meta: &'m [[f32; 4]], off: &'m [u64], sk_off: &'m [u64], sk: usize, cancel: Option<&'m AtomicBool>) -> Coder<'m> {
         let n = *off.last().unwrap() as usize;
-        Coder { words, metric, kappa, mean, basis64, step, levels, bits, decoded, cent_meta, off, sk_off, sk, cancel, plain: false, bmax: 0.0, given: 0, sk_numbers: vec![[0f32; 4]; if sk > 0 { n } else { 0 }] }
+        Coder { words, metric, kappa, mean, basis64, step, levels, bits, decoded, cent_meta, off, sk_off, sk, cancel, plain: false, bmax: 0.0, given: 0, sk_numbers: vec![[0f32; 4]; if sk > 0 { n } else { 0 }], bufs: None }
     }
 
     /// Floats of a row.
@@ -999,9 +1025,15 @@ impl<'m> Coder<'m> {
         let (d, dp, nl, sk) = (self.mean.len(), self.levels.iter().sum::<usize>(), self.levels.len(), self.sk);
         let cd = self.decoded.len() / self.cent_meta.len().max(1);
         let (copies_at, sketch_at, block_bytes) = (7 + 2 * nl, 10 + 4 * nl, 2 * sk + 128);
-        let (mut buf, mut v, mut rot) = (Vec::with_capacity(BLOCK * d), vec![0f32; d], vec![0f64; BLOCK * dp]);
-        let (mut row_codes, mut row_numbers) = (vec![0i8; BLOCK * dp], vec![0f32; BLOCK * (3 * nl + 1)]);
-        let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
+        let CoderBufs { mut buf, mut v, mut rot, mut row_codes, mut row_numbers, mut row_bits, mut row_sketch } = self.bufs.take().unwrap_or_else(|| CoderBufs {
+            buf: Vec::with_capacity(BLOCK * d),
+            v: vec![0f32; d],
+            rot: vec![0f64; BLOCK * dp],
+            row_codes: vec![0i8; BLOCK * dp],
+            row_numbers: vec![0f32; BLOCK * (3 * nl + 1)],
+            row_bits: vec![0u8; BLOCK * (sk / 8)],
+            row_sketch: vec![[0f32; 4]; BLOCK],
+        });
         let (mut rows, mut rs) = (rows.into_iter(), Vec::with_capacity(BLOCK));
         loop {
             rs.clear();
@@ -1012,7 +1044,7 @@ impl<'m> Coder<'m> {
             check(self.cancel)?;
             block(input, rs.iter().copied(), self.metric, Some(self.mean), &mut v, &mut buf)?;
             let placed: Vec<Placed> = rs.iter().map(|&r| at(r)).collect();
-            let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
+            let norms: Vec<f64> = buf.par_chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
             self.bmax = norms.iter().fold(self.bmax, |m, n2| m.max(n2.sqrt()));
             let y = &mut rot[..rs.len() * dp];
             if self.plain {
@@ -1068,6 +1100,7 @@ impl<'m> Coder<'m> {
             }
             self.given += rs.len();
         }
+        self.bufs = Some(CoderBufs { buf, v, rot, row_codes, row_numbers, row_bits, row_sketch });
         Ok(())
     }
 
