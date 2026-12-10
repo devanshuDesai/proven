@@ -558,6 +558,43 @@ mod tests {
     }
 
     #[test]
+    fn ids_written_in_after_the_build_are_sealed_by_reseal() {
+        for sums in [false, true] {
+            let (n, d) = (3000, 48);
+            let rows = data(n, d, 11);
+            let places: Vec<u64> = (0..n as u64).collect();
+            let mut o = BuildOptions::default();
+            (o.metric, o.lists, o.check_sums) = (Metric::Cosine, 30, sums);
+            let mut built = words(&build(&rows, d, &places, &o).unwrap());
+            // The host's ids, written in where the places are.
+            let bytes = view_mut(&mut built);
+            let (at, count) = crate::ids_at(&bytes[..crate::HEAD_BYTES]).unwrap();
+            assert_eq!(count, n);
+            for p in 0..n {
+                let slot = &mut bytes[at + 8 * p..][..8];
+                let i = u64::from_ne_bytes(slot.try_into().unwrap());
+                slot.copy_from_slice(&(1_000_000 + 7 * i).to_ne_bytes());
+            }
+            let query = |q: usize| &rows[q * d..][..d];
+            {
+                let seg = Segment::from_bytes(view(&built)).unwrap();
+                let mut sc = Scratch::default();
+                assert!(seg.search(query(5), 3, 0, Tolerance::default(), None, &mut sc).is_empty());
+                assert!(matches!(sc.damage(), Some(Damage::Row { .. })), "ids changed and not sealed: {:?}", sc.damage());
+            }
+            crate::reseal(view_mut(&mut built)).unwrap();
+            let seg = Segment::from_bytes(view(&built)).unwrap();
+            assert!(seg.checked() && seg.checks.as_ref().unwrap().sum == sums);
+            let mut sc = Scratch::default();
+            for q in (0..n).step_by(97) {
+                let hits = seg.search(query(q), 3, 0, Tolerance::default(), None, &mut sc);
+                assert_eq!(sc.damage(), None);
+                assert_eq!(hits[0].id, 1_000_000 + 7 * q as u64, "row {q} is its own nearest");
+            }
+        }
+    }
+
+    #[test]
     fn a_damaged_byte_in_any_unit_a_search_reads_is_reported() {
         damage_is_reported(false);
     }

@@ -278,6 +278,19 @@ pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
 /// Bytes of a segment's start that hold what `ids_at` reads.
 pub const HEAD_BYTES: usize = 8 * (FIXED + 14);
 
+/// Makes a segment's read checks (`MAGIC_07`) again, of the kind it has, after its host changed
+/// bytes they cover: a host that builds with each row named by its place and writes its own ids in
+/// after (at `ids_at`) calls this next, or every search that reads a row's last level reports it
+/// damaged. Bytes it writes the checks over are trusted as they are. A segment without read checks
+/// is left as it is.
+pub fn reseal(bytes: &mut [u8]) -> io::Result<()> {
+    if bytes.get(..8) != Some(&MAGIC_07.to_le_bytes()[..]) {
+        return Ok(());
+    }
+    let sum = Segment::parse(bytes, false)?.checks.as_ref().is_none_or(|c| c.sum);
+    check::seal(bytes, sum)
+}
+
 impl<'a> Segment<'a> {
     /// Reads a segment from bytes aligned to 8. Checks the header and that every array fits; reads
     /// nothing else. A segment with read checks (`MAGIC_07`) has its header and section table
