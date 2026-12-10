@@ -21,7 +21,11 @@
 //! CRC-32C (Castagnoli) of every unit's bytes in order, as the SSE 4.2 instruction computes it
 //! (`_mm_crc32_u64`, 8 bytes an instruction, chosen when the program runs; a table otherwise). Long
 //! units are done in three independent runs combined after (as Mark Adler's crc32c.c does it),
-//! since the instruction takes three cycles but can start one a cycle.
+//! since the instruction takes three cycles but can start one a cycle; or, where the machine has
+//! 512-bit carry-less products (VPCLMULQDQ), from 256 bytes on by folding (`folded`: 64 bytes a
+//! few instructions, none waiting for the last, where the instruction does 8 bytes a cycle at
+//! best): the same CRC, of the same bytes, for the larger sections a search checks whole (the
+//! lists' offsets under a filter, the basis where it rotates with it).
 //!
 //! Or sums (`KIND_SUMS`, `BuildOptions::check_sums`) for the units the searches read most of: the
 //! rows, the sketch blocks and the centres (the rest keep CRCs). A unit's words are its 32-bit
@@ -246,7 +250,7 @@ unsafe fn hard(c: u32, data: &[u8]) -> u32 {
 }
 
 /// a b modulo the polynomial, both reflected (zlib's multmodp). `a` is not zero.
-fn multmodp(a: u32, mut b: u32) -> u32 {
+const fn multmodp(a: u32, mut b: u32) -> u32 {
     let (mut m, mut p) = (1u32 << 31, 0u32);
     loop {
         if a & m != 0 {
@@ -264,17 +268,22 @@ fn multmodp(a: u32, mut b: u32) -> u32 {
 /// What `len` zero bytes do to a register, as four tables of a byte each.
 struct Shift([[u32; 256]; 4]);
 
+/// x^e modulo the polynomial, reflected (bit 31 is x^0), by squaring.
+const fn xpow(mut e: u64) -> u32 {
+    let (mut p, mut sq) = (1u32 << 31, 1u32 << 30);
+    while e != 0 {
+        if e & 1 != 0 {
+            p = multmodp(sq, p);
+        }
+        sq = multmodp(sq, sq);
+        e >>= 1;
+    }
+    p
+}
+
 impl Shift {
     fn new(len: usize) -> Shift {
-        // x^(8 len) modulo the polynomial, by squaring
-        let (mut p, mut sq, mut e) = (1u32 << 31, 1u32 << 30, 8 * len);
-        while e != 0 {
-            if e & 1 != 0 {
-                p = multmodp(sq, p);
-            }
-            sq = multmodp(sq, sq);
-            e >>= 1;
-        }
+        let p = xpow(8 * len as u64);
         Shift(std::array::from_fn(|j| std::array::from_fn(|v| multmodp(p, (v as u32) << (8 * j)))))
     }
     #[inline(always)]
@@ -320,13 +329,111 @@ unsafe fn hard3(mut c: u32, mut data: &[u8]) -> u32 {
     hard(c, data)
 }
 
+/// The two words that move a 128-bit piece of data `bits` bits on, as `folded` multiplies them: a
+/// piece is its first 64 bits, a, and its last 64, b (as loaded: a in the low word), the data
+/// a x^64 + b with its first bit the highest power (as CRC-32C reads it, reflected); moved on, it
+/// is a x^(bits + 64) + b x^bits, which is the same modulo the polynomial as a K + b L, K and L
+/// those powers reduced. A carry-less product of two words reflected comes out one place short
+/// (bit i of each counts x^(63 - i), and bit m of the product x^(126 - m)), so the words are those
+/// powers less one, each a 32-bit remainder in the high half of its word (bit 32 + i counts
+/// x^(31 - i), as bit i of the remainder does). The product, under 96 bits, adds into the piece
+/// `bits` on.
+#[cfg(target_arch = "x86_64")]
+const fn fold_words(bits: u64) -> [u64; 2] {
+    [(xpow(bits + 63) as u64) << 32, (xpow(bits - 1) as u64) << 32]
+}
+
+/// `fold_words` for a vector's four pieces moved on four vectors (2,048 bits), and one (512).
+#[cfg(target_arch = "x86_64")]
+const FOLD_FOUR: [u64; 2] = fold_words(2048);
+#[cfg(target_arch = "x86_64")]
+const FOLD_ONE: [u64; 2] = fold_words(512);
+
+/// Data from this many bytes is folded (`folded`) where the machine can.
+#[cfg(target_arch = "x86_64")]
+const FOLD_FROM: usize = 256;
+
+/// Whether the machine has 512-bit carry-less products (and AVX-512 F) for `folded` (`NARROW` in
+/// tests: without, as a machine without AVX-512).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_clmul() -> bool {
+    #[cfg(test)]
+    if NARROW.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("vpclmulqdq"))
+}
+
+/// `x` moved on as `k` says (`fold_words`, in each 128-bit piece), plus `next`.
+///
+/// # Safety
+/// AVX-512 F and VPCLMULQDQ.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn fold_on(x: std::arch::x86_64::__m512i, k: std::arch::x86_64::__m512i, next: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    _mm512_ternarylogic_epi64::<0x96>(_mm512_clmulepi64_epi128::<0x00>(x, k), _mm512_clmulepi64_epi128::<0x11>(x, k), next)
+}
+
+/// `hard` by folding, for data of `FOLD_FROM` bytes or more: the register is added into the first
+/// 32 bits (they meet the same powers), four vectors of data are moved on over the next four at a
+/// time (`fold_words`), carry-less products of 64 by 32 bits that are independent of each other
+/// (where a CRC instruction waits for the last), then the four onto the last and on over the
+/// vectors left one at a time. What is left stands for all the data before it, in place of the
+/// last whole vector: the register is that vector's CRC from 0, then the bytes after it.
+///
+/// # Safety
+/// The machine has SSE 4.2, AVX-512 F and VPCLMULQDQ.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2,avx512f,vpclmulqdq")]
+unsafe fn folded(c: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    debug_assert!(data.len() >= FOLD_FROM);
+    let (p, len) = (data.as_ptr(), data.len());
+    let four = _mm512_broadcast_i32x4(_mm_set_epi64x(FOLD_FOUR[1] as i64, FOLD_FOUR[0] as i64));
+    let one = _mm512_broadcast_i32x4(_mm_set_epi64x(FOLD_ONE[1] as i64, FOLD_ONE[0] as i64));
+    // SAFETY (each load): 64 bytes from o, with o + 64 <= len.
+    macro_rules! load {
+        ($o:expr) => {
+            _mm512_loadu_si512(p.add($o).cast())
+        };
+    }
+    let mut x = [_mm512_xor_si512(load!(0), _mm512_zextsi128_si512(_mm_cvtsi32_si128(c as i32))), load!(64), load!(128), load!(192)];
+    let mut o = 256;
+    while o + 256 <= len {
+        x[0] = fold_on(x[0], four, load!(o));
+        x[1] = fold_on(x[1], four, load!(o + 64));
+        x[2] = fold_on(x[2], four, load!(o + 128));
+        x[3] = fold_on(x[3], four, load!(o + 192));
+        o += 256;
+    }
+    let mut y = fold_on(fold_on(fold_on(x[0], one, x[1]), one, x[2]), one, x[3]);
+    while o + 64 <= len {
+        y = fold_on(y, one, load!(o));
+        o += 64;
+    }
+    let mut last = [0u8; 64];
+    _mm512_storeu_si512(last.as_mut_ptr().cast(), y);
+    hard(hard(0, &last), &data[o..])
+}
+
 /// The register after `data` (no inversion at either end).
 #[inline]
 pub(crate) fn update(c: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if hardware() {
-        // SAFETY: the machine has SSE 4.2 (just asked).
-        return unsafe { if data.len() >= 3 * SHORT { hard3(c, data) } else { hard(c, data) } };
+        // SAFETY: the machine has SSE 4.2 (just asked), and for `folded` AVX-512 F and VPCLMULQDQ.
+        return unsafe {
+            if data.len() >= FOLD_FROM && has_clmul() {
+                folded(c, data)
+            } else if data.len() >= 3 * SHORT {
+                hard3(c, data)
+            } else {
+                hard(c, data)
+            }
+        };
     }
     soft(c, data)
 }
@@ -739,7 +846,7 @@ fn has_vnni() -> bool {
 #[cfg(test)]
 pub(crate) static NARROW_VNNI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tests set this to take the paths of a machine without AVX-512 (`wide`).
+/// Tests set this to take the paths of a machine without AVX-512 (`wide`; for CRCs, `has_clmul`).
 #[cfg(test)]
 pub(crate) static NARROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1971,12 +2078,26 @@ mod tests {
         assert_eq!(crc(&[b"123456789"]), 0xE306_9283);
         assert_eq!(crc(&[&[0u8; 32]]), 0x8A91_36AA);
         let data: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-        for len in [0, 1, 7, 8, 9, 255, 767, 768, 769, 3 * 8192 - 1, 3 * 8192, 3 * 8192 + 777, 100_000] {
-            let want = !soft(!0, &data[..len]);
-            assert_eq!(crc(&[&data[..len]]), want, "{len} bytes");
-            // in pieces anywhere
-            let cut = len / 3;
-            assert_eq!(crc(&[&data[..cut], &data[cut..len]]), want, "{len} bytes in two");
+        // (with and without the folding path, from any byte: lengths about each step of each path)
+        let paths = Paths::hold();
+        for narrow in [false, true] {
+            paths.set(narrow, false);
+            let lens = [0, 1, 7, 8, 9, 63, 64, 65, 255, 256, 257, 319, 320, 321, 511, 512, 513, 575, 576, 767, 768, 769, 1023, 1024, 1025, 3 * 8192 - 1, 3 * 8192, 3 * 8192 + 777, 99_990];
+            for len in lens.into_iter().chain(1000..1400) {
+                for start in [0, 1, 3, 8] {
+                    let data = &data[start..start + len];
+                    let want = !soft(!0, data);
+                    assert_eq!(crc(&[data]), want, "{len} bytes from {start}, narrow {narrow}");
+                    // in pieces anywhere
+                    let cut = len / 3;
+                    assert_eq!(crc(&[&data[..cut], &data[cut..]]), want, "{len} bytes in two, narrow {narrow}");
+                }
+            }
+            // a register that is not all ones, and runs of ones and zeros
+            for fill in [0u8, 0xff] {
+                let same = vec![fill; 4096];
+                assert_eq!(update(0x1234_5678, &same), soft(0x1234_5678, &same), "fill {fill}, narrow {narrow}");
+            }
         }
     }
 }
