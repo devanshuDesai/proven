@@ -4944,6 +4944,7 @@ mod tests {
         let mut bad: Vec<String> = Vec::new();
         let (mut searches, mut kept_path_used) = (0usize, 0usize);
         let (mut found_new, mut found_old, mut asked) = (0usize, 0usize, 0usize); // (true neighbours among the rows a search that need not prove returns)
+        let (mut closed_new, mut closed_old) = (0usize, 0usize); // (and such searches that end with a closing row)
         for (ci, (name, o)) in configs.iter().enumerate() {
             // (built from the first n rows; the rest are added)
             let rows = cluster_rows(n + added, d, 0x9e37_79b9 + ci as u64);
@@ -5012,6 +5013,8 @@ mod tests {
                                     asked += top.len();
                                     found_new += top.iter().filter(|t| new.iter().any(|h| h.id == t.1)).count();
                                     found_old += top.iter().filter(|t| old.iter().any(|h| h.id == t.1)).count();
+                                    closed_new += new.iter().any(|h| !h.upper.is_finite()) as usize;
+                                    closed_old += old.iter().any(|h| !h.upper.is_finite()) as usize;
                                 }
                                 // the contract, of the new search
                                 let mut ids: Vec<u64> = new.iter().map(|h| h.id).collect();
@@ -5063,7 +5066,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("{searches} searches, {kept_path_used} with answers that differ from the lists' in some way; {} faults; searches that need not prove returned {found_new} of {asked} true neighbours, through the lists {found_old}", bad.len());
+        eprintln!("{searches} searches, {kept_path_used} with answers that differ from the lists' in some way; {} faults; searches that need not prove returned {found_new} of {asked} true neighbours, through the lists {found_old}; {closed_new} of them closed with a row ruled out, through the lists {closed_old}", bad.len());
         for b in bad.iter().take(30) {
             eprintln!("{b}");
         }
