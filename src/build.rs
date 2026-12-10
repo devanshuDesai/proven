@@ -92,11 +92,16 @@ pub struct BuildOptions {
     /// keep its kind (`CheckKind`).
     pub checks: bool,
     /// With `checks`: the rows, sketch blocks and centres get sums instead of CRCs (`check`), which
-    /// a search adds up as it reads them, for all the rows it reads of a level at once. They catch
-    /// every error of one or two bits, and rows swapped, in what a search reads at once; a CRC
-    /// catches more (every 3-bit error in a unit). On by default. On Cohere 1M, against no
-    /// checks, CRCs made searches of 64 to 256 lists 40% to 43% slower and exact ones 103%; sums
-    /// 21% to 33%, and 40%.
+    /// the kernels add up as they read them, for all the rows a search reads of a level at once.
+    /// They catch every error of one or two bits, and rows swapped, in what a search reads at
+    /// once; errors of three or four bits and random bytes only all but surely (a 32-bit word
+    /// replaced by random bits keeps its sum about one time in 2^21.5), where a CRC catches every
+    /// error of up to three bits in a unit and misses random bytes one time in 2^32. They take 8
+    /// bytes a row and level to a CRC's 4 (Cohere 1M: 633 MB, 620 MB with CRCs, 608 MB without
+    /// checks). On by default. On Cohere 1M, against no checks (one binary, runs alternated
+    /// ABCCBA three times), CRCs made searches of 64 to 256 lists 29% to 64% slower and exact ones
+    /// 116%; sums 6% to 18%, and 16%. Alternated batch by batch in one process, which is steadier:
+    /// sums 11% to 14%, and 13% to 15%.
     pub check_sums: bool,
 }
 
@@ -633,15 +638,16 @@ pub(crate) fn bytes_of<T>(v: &[T]) -> &[u8] {
 /// from a row's to the next's is a record. The copies keep a section a level.
 ///
 /// With `checks` other than none (and `records`), `MAGIC_07`: after those sections, the read
-/// checks' (`check`): the sections read whole, per list (four u32 for CRCs, four u64 for sums), per
-/// row and per copy (a u32 a level for CRCs, a u64 for sums), which `check::seal` fills once the
-/// rest is written.
+/// checks' (`check`): the sections read whole, per list (four u32 for CRCs, eight u64 for sums),
+/// per row and per copy (a u32 a level for CRCs, a u64 for sums), which `check::seal` fills once
+/// the rest is written.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, records: bool, kind: CheckKind) -> (Vec<u64>, usize) {
     let (d, dp, lists, cd, nl) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize, levels.len());
     let row = |i: usize| levels[i] * bits[i] / 8; // code bytes a row
     let checks = kind != CheckKind::None && records;
-    let wide = if kind == CheckKind::Sums { 2 } else { 1 }; // (u64s, not u32s)
+    // (per list four u32 for CRCs, eight u64 for sums: `check::Stored`; per row and level a u32 or a u64)
+    let (list_bytes, unit_bytes) = if kind == CheckKind::Sums { (64, 8) } else { (16, 4) };
     let sections = 12 + 4 * nl + if checks { crate::check::SECTIONS } else { 0 };
     let mut words = vec![0u64; FIXED + 2 * sections];
     words[..8].copy_from_slice(&head);
@@ -691,9 +697,9 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
     put!(&mut words, sketch_bytes, sketch_bytes);
     if checks {
         put!(&mut words, 8 * crate::check::SMALL, crate::check::SMALL);
-        put!(&mut words, 16 * wide * lists, lists);
-        put!(&mut words, 4 * wide * n * nl, n * nl);
-        put!(&mut words, 4 * wide * n2 * nl, n2 * nl);
+        put!(&mut words, list_bytes * lists, lists);
+        put!(&mut words, unit_bytes * n * nl, n * nl);
+        put!(&mut words, unit_bytes * n2 * nl, n2 * nl);
     }
     assert_eq!(next, sections);
     (words, at)

@@ -25,30 +25,52 @@
 //!
 //! Or sums (`KIND_SUMS`, `BuildOptions::check_sums`) for the units the searches read most of: the
 //! rows, the sketch blocks and the centres (the rest keep CRCs). A unit's words are its 32-bit
-//! words, each of its pieces padded with zeros to whole 64-byte vectors; word p (counted over the
-//! padded pieces) has the multiplier k_p = 2 m(p) + 1, m a one-to-one map of the numbers below
-//! 2^31 (`coef`), so every multiplier is odd and no two places share one. The unit's sum is
-//! h = sum k_p w_p modulo 2^64, each product the whole 64 bits of 32 x 32 (`vpmuludq`). A group of
+//! words, each of its pieces padded with zeros to whole 64-byte vectors; word p is counted over the
+//! padded pieces. A word is read as two signed 16-bit halves, lo and hi (little-endian), and its
+//! lane is s = lo + 45 hi (`lane`; |s| < 46 * 2^15 < 2^21), as vpmaddwd or vpdpwssd computes it for
+//! sixteen words into 32-bit lanes. Word p has the multiplier m_p, a prime between 2^30 and 2^31,
+//! no two places the same (`mults`). The unit's sum is h = sum m_p s_p modulo 2^64. A group of
 //! units read together (the rows of a level a search reads, the centres, a list's sketch blocks),
 //! unit u being row u (centre u, block u), is checked by two numbers (`Sums`): A = sum h_u and
-//! B = sum u h_u, modulo 2^64, against the same of the stored h_u. What that catches, in a group:
-//! - any one or two flipped bits. A flip changes a word by +-2^j (j < 32), and its unit's sum by
-//!   +-k_p 2^j, which is not 0 and under 2^63 in size; two flips in different places change A by
-//!   +-k_p 2^i +- k_q 2^j, under 2^64 in size, so 0 modulo 2^64 only if 0, only if
-//!   k_p 2^i = k_q 2^j, which for odd multipliers needs i = j and k_p = k_q: the same place;
-//! - the same bit flipped up in one unit and down in another at the same place (A as it was): B
-//!   moves by +-k_p 2^j (u - v), whose factors of two number j + (those of u - v) < 64 in groups of
-//!   fewer than 2^32 units: not 0;
+//! B = sum u h_u, modulo 2^64, against the same of the stored h_u (or, for the first level of a
+//! list's rows and copies, against the list's stored (A, B): `Stored::Sums`).
+//!
+//! A kernel adds a group's lanes up per place before it multiplies (`wide::Run`): per 64-byte place
+//! a vector of lane sums S and of Fletcher's second sums T (T += S a unit), exact in 32 bits for
+//! `CHUNK` units (|S| < 2^26, |T| < 2^30), then multiplied by the place's primes (vpmuldq) into A
+//! and B once a chunk and where a run of consecutive units ends (B over a run is end A - F, F from
+//! T: `Sums::add_run`). So a row costs one vpdpwssd per 64 bytes and one addition per 64 bytes; the
+//! multiplies are a chunk's. A CRC-32C is a chain of dependent steps per unit; these are not. The
+//! kernels that rank the centres and read the first two levels (lists whole, or rows here and
+//! there) add the rows' sums in the same pass, from the registers their loads filled, the rows a
+//! stream (`stream`: the k-th row read is unit k, the stored sums moved to match by
+//! `Sums::shifted`); sketch blocks are added up right after their sweep, still in cache (`blocks`);
+//! rows read one at a time past the second level are checked one at a time (`unit`).
+//!
+//! What the sums catch, in a group (the lane is linear in the word's bits: bit i of lo moves s by
+//! +-2^i, bit i of hi by +-45 2^i, the sign bits 15 and 31 included):
+//! - any change of one word that flips one to four of its bits: its lane changes. Checked over
+//!   every set of up to four of the 32 bits and every value they had before (a test); for one bit
+//!   it is plain, for two it needs 45 not a power of two nor 2^x +- 1, for three and four that 45
+//!   is not a signed sum of three powers of two nor 45 (2^y +- 1) one of two;
+//! - any error confined to two words whose lanes change by a and b, not both 0 (so: every 1-bit
+//!   and 2-bit error, bit 31 of two words included, and two flips at the same place of two units,
+//!   the same way or opposite ways; |a|, |b| < 2^22 and m_p a is under 2^53 in size). At two
+//!   places p and q (of one unit or two): A moves by m_p a + m_q b, under 2^54 in size, so 0
+//!   modulo 2^64 only if 0, only if m_p divides m_q b, only if m_p divides b (distinct primes),
+//!   only if b = 0 (|b| < m_p), and then a = 0. At one place p of units u and v: A moves by
+//!   m_p (a + b), 0 only if b = -a; B then moves by m_p a (u - v), whose factors of two number at
+//!   most 21 + (those of u - v) < 64 in groups of fewer than 2^32 units: not 0;
 //! - two units swapped (A as it was): B moves by (u - v)(h_v - h_u), 0 only if the two sums agree
 //!   in their low 64 - (factors of two of u - v) bits; never when the units differ in one word
-//!   (their sums then differ by k_p times a number under 2^32), else about one time in 2^32 for
-//!   units 2^32 apart, far less for nearer ones.
-//! Damage the sums miss must leave both A and B as they were; for random bytes that is about one
-//! time in 2^64. A CRC-32C catches all of the above too, and more (every 3-bit error in a unit),
-//! but each unit is a chain of dependent steps, where a kernel adds a group's sums up as it reads
-//! the rows (`scan::x86`): each 64 bytes a shift, two multiplies and two additions, and one
-//! addition a row (B over a run of consecutive rows is end A - F, F Fletcher's second sum:
-//! `Sums::add_run`).
+//!   whose lanes differ (their sums then differ by m_p times a number under 2^22), else about one
+//!   time in 2^32 for units 2^32 apart, far less for nearer ones.
+//! What the sums miss must leave A and B as they were. A word's lane keeps 21 of its 32 bits'
+//! worth, so a word replaced by random bits keeps its lane about one time in 2^21.5 (five or more
+//! bits flipped in the one word); random bytes over two words or more, about one time in 2^43 or
+//! less, and damage to several units must also keep B. The tests count none missed of 3-bit and
+//! 4-bit errors anywhere or in one unit, runs of 512 and 4096 random bytes and swapped 4 KiB pages.
+//! A CRC-32C catches every error of up to 3 bits in a unit and misses random bytes one time in 2^32.
 
 use crate::{CheckKind, Level, Segment, FIXED};
 use std::sync::OnceLock;
@@ -78,6 +100,11 @@ pub(crate) const KIND_CRC: u64 = 0;
 /// (1 was a draft's sums of 32 bits, which missed errors these catch: a reader refuses it.)
 pub(crate) const KIND_SUMS: u64 = 2;
 pub(crate) const SMALL: usize = 16;
+/// A list's words with sums (`Stored::Sums`): its offsets' CRC, its sketch blocks' sums (A then B),
+/// its rows' first level's (A, B) and its copies' (A, B).
+pub(crate) const LIST_DIR: usize = 0;
+pub(crate) const LIST_SKETCH: usize = 1;
+pub(crate) const LIST_FIRST: usize = 3;
 pub(crate) const SLOT_NAMES: [&str; 11] = ["mean", "basis", "steps", "centres' codes", "centres' numbers", "copies' rows", "header", "lists' offsets", "copies' offsets", "sketches' offsets", "ids"];
 
 /// A segment's stored checksums (`MAGIC_07`).
@@ -93,9 +120,10 @@ pub(crate) enum Stored<'a> {
     /// Per list its offsets' CRC, its sketch blocks' CRC and two words spare; per row a CRC a
     /// level, rows[r * nl + level]; the copies' the same.
     Crc { lists: &'a [[u32; 4]], rows: &'a [u32], copies: &'a [u32] },
-    /// Per list its offsets' CRC, its sketch blocks' sums (A, B) and a word spare; per row a sum a
-    /// level, rows[r * nl + level]; the copies' the same.
-    Sums { lists: &'a [[u64; 4]], rows: &'a [u64], copies: &'a [u64] },
+    /// Per list (`LIST_*`) its offsets' CRC, its sketch blocks' sums (A, B), its rows' sums at the
+    /// first level (A, B), its copies' the same and a word spare; per row a sum a level,
+    /// rows[r * nl + level]; the copies' the same.
+    Sums { lists: &'a [[u64; 8]], rows: &'a [u64], copies: &'a [u64] },
 }
 
 impl Checks<'_> {
@@ -114,7 +142,27 @@ impl Checks<'_> {
     pub(crate) fn dir(&self, list: usize) -> u32 {
         match self.stored {
             Stored::Crc { lists, .. } => lists[list][0],
-            Stored::Sums { lists, .. } => lists[list][0] as u32,
+            Stored::Sums { lists, .. } => lists[list][LIST_DIR] as u32,
+        }
+    }
+
+    /// A list's rows' (store `s`: 0 the rows, 1 the copies) stored sums at the first level.
+    #[inline]
+    pub(crate) fn first(&self, s: usize, list: usize) -> Sums {
+        match self.stored {
+            Stored::Sums { lists, .. } => Sums { a: lists[list][LIST_FIRST + 2 * s], b: lists[list][LIST_FIRST + 2 * s + 1] },
+            Stored::Crc { .. } => Sums::default(),
+        }
+    }
+
+    /// Where store `s`'s stored checksum of row r at level li is (`prefetch` it ahead).
+    #[inline(always)]
+    pub(crate) fn row_at(&self, s: usize, nl: usize, li: usize, r: usize) -> *const u8 {
+        match (self.stored, s) {
+            (Stored::Crc { rows, .. }, 0) => rows.as_ptr().wrapping_add(r * nl + li).cast(),
+            (Stored::Crc { copies, .. }, _) => copies.as_ptr().wrapping_add(r * nl + li).cast(),
+            (Stored::Sums { rows, .. }, 0) => rows.as_ptr().wrapping_add(r * nl + li).cast(),
+            (Stored::Sums { copies, .. }, _) => copies.as_ptr().wrapping_add(r * nl + li).cast(),
         }
     }
 
@@ -310,9 +358,8 @@ pub(crate) fn sketch_bytes<'a>(seg: &Segment<'a>, list: usize) -> &'a [u8] {
     seg.sketch.as_ref().map_or(&[][..], |s| &s.blocks[s.off[list] as usize * s.block_bytes()..s.off[list + 1] as usize * s.block_bytes()])
 }
 
-/// The multiplier of a unit's word p (`Sums`): 2 m(p) + 1, m three rounds of an odd multiply and
-/// a shifted xor on the numbers below 2^31, each round one-to-one there. Odd, and no two places
-/// below 2^31 alike.
+/// A one-to-one map of the numbers below 2^31 (three rounds of an odd multiply and a shifted xor,
+/// each one-to-one there), times 2 plus 1: where word p's multiplier (`mults`) starts its search.
 #[inline]
 pub(crate) const fn coef(p: usize) -> u32 {
     const M: u32 = (1 << 31) - 1;
@@ -326,12 +373,71 @@ pub(crate) const fn coef(p: usize) -> u32 {
     x << 1 | 1
 }
 
-/// The multipliers of places 0, 1, ...: at least `len` of them (made once for each power of two).
-pub(crate) fn coefs(len: usize) -> &'static [u32] {
+/// a^e modulo n (n below 2^32).
+fn pow_mod(a: u64, mut e: u64, n: u64) -> u64 {
+    let (mut x, mut b) = (1u64, a % n);
+    while e > 0 {
+        if e & 1 == 1 {
+            x = x * b % n;
+        }
+        b = b * b % n;
+        e >>= 1;
+    }
+    x
+}
+
+/// Whether n (below 2^32) is prime: Miller and Rabin's test to the bases 2, 7 and 61, which is
+/// exact below 4,759,123,141 (Jaeschke).
+pub(crate) fn prime(n: u64) -> bool {
+    if n < 2 || n % 2 == 0 {
+        return n == 2;
+    }
+    let (mut d, mut r) = (n - 1, 0);
+    while d % 2 == 0 {
+        (d, r) = (d / 2, r + 1);
+    }
+    'base: for a in [2u64, 7, 61] {
+        if a % n == 0 {
+            continue;
+        }
+        let mut x = pow_mod(a, d, n);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..r {
+            x = x * x % n;
+            if x == n - 1 {
+                continue 'base;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// The multipliers of words 0, 1, ... (`Sums`): at least `len` of them, made once for each power
+/// of two. Word p's is the first prime from 2^30 + (the low 30 bits of `coef(p)` / 2) up (past
+/// 2^31 going on from 2^30) that no word before it has: distinct primes between 2^30 and 2^31,
+/// spread at random over them, the same for word p in every table.
+pub(crate) fn mults(len: usize) -> &'static [u32] {
     static TABLES: [OnceLock<Box<[u32]>>; 32] = [const { OnceLock::new() }; 32];
     let class = len.max(1 << 10).next_power_of_two().trailing_zeros() as usize;
-    assert!(class < 32, "a unit of fewer than 2^31 words");
-    TABLES[class].get_or_init(|| (0..1usize << class).map(coef).collect())
+    assert!(class < 24, "a unit of fewer than 2^24 words");
+    TABLES[class].get_or_init(|| {
+        let mut used = std::collections::HashSet::with_capacity(1 << class);
+        (0..1usize << class)
+            .map(|p| {
+                let mut m = (1u64 << 30) | (coef(p) as u64 >> 1 & ((1 << 30) - 1)) | 1;
+                while !(prime(m) && used.insert(m)) {
+                    m += 2;
+                    if m >= 1 << 31 {
+                        m = (1 << 30) + 1;
+                    }
+                }
+                m as u32
+            })
+            .collect()
+    })
 }
 
 /// The 64-byte vectors of a unit's pieces, each padded to whole vectors.
@@ -340,10 +446,23 @@ fn vecs(spans: &[&[u8]]) -> usize {
     spans.iter().map(|s| s.len().div_ceil(64)).sum()
 }
 
-/// The multipliers a unit of these pieces' shape reads (`wide::vector` reads one past the last).
+/// The multipliers a unit of these pieces' shape reads (`wide::times` reads one past the last).
 #[inline(always)]
-pub(crate) fn coefs_for(spans: &[&[u8]]) -> &'static [u32] {
-    coefs(16 * vecs(spans) + 1)
+pub(crate) fn mults_for(spans: &[&[u8]]) -> &'static [u32] {
+    mults(16 * vecs(spans) + 1)
+}
+
+/// What a word's high half is weighed at in its lane (`lane`).
+pub(crate) const HI: i64 = 45;
+
+/// A word's lane: its two halves as signed 16-bit numbers (little-endian), lo + 45 hi. Under
+/// 46 * 2^15 in size. Any one to four bits flipped in the word change it: the halves change by
+/// sums of distinct powers of two, neither zero alone, and 45 is none of the ratios that would
+/// let them cancel (not 2^x +- 1, not a sum of three signed powers of two, and 45 (2^y +- 1) is
+/// never 2^x +- 1 for x, y below 16).
+#[inline(always)]
+pub(crate) fn lane(b: [u8; 4]) -> i64 {
+    i16::from_le_bytes([b[0], b[1]]) as i64 + HI * i16::from_le_bytes([b[2], b[3]]) as i64
 }
 
 /// A group of units' sums added up (`check`'s notes): A = sum h_u and B = sum u h_u, modulo 2^64.
@@ -370,17 +489,30 @@ impl Sums {
         self.a = self.a.wrapping_add(a);
         self.b = self.b.wrapping_add((end as u64).wrapping_mul(a).wrapping_sub(f));
     }
+
+    /// Two groups' sums as one's.
+    #[inline(always)]
+    pub(crate) fn join(&mut self, other: Sums) {
+        self.a = self.a.wrapping_add(other.a);
+        self.b = self.b.wrapping_add(other.b);
+    }
+
+    /// The sums of the same units each d places on (unit u weighed by u + d in B): B + d A.
+    #[inline(always)]
+    pub(crate) fn shifted(self, d: i64) -> Sums {
+        Sums { a: self.a, b: self.b.wrapping_add((d as u64).wrapping_mul(self.a)) }
+    }
 }
 
-/// `unit` a word at a time; `k` holds its multipliers.
-fn unit_soft(spans: &[&[u8]], k: &[u32]) -> u64 {
+/// `unit` a word at a time; `m` holds its multipliers.
+pub(crate) fn unit_soft(spans: &[&[u8]], m: &[u32]) -> u64 {
     let (mut h, mut p) = (0u64, 0usize);
     for span in spans {
         for chunk in span.chunks(64) {
             for (j, w) in chunk.chunks(4).enumerate() {
                 let mut b = [0u8; 4];
                 b[..w.len()].copy_from_slice(w);
-                h = h.wrapping_add(k[p + j] as u64 * u32::from_le_bytes(b) as u64);
+                h = h.wrapping_add((m[p + j] as i64).wrapping_mul(lane(b)) as u64);
             }
             p += 16;
         }
@@ -388,37 +520,71 @@ fn unit_soft(spans: &[&[u8]], k: &[u32]) -> u64 {
     h
 }
 
+/// Units a group adds up as lanes (`wide::Run`) before they are multiplied out: a unit's lane is
+/// under 46 * 2^15 in size, so 32 units' running sum is under 2^25.6 and Fletcher's second sum
+/// (528 units' worth) under 2^29.6, both exact in 32 bits.
+pub(crate) const CHUNK: usize = 32;
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod wide {
+    use super::{Sums, CHUNK, HI};
     use std::arch::x86_64::*;
 
-    /// `acc` (eight sums modulo 2^64) plus the products of x's sixteen words with the multipliers
-    /// at `k`: the even words by vpmuludq as they lie, the odd ones shifted down, their multipliers
-    /// read one word on (so k[16] is read too).
+    /// The weights of a lane's two halves, as vpmaddwd and vpdpwssd take them (`super::lane`).
+    pub(crate) const PAIR: i32 = 1 | (HI as i32) << 16;
+
+    /// The sixteen lanes of x (`super::lane`), each a signed 32-bit number.
     ///
     /// # Safety
-    /// AVX-512 F; k[0..17] readable.
+    /// AVX-512 BW.
     #[inline(always)]
-    pub(crate) unsafe fn vector(acc: __m512i, x: __m512i, k: *const u32) -> __m512i {
-        let even = _mm512_mul_epu32(x, _mm512_loadu_si512(k.cast()));
-        let odd = _mm512_mul_epu32(_mm512_srli_epi64::<32>(x), _mm512_loadu_si512(k.add(1).cast()));
+    pub(crate) unsafe fn lanes(x: __m512i) -> __m512i {
+        _mm512_madd_epi16(x, _mm512_set1_epi32(PAIR))
+    }
+
+    /// `acc` (eight sums modulo 2^64) plus the 64-bit products of the sixteen signed lanes of `s`
+    /// with the multipliers at `m`: the even lanes by vpmuldq as they lie, the odd ones shifted
+    /// down, their multipliers read one word on (so m[16] is read too).
+    ///
+    /// # Safety
+    /// AVX-512 F; m[0..17] readable.
+    #[inline(always)]
+    pub(crate) unsafe fn times(acc: __m512i, s: __m512i, m: *const u32) -> __m512i {
+        let even = _mm512_mul_epi32(s, _mm512_loadu_si512(m.cast()));
+        let odd = _mm512_mul_epi32(_mm512_srli_epi64::<32>(s), _mm512_loadu_si512(m.add(1).cast()));
         _mm512_add_epi64(acc, _mm512_add_epi64(even, odd))
+    }
+
+    /// `acc` plus x's sixteen words' products (`super::unit`).
+    ///
+    /// # Safety
+    /// AVX-512 F and BW; m[0..17] readable.
+    #[inline(always)]
+    pub(crate) unsafe fn vector(acc: __m512i, x: __m512i, m: *const u32) -> __m512i {
+        times(acc, lanes(x), m)
+    }
+
+    /// The bytes of a 64-byte vector, `left` of them at most, by a masked load (zeros past them).
+    ///
+    /// # Safety
+    /// AVX-512 BW; `left` bytes readable at `at` (or 64 if more).
+    #[inline(always)]
+    pub(crate) unsafe fn load(at: *const u8, left: usize) -> __m512i {
+        if left >= 64 { _mm512_loadu_si512(at.cast()) } else { _mm512_maskz_loadu_epi8((1u64 << left) - 1, at.cast()) }
     }
 
     /// A unit's products (`super::unit`) added to `acc`.
     ///
     /// # Safety
-    /// AVX-512 F and BW; `k` holds the unit's multipliers (`super::coefs_for`).
+    /// AVX-512 F and BW; `m` holds the unit's multipliers (`super::mults_for`).
     #[inline(always)]
-    pub(crate) unsafe fn unit(mut acc: __m512i, k: *const u32, spans: &[&[u8]]) -> __m512i {
+    pub(crate) unsafe fn unit(mut acc: __m512i, m: *const u32, spans: &[&[u8]]) -> __m512i {
         let mut p = 0;
         for span in spans {
             let (at, n) = (span.as_ptr(), span.len());
             let mut o = 0;
             while o < n {
-                let left = n - o;
-                let x = if left >= 64 { _mm512_loadu_si512(at.add(o).cast()) } else { _mm512_maskz_loadu_epi8((1u64 << left) - 1, at.add(o).cast()) };
-                acc = vector(acc, x, k.add(p));
+                acc = vector(acc, load(at.add(o), n - o), m.add(p));
                 (o, p) = (o + 64, p + 16);
             }
         }
@@ -433,11 +599,149 @@ pub(crate) mod wide {
     pub(crate) unsafe fn total(x: __m512i) -> u64 {
         _mm512_reduce_add_epi64(x) as u64
     }
+
+    /// A run of consecutive units of `N` vectors each, added up as lanes: per vector of a unit
+    /// (its place v) the running sum `s[v]` of its lanes and the running sum of that `t[v]`
+    /// (Fletcher's), multiplied out (`times`) only every `CHUNK` units and where the run ends. A
+    /// kernel adds a vector by `add` (or `add_vnni`, one vpdpwssd), then `next` after each unit.
+    pub(crate) struct Run<const N: usize> {
+        s: [__m512i; N],
+        t: [__m512i; N],
+        /// Units since the last multiplying out.
+        count: usize,
+        /// The unit after the last.
+        end: usize,
+    }
+
+    impl<const N: usize> Run<N> {
+        /// # Safety
+        /// AVX-512 F.
+        #[inline(always)]
+        pub(crate) unsafe fn new() -> Self {
+            Run { s: [_mm512_setzero_si512(); N], t: [_mm512_setzero_si512(); N], count: 0, end: usize::MAX }
+        }
+
+        /// Unit u is next: the run so far is multiplied out into `acc` first if u does not follow
+        /// the last unit, or `CHUNK` units are in.
+        ///
+        /// # Safety
+        /// AVX-512 F; m holds 16 N + 1 multipliers.
+        #[inline(always)]
+        pub(crate) unsafe fn start(&mut self, u: usize, acc: &mut Sums, m: *const u32) {
+            if u != self.end || self.count == CHUNK {
+                self.flush(acc, m);
+            }
+            (self.end, self.count) = (u + 1, self.count + 1);
+        }
+
+        /// The unit's vector at place v.
+        ///
+        /// # Safety
+        /// AVX-512 BW.
+        #[inline(always)]
+        pub(crate) unsafe fn add(&mut self, v: usize, x: __m512i) {
+            self.s[v] = _mm512_add_epi32(self.s[v], lanes(x));
+        }
+
+        /// `add` by one vpdpwssd.
+        ///
+        /// # Safety
+        /// AVX-512 VNNI.
+        #[inline(always)]
+        pub(crate) unsafe fn add_vnni(&mut self, v: usize, x: __m512i) {
+            self.s[v] = _mm512_dpwssd_epi32(self.s[v], x, _mm512_set1_epi32(PAIR));
+        }
+
+        /// The unit is in (Fletcher's sums take its running sums).
+        ///
+        /// # Safety
+        /// AVX-512 F.
+        #[inline(always)]
+        pub(crate) unsafe fn next(&mut self) {
+            for v in 0..N {
+                self.t[v] = _mm512_add_epi32(self.t[v], self.s[v]);
+            }
+        }
+
+        /// The units since the last time, multiplied out into `acc` (`Sums::add_run`).
+        ///
+        /// # Safety
+        /// AVX-512 F; m holds 16 N + 1 multipliers.
+        #[inline(always)]
+        pub(crate) unsafe fn flush(&mut self, acc: &mut Sums, m: *const u32) {
+            if self.count == 0 {
+                return;
+            }
+            let (mut a, mut f) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+            for v in 0..N {
+                a = times(a, self.s[v], m.add(16 * v));
+                f = times(f, self.t[v], m.add(16 * v));
+                (self.s[v], self.t[v]) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+            }
+            acc.add_run(self.end, total(a), total(f));
+            self.count = 0;
+        }
+    }
+
+    /// A run of `units` consecutive units of `N` vectors each (`at(k, v)`: where unit k's vector
+    /// v is; `masks`: the bytes each vector holds, all of them `u64::MAX`), added up as `Run`
+    /// does, as `Sums::add_run` takes them: their A and F. Nothing is called between the loads,
+    /// so the sums stay in registers (32 of them hold N = 12).
+    ///
+    /// # Safety
+    /// AVX-512 F and BW, and VNNI if `VNNI`; each vector readable (as `masks` says); at most
+    /// `CHUNK` units; m holds 16 N + 1 multipliers.
+    #[inline(always)]
+    pub(crate) unsafe fn chunk<const N: usize, const VNNI: bool>(units: usize, at: impl Fn(usize, usize) -> *const u8, masks: &[u64; N], m: *const u32) -> (u64, u64) {
+        debug_assert!(units <= CHUNK);
+        let pair = _mm512_set1_epi32(PAIR);
+        let (mut s, mut t) = ([_mm512_setzero_si512(); N], [_mm512_setzero_si512(); N]);
+        for k in 0..units {
+            for v in 0..N {
+                let p = at(k, v);
+                let x = if masks[v] == u64::MAX { _mm512_loadu_si512(p.cast()) } else { _mm512_maskz_loadu_epi8(masks[v], p.cast()) };
+                s[v] = if VNNI { _mm512_dpwssd_epi32(s[v], x, pair) } else { _mm512_add_epi32(s[v], _mm512_madd_epi16(x, pair)) };
+            }
+            for v in 0..N {
+                t[v] = _mm512_add_epi32(t[v], s[v]);
+            }
+        }
+        let (mut a, mut f) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+        for v in 0..N {
+            a = times(a, s[v], m.add(16 * v));
+            f = times(f, t[v], m.add(16 * v));
+        }
+        (total(a), total(f))
+    }
 }
+
+/// Whether the machine has AVX-512 VNNI (vpdpwssd), for `group` (`NARROW_VNNI` in tests: without).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_vnni() -> bool {
+    #[cfg(test)]
+    if NARROW_VNNI.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| is_x86_feature_detected!("avx512vnni"))
+}
+
+/// Tests set this to take the AVX-512 paths without VNNI (`has_vnni`).
+#[cfg(test)]
+pub(crate) static NARROW_VNNI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests set this to take the paths of a machine without AVX-512 (`wide`).
+#[cfg(test)]
+pub(crate) static NARROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the sums go sixteen words at a time (AVX-512).
 #[inline(always)]
 fn wide() -> bool {
+    #[cfg(test)]
+    if NARROW.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         static W: OnceLock<bool> = OnceLock::new();
@@ -447,56 +751,110 @@ fn wide() -> bool {
     false
 }
 
-/// A unit's sum: its pieces' 32-bit words, each piece padded with zeros to whole 64-byte vectors,
-/// each word times its place's multiplier (`coef`), the 64-bit products added up modulo 2^64.
+/// A unit's sum (`check`'s notes): its pieces' 32-bit words, each piece padded with zeros to whole
+/// 64-byte vectors, each word's lane (`lane`) times its place's multiplier (`mults`), the 64-bit
+/// products added up modulo 2^64.
 #[inline]
 pub(crate) fn unit(spans: &[&[u8]]) -> u64 {
-    let k = coefs_for(spans);
+    let m = mults_for(spans);
     #[cfg(target_arch = "x86_64")]
     if wide() {
         #[target_feature(enable = "avx512f,avx512bw")]
-        unsafe fn go(spans: &[&[u8]], k: &[u32]) -> u64 {
-            wide::total(wide::unit(std::arch::x86_64::_mm512_setzero_si512(), k.as_ptr(), spans))
+        unsafe fn go(spans: &[&[u8]], m: &[u32]) -> u64 {
+            wide::total(wide::unit(std::arch::x86_64::_mm512_setzero_si512(), m.as_ptr(), spans))
         }
-        // SAFETY: the machine has AVX-512 F and BW (just asked); k fits the unit.
-        return unsafe { go(spans, k) };
+        // SAFETY: the machine has AVX-512 F and BW (just asked); m fits the unit.
+        return unsafe { go(spans, m) };
     }
-    unit_soft(spans, k)
+    unit_soft(spans, m)
 }
 
+/// Units of a group wider than this many vectors are multiplied out one by one.
+const RUN_VECS: usize = 12;
+
 /// The units `unit(u)` of a group, u in `units` (in any order), their sums added to `acc`. The
-/// units have the same shape. (With AVX-512, a run of consecutive units is added up in registers,
-/// as a kernel does it: `Sums::add_run`.)
+/// units have the same shape. (With AVX-512, a run of consecutive units is added up as lanes, as a
+/// kernel does it: `wide::Run`.)
 #[inline]
-pub(crate) fn group<'u, const N: usize>(acc: &mut Sums, units: impl Iterator<Item = usize>, unit: impl Fn(usize) -> [&'u [u8]; N]) {
+pub(crate) fn group<'u, const S: usize>(acc: &mut Sums, units: impl Iterator<Item = usize>, mut unit: impl FnMut(usize) -> [&'u [u8]; S]) {
+    let mut units = units.peekable();
+    let Some(&first) = units.peek() else { return };
+    let shape: [usize; S] = unit(first).map(|s| s.len());
+    let n = shape.iter().map(|l| l.div_ceil(64)).sum::<usize>();
+    if n == 0 {
+        return; // (units of no bytes: sums of 0)
+    }
+    let m = mults(16 * n + 1);
     #[cfg(target_arch = "x86_64")]
     if wide() {
-        #[target_feature(enable = "avx512f,avx512bw")]
-        unsafe fn go<'u, const N: usize>(acc: &mut Sums, units: impl Iterator<Item = usize>, unit: impl Fn(usize) -> [&'u [u8]; N]) {
-            use std::arch::x86_64::*;
-            let (mut a, mut f, mut next) = (_mm512_setzero_si512(), _mm512_setzero_si512(), usize::MAX);
-            let mut k: &[u32] = &[];
+        // Each vector's piece and place in it, and the bytes it holds.
+        let mut at = [(0usize, 0usize, 0usize); RUN_VECS];
+        let mut v = 0;
+        for (i, &len) in shape.iter().enumerate() {
+            for o in (0..len).step_by(64) {
+                if v < RUN_VECS {
+                    at[v] = (i, o, (len - o).min(64));
+                }
+                v += 1;
+            }
+        }
+        #[inline(always)]
+        unsafe fn body<'u, const N: usize, const S: usize, const VNNI: bool>(acc: &mut Sums, units: impl Iterator<Item = usize>, mut unit: impl FnMut(usize) -> [&'u [u8]; S], at: &[(usize, usize, usize); RUN_VECS], m: *const u32) {
+            let mut run = wide::Run::<N>::new();
             for u in units {
                 let spans = unit(u);
-                if u != next {
-                    acc.add_run(next, wide::total(a), wide::total(f));
-                    (a, f) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+                run.start(u, acc, m);
+                for (v, &(i, o, len)) in at.iter().enumerate().take(N) {
+                    let x = wide::load(spans[i].as_ptr().add(o), len);
+                    if VNNI { run.add_vnni(v, x) } else { run.add(v, x) }
                 }
-                if k.len() < 16 * vecs(&spans) + 1 {
-                    k = coefs_for(&spans);
-                }
-                a = wide::unit(a, k.as_ptr(), &spans);
-                f = _mm512_add_epi64(f, a);
-                next = u + 1;
+                run.next();
             }
-            acc.add_run(next, wide::total(a), wide::total(f));
+            run.flush(acc, m);
         }
-        // SAFETY: the machine has AVX-512 F and BW (just asked).
-        return unsafe { go(acc, units, unit) };
+        // (with VNNI a vector is one vpdpwssd; without, vpmaddwd and an addition: the same lanes)
+        #[target_feature(enable = "avx512f,avx512bw")]
+        unsafe fn madd<'u, const N: usize, const S: usize>(acc: &mut Sums, units: impl Iterator<Item = usize>, unit: impl FnMut(usize) -> [&'u [u8]; S], at: &[(usize, usize, usize); RUN_VECS], m: *const u32) {
+            body::<N, S, false>(acc, units, unit, at, m)
+        }
+        #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+        unsafe fn vnni<'u, const N: usize, const S: usize>(acc: &mut Sums, units: impl Iterator<Item = usize>, unit: impl FnMut(usize) -> [&'u [u8]; S], at: &[(usize, usize, usize); RUN_VECS], m: *const u32) {
+            body::<N, S, true>(acc, units, unit, at, m)
+        }
+        #[inline(always)]
+        unsafe fn run<'u, const N: usize, const S: usize>(acc: &mut Sums, units: impl Iterator<Item = usize>, unit: impl FnMut(usize) -> [&'u [u8]; S], at: &[(usize, usize, usize); RUN_VECS], m: *const u32) {
+            if has_vnni() { vnni::<N, S>(acc, units, unit, at, m) } else { madd::<N, S>(acc, units, unit, at, m) }
+        }
+        #[target_feature(enable = "avx512f,avx512bw")]
+        unsafe fn each<'u, const S: usize>(acc: &mut Sums, units: impl Iterator<Item = usize>, mut unit: impl FnMut(usize) -> [&'u [u8]; S], m: *const u32) {
+            for u in units {
+                acc.add(u, wide::total(wide::unit(std::arch::x86_64::_mm512_setzero_si512(), m, &unit(u))));
+            }
+        }
+        let m = m.as_ptr();
+        // SAFETY: the machine has AVX-512 F and BW (just asked); every unit has the first's shape,
+        // and m holds its multipliers.
+        unsafe {
+            match n {
+                1 => run::<1, S>(acc, units, unit, &at, m),
+                2 => run::<2, S>(acc, units, unit, &at, m),
+                3 => run::<3, S>(acc, units, unit, &at, m),
+                4 => run::<4, S>(acc, units, unit, &at, m),
+                5 => run::<5, S>(acc, units, unit, &at, m),
+                6 => run::<6, S>(acc, units, unit, &at, m),
+                7 => run::<7, S>(acc, units, unit, &at, m),
+                8 => run::<8, S>(acc, units, unit, &at, m),
+                9 => run::<9, S>(acc, units, unit, &at, m),
+                10 => run::<10, S>(acc, units, unit, &at, m),
+                11 => run::<11, S>(acc, units, unit, &at, m),
+                12 => run::<12, S>(acc, units, unit, &at, m),
+                _ => each(acc, units, unit, m),
+            }
+        }
+        return;
     }
     for u in units {
-        let spans = unit(u);
-        acc.add(u, unit_soft(&spans, coefs_for(&spans)));
+        acc.add(u, unit_soft(&unit(u), m));
     }
 }
 
@@ -504,6 +862,105 @@ pub(crate) fn group<'u, const N: usize>(acc: &mut Sums, units: impl Iterator<Ite
 #[inline(always)]
 pub(crate) fn row_spans<'a>(l: &Level<'a>, r: usize, id: Option<&'a u64>) -> [&'a [u8]; 3] {
     [bytes(l.row(r)), bytes(std::slice::from_ref(l.num(r))), id.map_or(&[][..], |id| bytes(std::slice::from_ref(id)))]
+}
+
+/// The units `unit(x)` of `items` as one group, the k-th item unit k whatever its place in the
+/// segment: rows read here and there, or lists' units one list after another, are one run of
+/// consecutive units (`group`), multiplied out once a `CHUNK`. Their stored sums, unit u weighed
+/// by u, are moved to where they stand by `Sums::shifted`.
+#[inline]
+pub(crate) fn stream<'u, const S: usize, X: Copy>(acc: &mut Sums, items: impl Iterator<Item = X> + Clone, mut unit: impl FnMut(X) -> [&'u [u8]; S]) {
+    let count = items.clone().count();
+    let (mut each, mut at, mut item) = (items, usize::MAX, None);
+    // (`group` asks for the units in order, the first twice: the items move on as k does)
+    group(acc, 0..count, |k| {
+        while at != k {
+            item = each.next();
+            at = at.wrapping_add(1);
+        }
+        unit(item.expect("as many items as counted"))
+    });
+}
+
+/// Units of `size` bytes laid end to end in each of `spans` (whole units each), their sums added
+/// to `acc` as `group` adds them: the first span's first unit is unit `at`, and each unit after
+/// it, in that span or the next, the next unit. (Lists' sketch blocks, one list after another:
+/// with AVX-512 the units' vectors are found by adding, not asked for one by one.)
+#[inline]
+pub(crate) fn blocks<'u>(acc: &mut Sums, at: usize, size: usize, spans: impl Iterator<Item = &'u [u8]>) {
+    let n = size.div_ceil(64);
+    if n == 0 {
+        return;
+    }
+    let m = mults(16 * n + 1);
+    #[cfg(target_arch = "x86_64")]
+    if wide() && n <= RUN_VECS {
+        // CHUNK units at a time (`wide::chunk`), their vectors 64 bytes apart, the last one's
+        // bytes `last` (a mask).
+        let last = size - 64 * (n - 1);
+        let last = if last == 64 { u64::MAX } else { (1u64 << last) - 1 };
+        #[inline(always)]
+        unsafe fn body<'u, const N: usize, const VNNI: bool>(acc: &mut Sums, mut k: usize, size: usize, spans: impl Iterator<Item = &'u [u8]>, last: u64, m: *const u32) {
+            let masks: [u64; N] = std::array::from_fn(|v| if v + 1 == N { last } else { u64::MAX });
+            let (mut bases, mut c) = ([std::ptr::null::<u8>(); CHUNK], 0);
+            for span in spans {
+                debug_assert!(span.len() % size == 0);
+                let mut p = span.as_ptr();
+                for _ in 0..span.len() / size {
+                    bases[c] = p;
+                    (p, c) = (p.add(size), c + 1);
+                    if c == CHUNK {
+                        let (a, f) = wide::chunk::<N, VNNI>(c, |k, v| bases[k].add(64 * v), &masks, m);
+                        (k, c) = (k + CHUNK, 0);
+                        acc.add_run(k, a, f);
+                    }
+                }
+            }
+            if c > 0 {
+                let (a, f) = wide::chunk::<N, VNNI>(c, |k, v| bases[k].add(64 * v), &masks, m);
+                acc.add_run(k + c, a, f);
+            }
+        }
+        #[target_feature(enable = "avx512f,avx512bw")]
+        unsafe fn madd<'u, const N: usize>(acc: &mut Sums, k: usize, size: usize, spans: impl Iterator<Item = &'u [u8]>, last: u64, m: *const u32) {
+            body::<N, false>(acc, k, size, spans, last, m)
+        }
+        #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+        unsafe fn vnni<'u, const N: usize>(acc: &mut Sums, k: usize, size: usize, spans: impl Iterator<Item = &'u [u8]>, last: u64, m: *const u32) {
+            body::<N, true>(acc, k, size, spans, last, m)
+        }
+        #[inline(always)]
+        unsafe fn run<'u, const N: usize>(acc: &mut Sums, k: usize, size: usize, spans: impl Iterator<Item = &'u [u8]>, last: u64, m: *const u32) {
+            if has_vnni() { vnni::<N>(acc, k, size, spans, last, m) } else { madd::<N>(acc, k, size, spans, last, m) }
+        }
+        let m = m.as_ptr();
+        // SAFETY: the machine has AVX-512 F and BW (just asked); each unit is `size` bytes, n
+        // vectors, the last `last`'s bytes; m holds their multipliers.
+        unsafe {
+            match n {
+                1 => run::<1>(acc, at, size, spans, last, m),
+                2 => run::<2>(acc, at, size, spans, last, m),
+                3 => run::<3>(acc, at, size, spans, last, m),
+                4 => run::<4>(acc, at, size, spans, last, m),
+                5 => run::<5>(acc, at, size, spans, last, m),
+                6 => run::<6>(acc, at, size, spans, last, m),
+                7 => run::<7>(acc, at, size, spans, last, m),
+                8 => run::<8>(acc, at, size, spans, last, m),
+                9 => run::<9>(acc, at, size, spans, last, m),
+                10 => run::<10>(acc, at, size, spans, last, m),
+                11 => run::<11>(acc, at, size, spans, last, m),
+                _ => run::<12>(acc, at, size, spans, last, m),
+            }
+        }
+        return;
+    }
+    let mut k = at;
+    for span in spans {
+        for u in span.chunks_exact(size) {
+            acc.add(k, unit(&[u]));
+            k += 1;
+        }
+    }
 }
 
 /// `rows` of level `l` (their codes, numbers, and ids if given: the last level's), their sums
@@ -525,9 +982,20 @@ pub(crate) fn sketch_sums(seg: &Segment, list: usize) -> Sums {
     let mut s = Sums::default();
     if let Some(sk) = &seg.sketch {
         let size = sk.block_bytes();
-        group(&mut s, sk.off[list] as usize..sk.off[list + 1] as usize, |b| [&sk.blocks[b * size..][..size]]);
+        blocks(&mut s, sk.off[list] as usize, size, std::iter::once(sketch_bytes(seg, list)));
     }
     s
+}
+
+/// The sums of a list's rows at the first level, of store `s` (0 the segment's rows, 1 their
+/// copies), as a search reads them (with their ids if the first level is the last).
+pub(crate) fn first_sums(seg: &Segment, s: usize, list: usize) -> Sums {
+    let (levels, off, ids) = if s == 0 { (&seg.levels, seg.off, seg.ids) } else { (&seg.copies.levels, seg.copies.off, seg.copies.ids) };
+    let mut sums = Sums::default();
+    if let Some(l) = levels.first() {
+        add_rows(&mut sums, l, (levels.len() == 1).then_some(ids), off[list] as usize..off[list + 1] as usize);
+    }
+    sums
 }
 
 /// Row r's checksum at level `l` (its id with the last level's), of the segment's kind.
@@ -579,6 +1047,14 @@ impl<'a> Segment<'a> {
         };
         crc(MEAN).or_else(|| crc(STEP)).or_else(|| crc(BASIS)).or(centres)
     }
+
+    /// Checks the ids section (`ids`) whole against its checksum: for a host that reads every id
+    /// itself (a search checks only the ids of the rows it reads, with their rows). Damage there
+    /// is `Damage::Section("ids")`; none for a segment without read checks. Reads the ids only.
+    pub fn check_ids(&self) -> Option<crate::Damage> {
+        let c = self.checks.as_ref()?;
+        (crc(&[self.slot_bytes(IDS)]) as u64 != c.small[IDS]).then_some(crate::Damage::Section(SLOT_NAMES[IDS]))
+    }
 }
 
 /// The checksums of a segment `seal` writes: computed from a view of its finished bytes.
@@ -601,9 +1077,9 @@ pub(crate) fn sums(seg: &Segment, sums: bool) -> Sealed {
         small[KIND] = KIND_SUMS;
         let c = centres(seg);
         (small[CENT_CODES], small[CENT_META]) = (c.a, c.b);
-        let lists: Vec<[u64; 4]> = (0..seg.lists()).into_par_iter().map(|l| {
-            let s = sketch_sums(seg, l);
-            [dir_unit(seg, l) as u64, s.a, s.b, 0]
+        let lists: Vec<[u64; 8]> = (0..seg.lists()).into_par_iter().map(|l| {
+            let (s, r, c) = (sketch_sums(seg, l), first_sums(seg, 0, l), first_sums(seg, 1, l));
+            [dir_unit(seg, l) as u64, s.a, s.b, r.a, r.b, c.a, c.b, 0]
         }).collect();
         bytes(&lists).to_vec()
     } else {
@@ -924,7 +1400,7 @@ mod tests {
     #[test]
     fn sums_are_the_same_on_every_path_at_any_width() {
         let mut rng = Rng(99);
-        let data: Vec<u8> = (0..1 << 16).map(|_| rng.next() as u8).collect();
+        let data: Vec<u8> = (0..1 << 17).map(|_| rng.next() as u8).collect();
         // (shapes of a unit's three pieces: codes, numbers, id; past 768 bytes too)
         for shape in [[128usize, 16, 0], [384, 16, 8], [80, 16, 8], [640, 0, 0], [1024, 16, 8], [3072, 16, 0], [6272, 0, 0], [8, 0, 0], [0, 0, 0], [5, 3, 1]] {
             let stride = shape.iter().sum::<usize>() + 13;
@@ -935,9 +1411,9 @@ mod tests {
             let count = (data.len() / stride).min(9);
             for u in 0..count {
                 let spans = unit_of(u);
-                assert_eq!(unit(&spans), unit_soft(&spans, coefs_for(&spans)), "{shape:?}: unit {u}");
+                assert_eq!(unit(&spans), unit_soft(&spans, mults_for(&spans)), "{shape:?}: unit {u}");
             }
-            let by_unit = |units: &[usize]| units.iter().fold(Sums::default(), |mut s, &u| (s.add(u, unit_soft(&unit_of(u), coefs_for(&unit_of(u)))), s).1);
+            let by_unit = |units: &[usize]| units.iter().fold(Sums::default(), |mut s, &u| (s.add(u, unit_soft(&unit_of(u), mults_for(&unit_of(u)))), s).1);
             // in runs, with gaps, in any order
             for units in [(0..count).collect::<Vec<_>>(), vec![0, 1, 2, 5, 6, 8], vec![7, 3, 4, 0], vec![4]] {
                 let mut s = Sums::default();
@@ -950,12 +1426,93 @@ mod tests {
             group(&mut t, 0..count, unit_of);
             assert_eq!(s, t, "{shape:?}: two groups as one");
         }
-        // the multipliers: odd, and distinct over the first 2^20 places
-        let k = coefs(1 << 20);
-        assert!(k.iter().all(|&c| c & 1 == 1) && k[..1000].iter().zip(0..).all(|(&c, p)| c == coef(p)));
-        let mut sorted = k[..1 << 20].to_vec();
+        // runs longer than a chunk, of the widest units a group adds up as lanes and wider
+        for shape in [[64 * RUN_VECS, 0, 0], [64 * RUN_VECS - 8, 16, 8], [64 * RUN_VECS + 4, 0, 0], [16, 0, 0]] {
+            let stride = shape.iter().sum::<usize>();
+            let count = (data.len() / stride).min(3 * CHUNK + 5);
+            let unit_of = |u: usize| -> [&[u8]; 3] {
+                let at = u * stride;
+                [&data[at..][..shape[0]], &data[at + shape[0]..][..shape[1]], &data[at + shape[0] + shape[1]..][..shape[2]]]
+            };
+            let mut s = Sums::default();
+            group(&mut s, 0..count, unit_of);
+            let want = (0..count).fold(Sums::default(), |mut s, u| (s.add(u, unit_soft(&unit_of(u), mults_for(&unit_of(u)))), s).1);
+            assert_eq!(s, want, "{shape:?}: a run of {count}");
+        }
+        // the multipliers: distinct primes between 2^30 and 2^31, the same in every table
+        let m = mults(1 << 14);
+        assert!(m.iter().all(|&m| m > 1 << 30 && prime(m as u64)) && mults(1)[..] == m[..1024]);
+        let mut sorted = m.to_vec();
         sorted.sort_unstable();
         assert!(sorted.windows(2).all(|w| w[0] != w[1]), "no two places share a multiplier");
+        assert!([2u64, 3, 61, 1_000_003, 2_147_483_647].iter().all(|&p| prime(p)) && ![1u64, 9, 561, 1_000_001, 2_147_483_649, 3_215_031_751].iter().any(|&n| prime(n)));
+        // a lane: one to four bits flipped in a word always change it
+        for bits in 1..=4usize {
+            let mut idx = vec![0usize; bits];
+            fn each(idx: &mut [usize], at: usize, from: usize, f: &mut dyn FnMut(&[usize])) {
+                if at == idx.len() {
+                    return f(idx);
+                }
+                for b in from..32 {
+                    idx[at] = b;
+                    each(idx, at + 1, b + 1, f);
+                }
+            }
+            each(&mut idx, 0, 0, &mut |flips| {
+                // every word of these bits' values before (the other bits do not matter: the lane is linear)
+                for before in 0..1u32 << flips.len() {
+                    let w = flips.iter().enumerate().fold(0u32, |w, (i, &b)| w | (before >> i & 1) << b);
+                    let after = flips.iter().fold(w, |w, &b| w ^ 1 << b);
+                    assert_ne!(lane(w.to_le_bytes()), lane(after.to_le_bytes()), "bits {flips:?} of {w:#x}");
+                }
+            });
+        }
+        // without AVX-512: the same sums
+        let (spans, units) = ([&data[..1000], &data[1000..1016], &data[1016..1024]], |u: usize| [&data[24 * u..][..16], &data[24 * u + 16..][..8]]);
+        let (h, mut g) = (unit(&spans), Sums::default());
+        group(&mut g, (3..80).chain(90..95), units);
+        NARROW_VNNI.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut g1 = Sums::default();
+        group(&mut g1, (3..80).chain(90..95), units);
+        NARROW_VNNI.store(false, std::sync::atomic::Ordering::Relaxed);
+        NARROW.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (h2, mut g2) = (unit(&spans), Sums::default());
+        group(&mut g2, (3..80).chain(90..95), units);
+        NARROW.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((h, g), (h2, g2), "without AVX-512");
+        assert_eq!(g, g1, "without VNNI");
+        // a stream: the k-th item unit k; stored sums shifted to their places agree
+        let items = [5usize, 6, 7, 40, 41, 12];
+        let mut st = Sums::default();
+        stream(&mut st, items.iter().copied(), units);
+        let mut want = Sums::default();
+        for (k, &u) in items.iter().enumerate() {
+            let mut one = Sums::default();
+            one.add(u, unit(&units(u)));
+            want.join(one.shifted(k as i64 - u as i64));
+        }
+        assert_eq!(st, want, "a stream");
+        // units laid end to end in spans (`blocks`): what `group` gives for them, on every path
+        for size in [512usize, 528, 64, 16, 640, 64 * RUN_VECS, 64 * RUN_VECS + 16, 2000] {
+            let spans: Vec<&[u8]> = [3usize, 1, 0, 40, 7].iter().scan(0, |at, &n| {
+                let span = &data[*at..][..n * size];
+                *at += n * size + 64;
+                Some(span)
+            }).collect();
+            let units: Vec<&[u8]> = spans.iter().flat_map(|s| s.chunks_exact(size)).collect();
+            let mut want = Sums::default();
+            group(&mut want, 9..9 + units.len(), |u| [units[u - 9]]);
+            let paths = [(false, false), (true, false), (false, true)].map(|(narrow, vnni)| {
+                NARROW.store(narrow, std::sync::atomic::Ordering::Relaxed);
+                NARROW_VNNI.store(vnni, std::sync::atomic::Ordering::Relaxed);
+                let mut got = Sums::default();
+                blocks(&mut got, 9, size, spans.iter().copied());
+                got
+            });
+            NARROW.store(false, std::sync::atomic::Ordering::Relaxed);
+            NARROW_VNNI.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(paths, [want; 3], "units of {size} bytes end to end");
+        }
     }
 
     /// The damage the sums are made to catch, at random, in a group of rows laid out as a segment
@@ -963,8 +1520,9 @@ mod tests {
     /// search checks them: `group` over the damaged bytes against the sums of the stored ones.
     /// Every 1-bit error, and 2-bit errors (anywhere; at bit 31 of two words; the same bit of the
     /// same place of two rows, up in one and down in the other, or both the same way), rows
-    /// swapped and 4 KiB pages swapped: none may be missed. 3-bit and 4-bit errors and runs of 512
-    /// bytes and 4 KiB of random bytes: the misses are counted (none were seen).
+    /// swapped and 4 KiB pages swapped: none may be missed; nor (with high probability: about one
+    /// time in 2^30 for damage within a row) 3-bit and 4-bit errors and runs of 512 bytes and 4 KiB
+    /// of random bytes.
     #[test]
     fn sums_catch_every_one_and_two_bit_error_and_swapped_rows() {
         // (`cargo test --release` for the counts in the notes; a debug build takes a twentieth)
@@ -1051,17 +1609,28 @@ mod tests {
                 }
             });
             assert_eq!((ones, two, top, opposite, same, swaps), (0, 0, 0, 0, 0, 0), "1-bit and 2-bit errors and swaps are always caught");
+            let mut more = 0;
             for bits in [3, 4] {
-                tally(&format!("{bits} bits anywhere"), 200_000 / scale, &mut |b, r| (0..bits).for_each(|_| { let x = r.below(8 * len); flip(b, x / 8, x % 8) }));
+                more += tally(&format!("{bits} bits anywhere"), 200_000 / scale, &mut |b, r| (0..bits).for_each(|_| { let x = r.below(8 * len); flip(b, x / 8, x % 8) }));
+                // (all in one row, often in one word or two)
+                more += tally(&format!("{bits} bits in a row"), 100_000 / scale, &mut |b, r| {
+                    let (u, near) = (r.below(rows), r.below(2) == 0);
+                    let base = r.below(stride);
+                    for _ in 0..bits {
+                        let at = if near { (base / 8 * 8 + r.below(8)).min(stride - 1) } else { r.below(stride) };
+                        flip(b, u * stride + at, r.below(8));
+                    }
+                });
             }
             for run in [512, 4096] {
                 if run < len {
-                    tally(&format!("{run} random bytes"), 20_000 / scale, &mut |b, r| {
+                    more += tally(&format!("{run} random bytes"), 20_000 / scale, &mut |b, r| {
                         let at = r.below(len - run + 1);
                         b[at..at + run].iter_mut().for_each(|x| *x = r.next() as u8);
                     });
                 }
             }
+            assert_eq!(more, 0, "3-bit and 4-bit errors and random bytes caught");
         }
     }
 
@@ -1179,6 +1748,35 @@ mod tests {
         // (reseal too: the same segment, four bytes on)
         view_mut(&mut out).copy_within(..fold.len(), 4);
         assert_eq!(crate::reseal(&mut view_mut(&mut out)[4..4 + fold.len()]).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// `check_ids`: one damaged id names the ids section, of either kind; nothing else is its
+    /// business (not the model, not a row), and the model's check does not read the ids. A
+    /// segment without checks says nothing.
+    #[test]
+    fn check_ids_finds_a_damaged_id() {
+        let (n, d) = (2000, 32);
+        let rows = data(n, d, 9);
+        let ids: Vec<u64> = (0..n as u64).map(|i| 7 * i + 3).collect();
+        for kind in [CheckKind::None, CheckKind::Crc, CheckKind::Sums] {
+            let mut o = BuildOptions::default();
+            (o.lists, o.checks, o.check_sums) = (20, kind != CheckKind::None, kind == CheckKind::Sums);
+            let built = words(&build(&rows, d, &ids, &o).unwrap());
+            let base = view(&built);
+            let seg = Segment::from_bytes(base).unwrap();
+            assert_eq!(seg.check_ids(), None);
+            let id_at = at(base, seg.ids().as_ptr()) + 8 * 1234 + 5;
+            for (at, ids_hit) in [(id_at, true), (at(base, seg.levels[0].row(17).as_ptr()), false), (at(base, seg.mean.as_ptr()) + 2, false)] {
+                let mut damaged = built.clone();
+                view_mut(&mut damaged)[at] ^= 0x04;
+                let seg = rebase(&seg, base, view(&damaged));
+                let want = (ids_hit && kind != CheckKind::None).then_some(Damage::Section("ids"));
+                assert_eq!(seg.check_ids(), want, "{kind:?}, byte {at}");
+                if ids_hit {
+                    assert_eq!(seg.check_model(), None, "{kind:?}: the model does not read the ids");
+                }
+            }
+        }
     }
 
     /// `check_model`: what encoding reads, checked; damage to each part of it found, and nothing
