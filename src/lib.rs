@@ -40,7 +40,8 @@ const MAGIC_04: u64 = u64::from_le_bytes(*b"PROVEN04");
 /// are `MAGIC`'s. Builds with sketches write it.
 const MAGIC_06: u64 = u64::from_le_bytes(*b"PROVEN06");
 /// `MAGIC_06`'s layout with read checks: four more sections after its table's (`check`), holding
-/// a CRC-32C for every unit of bytes a search reads, which a search checks as it reads the unit.
+/// a checksum for every unit of bytes a search reads (CRC-32C, or lane sums for the rows, sketch
+/// blocks and centres), which a search checks as it reads the unit.
 /// Its first 12 + 4 levels sections are `MAGIC_06`'s, byte for byte: a reader of that format reads
 /// it as such if the magic says so (and checks nothing).
 const MAGIC_07: u64 = u64::from_le_bytes(*b"PROVEN07");
