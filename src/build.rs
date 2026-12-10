@@ -89,11 +89,14 @@ pub struct BuildOptions {
     /// (`MAGIC_07`, see `check`): each search then checks what it reads and reports bytes that
     /// changed since the build (`Scratch::damage`) instead of answering from them. On by default.
     pub checks: bool,
+    /// With `checks`: the rows, sketch blocks and centres get lane sums instead of CRCs (`check`),
+    /// which a search adds up 64 bytes an instruction for all the rows it reads of a level at once.
+    pub check_sums: bool,
 }
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0, checks: true }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0, checks: true, check_sums: false }
     }
 }
 
@@ -906,7 +909,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     }
     coder.finish(n2, out)?;
     if words_magic(out) == MAGIC_07 {
-        crate::check::seal(out)?;
+        crate::check::seal(out, o.checks && o.check_sums)?;
     }
     Ok(made)
 }

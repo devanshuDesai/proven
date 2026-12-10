@@ -386,13 +386,18 @@ impl<'a> Segment<'a> {
         let empty = (0..lists).filter(|&i| off[i] == off[i + 1] && copies.off[i] == copies.off[i + 1]).map(|i| i as u32).collect();
         let checks = if h[0] == MAGIC_07 {
             let at = 12 + 4 * nlevels;
-            let c = check::Checks { small: view(bytes, t, at)?, lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)? };
+            let mut c = check::Checks { small: view(bytes, t, at)?, lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)?, sum: false };
             if c.small.len() != check::SMALL || c.lists.len() != lists || Some(c.rows.len()) != n.checked_mul(nlevels) || Some(c.copies.len()) != n2.checked_mul(nlevels) {
                 return Err(bad("the checksums do not fit the header"));
             }
             if verify && check::crc(&[&bytes[..8 * (FIXED + 2 * sections)]]) as u64 != c.small[check::HEAD] {
                 return Err(bad("the header and section table do not match their checksum"));
             }
+            c.sum = match c.small[check::KIND] {
+                0 => false,
+                1 => true,
+                _ => return Err(bad("the checksums are of a kind this reader does not know")),
+            };
             Some(c)
         } else {
             None

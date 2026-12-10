@@ -489,6 +489,15 @@ impl<'s, 'a> Guard<'s, 'a> {
     /// A section read whole (`check`'s slots).
     fn small(&self, slot: usize) -> bool {
         let Some(c) = self.checks else { return true };
+        if c.sum && (slot == check::CENT_CODES || slot == check::CENT_META) {
+            // (one lane sum of both, in the codes' slot)
+            if slot == check::CENT_META {
+                return true;
+            }
+            let cent = &self.seg.cent;
+            self.count(size_of_val(cent.codes) + size_of_val(cent.meta));
+            return check::lanes(cent, None, 0..cent.meta.len()) as u64 == c.small[slot] || self.fail(Damage::Section(check::SLOT_NAMES[slot]));
+        }
         let b = self.seg.slot_bytes(slot);
         self.count(b.len());
         check::crc(&[b]) as u64 == c.small[slot] || self.fail(Damage::Section(check::SLOT_NAMES[slot]))
@@ -508,7 +517,7 @@ impl<'s, 'a> Guard<'s, 'a> {
         let Some(c) = self.checks else { return true };
         let b = check::sketch_bytes(self.seg, list);
         self.count(b.len());
-        check::crc(&[b]) == c.lists[list][1] || self.fail(Damage::List { list, sketches: true })
+        (if c.sum { check::sketch_lanes(self.seg, list) } else { check::crc(&[b]) }) == c.lists[list][1] || self.fail(Damage::List { list, sketches: true })
     }
 
     /// Row r of store `s` (0 the segment's rows, 1 their copies; the host's added rows are not
@@ -524,16 +533,63 @@ impl<'s, 'a> Guard<'s, 'a> {
         let (nl, l) = (levels.len(), &levels[li]);
         let last = li + 1 == nl;
         self.count(16 + l.bytes() + 8 * last as usize);
-        check::row_unit(l, r, last.then(|| &ids[r])) == stored[r * nl + li] || self.fail(Damage::Row { row: r, level: li, copy: s == 1 })
+        check::row_sum(c.sum, l, r, last.then(|| &ids[r])) == stored[r * nl + li] || self.fail(Damage::Row { row: r, level: li, copy: s == 1 })
     }
 
-    /// `row` for several rows.
-    #[inline]
-    fn rows(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, rows: impl IntoIterator<Item = usize>) -> bool {
-        if self.checks.is_none() || s >= 2 {
-            return true;
+    /// Whether the segment's rows and centres have lane sums (`check::Lanes`), which kernels add
+    /// up as they read.
+    #[inline(always)]
+    fn sums(&self) -> bool {
+        self.checks.is_some_and(|c| c.sum)
+    }
+
+    /// Lane sums to add store `s`'s rows to as they are read, if it has them.
+    #[inline(always)]
+    fn lanes(&self, s: usize) -> Option<check::Lanes> {
+        (self.sums() && s < 2).then(check::Lanes::new)
+    }
+
+    /// The centres, by their lane sums added up as they were ranked.
+    fn centres(&self, lanes: &check::Lanes) -> bool {
+        let Some(c) = self.checks else { return true };
+        let cent = &self.seg.cent;
+        self.count(size_of_val(cent.codes) + size_of_val(cent.meta));
+        lanes.value() as u64 == c.small[check::CENT_CODES] || self.fail(Damage::Section(check::SLOT_NAMES[check::CENT_CODES]))
+    }
+
+    /// `rows` of store `s` at level `li` (not the last), by their lane sums added up as they were
+    /// read (`lanes`); one by one only if they do not match, to say which.
+    fn summed<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], li: usize, rows: I, lanes: &check::Lanes) -> bool {
+        let Some(c) = self.checks.filter(|_| s < 2) else { return true };
+        debug_assert!(c.sum && li + 1 < levels.len());
+        let (stored, nl, l) = (if s == 0 { c.rows } else { c.copies }, levels.len(), &levels[li]);
+        let (mut want, mut count) = (0u32, 0usize);
+        rows.clone().for_each(|r| (want, count) = (want.wrapping_add(stored[r * nl + li]), count + 1));
+        self.count(count * (16 + l.bytes()));
+        lanes.value() == want || {
+            let bad = rows.clone().find(|&r| check::row_sum(true, l, r, None) != stored[r * nl + li]);
+            self.fail(Damage::Row { row: bad.unwrap_or_else(|| rows.clone().next().unwrap_or(0)), level: li, copy: s == 1 })
         }
-        rows.into_iter().all(|r| self.row(s, levels, ids, li, r))
+    }
+
+    /// `row` for several rows: with lane sums, all of them at once (and one by one only if they
+    /// do not match, to say which).
+    #[inline]
+    fn rows<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, rows: impl IntoIterator<IntoIter = I>) -> bool {
+        let Some(c) = self.checks.filter(|_| s < 2) else { return true };
+        let rows = rows.into_iter();
+        if !c.sum {
+            return rows.into_iter().all(|r| self.row(s, levels, ids, li, r));
+        }
+        let (stored, nl, l) = (if s == 0 { c.rows } else { c.copies }, levels.len(), &levels[li]);
+        let last = li + 1 == nl;
+        let (mut want, mut count) = (0u32, 0usize);
+        rows.clone().for_each(|r| (want, count) = (want.wrapping_add(stored[r * nl + li]), count + 1));
+        self.count(count * (16 + l.bytes() + 8 * last as usize));
+        check::lanes(l, last.then_some(ids), rows.clone()) == want || {
+            let bad = rows.clone().find(|&r| check::row_sum(true, l, r, last.then(|| &ids[r])) != stored[r * nl + li]);
+            self.fail(Damage::Row { row: bad.unwrap_or_else(|| rows.clone().next().unwrap_or(0)), level: li, copy: s == 1 })
+        }
     }
 }
 
@@ -1239,7 +1295,7 @@ unsafe fn dots4<const P: usize>(rows: *const i8, w: &[std::arch::aarch64::int8x1
 /// from the centres' int8 codes, four at a time. Nothing else is done per centre: with a list for
 /// every 64 rows, ranking them is a sweep of its own.
 #[inline(always)]
-fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
+fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: &mut Option<&mut check::Lanes>) {
     assert!(w.len() == 16 * P && cent.codes.len() == cent.meta.len() * 16 * P && out.len() == cent.meta.len());
     #[allow(unused_mut)]
     let mut done = 0;
@@ -1260,7 +1316,7 @@ fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    if x86::rank::<P>(x86::isa(), cent, w, scale, out) {
+    if x86::rank::<P>(x86::isa(), cent, w, scale, out, sum) {
         return;
     }
     for (i, o) in out.iter_mut().enumerate().skip(done) {
@@ -1268,11 +1324,21 @@ fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
     }
 }
 
-fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
+/// With `sum`, the centres' lane sums (`check::lanes`) are added to it: by the kernel as it reads
+/// them where it can, else after.
+fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: Option<&mut check::Lanes>) {
+    let mut sum = sum;
+    rank_any(cent, w, scale, out, &mut sum);
+    if let Some(sum) = sum {
+        check::add_rows(sum, cent, None, 0..cent.meta.len());
+    }
+}
+
+fn rank_any(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: &mut Option<&mut check::Lanes>) {
     macro_rules! pick {
         ($($pieces:literal)*) => {
             match w.len() / 16 {
-                $($pieces => rank_c::<$pieces>(cent, w, scale, out),)*
+                $($pieces => rank_c::<$pieces>(cent, w, scale, out, sum),)*
                 p => unreachable!("centres keep at most 128 coordinates, in sixteens, not {p} sixteens"),
             }
         };
@@ -1349,10 +1415,10 @@ fn first_rows(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize
 /// row costs little beyond its sixteen-bytes-an-instruction dot product. A run's last few rows
 /// are done as its last four, the ones already reported left out.
 #[inline(always)]
-fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
+fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: &mut Option<&mut check::Lanes>) {
     assert!(q.w.len() == 16 * P && l.bytes() == 16 * P);
     #[cfg(target_arch = "x86_64")]
-    if x86::first_level::<P>(x86::isa(), l, runs, q, cut, keep) {
+    if x86::first_level::<P>(x86::isa(), l, runs, q, cut, keep, sum) {
         return;
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
@@ -1398,17 +1464,23 @@ fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, c
     }
 }
 
-fn first_level(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
+/// With `sum`, the lane sums of the rows read (their codes and numbers: `check::add_rows`) are
+/// added to it: by the kernel as it reads them where it can, else after.
+fn first_level(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: Option<&mut check::Lanes>) {
+    let mut sum = sum;
     macro_rules! pick {
         ($($pieces:literal)*) => {
             match q.w.len() / 16 {
-                $($pieces => first_level_c::<$pieces>(l, runs, q, cut, keep),)*
+                $($pieces => first_level_c::<$pieces>(l, runs, q, cut, keep, &mut sum),)*
                 p => unreachable!("build refuses a first level of {p} pieces"),
             }
         };
     }
     const _: () = assert!(FIRST_PIECES.len() == 12);
     pick!(1 2 3 4 5 6 7 8 10 12 16 24);
+    if let Some(sum) = sum {
+        check::add_rows(sum, l, None, runs.iter().flat_map(|r| r.clone()));
+    }
 }
 
 /// The next level, for the rows that outlasted the one before, all at once: each row's `known`
@@ -1749,7 +1821,7 @@ impl Segment<'_> {
     /// `nearest_list` from every centre ranked whole.
     fn nearest_whole(&self, w: &[i8], scale: f32) -> u32 {
         let mut reach = vec![0f32; self.lists()];
-        rank(&self.cent, w, scale, &mut reach);
+        rank(&self.cent, w, scale, &mut reach, None);
         (0..reach.len()).max_by(|&a, &b| reach[a].partial_cmp(&reach[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0) as u32
     }
 
@@ -1992,7 +2064,8 @@ impl Segment<'_> {
 
         // The centres, which the lists are ranked by; and under a filter, the lists' offsets and the
         // copies' (read for many lists at once below).
-        if radius.is_none() && (!checks.small(check::CENT_CODES) || !checks.small(check::CENT_META)) {
+        // (with lane sums, as they are ranked, where all of them are)
+        if radius.is_none() && !checks.sums() && (!checks.small(check::CENT_CODES) || !checks.small(check::CENT_META)) {
             return Vec::new();
         }
         if include.is_some() && (!checks.small(check::OFF) || !checks.small(check::COPY_OFF) || !checks.small(check::COPY_SRC)) {
@@ -2066,6 +2139,9 @@ impl Segment<'_> {
                 order.extend(all.iter().map(|&list| (0.0, list)));
             }
             if radius.is_none() {
+                if checks.sums() && !checks.small(check::CENT_CODES) {
+                    return Vec::new();
+                }
                 rank_some(&self.cent, &route, t as f32, &mut order);
                 if order.iter().any(|o| o.0.is_nan()) {
                     order.iter_mut().for_each(|o| o.0 = 0.0); // a score that is not a number: no ranking (as below)
@@ -2077,7 +2153,11 @@ impl Segment<'_> {
             reach.resize(lists, 0.0);
             touch(self.cent.codes);
             touch(self.cent.meta);
-            rank(&self.cent, &route, t as f32, reach);
+            let mut lanes = checks.lanes(0);
+            rank(&self.cent, &route, t as f32, reach, lanes.as_mut());
+            if lanes.is_some_and(|l| !checks.centres(&l)) {
+                return Vec::new();
+            }
             // A list with no rows to read is ranked past every other: `probes` counts lists that
             // hold rows. (Otherwise a query far from the data, nearest to centres no row chose,
             // reads nothing: on 16k rows in 250 lists, 111 of them empty, up to 62 lists did.)
@@ -2799,7 +2879,9 @@ impl Segment<'_> {
                         });
                         (front, back_to, fronting) = (best, Some(start), true);
                     } else {
-                        if !checks.ok() || !checks.rows(s, levels, ids, 0, runs.iter().flat_map(|rows| rows.clone())) {
+                        // (with lane sums, as they are read; the last level's rows have their ids too)
+                        let mut lanes = checks.lanes(s).filter(|_| levels.len() > 1);
+                        if !checks.ok() || (lanes.is_none() && !checks.rows(s, levels, ids, 0, runs.iter().flat_map(|rows| rows.clone()))) {
                             break 'scan;
                         }
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
@@ -2821,7 +2903,7 @@ impl Segment<'_> {
                             }
                         };
                         if batch_lean.is_empty() {
-                            first_level(first, &runs, q0, cut, &mut keep);
+                            first_level(first, &runs, q0, cut, &mut keep, lanes.as_mut());
                         } else {
                             // (the runs as above, but a list whose centre leans on its own, with its
                             // levels; `plain` the runs waiting to be read with the query's)
@@ -2832,8 +2914,8 @@ impl Segment<'_> {
                                     continue;
                                 }
                                 if let Some(k) = leaned!(start + place, rows.clone()) {
-                                    first_level(first, &plain, q0, cut, &mut keep);
-                                    first_level(first, std::slice::from_ref(&rows), &lq[k][0], cut, &mut keep);
+                                    first_level(first, &plain, q0, cut, &mut keep, lanes.as_mut());
+                                    first_level(first, std::slice::from_ref(&rows), &lq[k][0], cut, &mut keep, lanes.as_mut());
                                     plain.clear();
                                 } else {
                                     match plain.last_mut() {
@@ -2842,7 +2924,10 @@ impl Segment<'_> {
                                     }
                                 }
                             }
-                            first_level(first, &plain, q0, cut, &mut keep);
+                            first_level(first, &plain, q0, cut, &mut keep, lanes.as_mut());
+                        }
+                        if lanes.is_some_and(|l| !checks.summed(s, levels, 0, runs.iter().flat_map(|rows| rows.clone()), &l)) {
+                            break 'scan;
                         }
                         if beyond.is_none() && cut > f32::NEG_INFINITY {
                             // a row of these lists that is ruled out with proof, to close the result with
@@ -3372,24 +3457,24 @@ mod tests {
         }
         assert!(want.len() > n / 8 && want.len() < n * 7 / 8, "the cut should split the rows: {} of {n}", want.len());
         let mut got = Vec::new();
-        first_level_c::<P>(&l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+        first_level_c::<P>(&l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())), &mut None);
         assert_eq!(want, got, "P = {P}, two terms: {two}");
         #[cfg(target_arch = "x86_64")]
         for isa in kernels() {
             got.clear();
-            assert!(x86::first_level::<P>(isa, &l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+            assert!(x86::first_level::<P>(isa, &l, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())), &mut None));
             assert_eq!(want, got, "P = {P}, {isa:?}, two terms: {two}");
         }
         // the same rows in records
         let (buf, rec) = in_records(&codes, &meta, 16 * P, 48);
         let s = records_level(&buf, 16 * P, 8, n, rec);
         got.clear();
-        first_level_c::<P>(&s, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())));
+        first_level_c::<P>(&s, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())), &mut None);
         assert_eq!(want, got, "P = {P}, two terms: {two}, in records");
         #[cfg(target_arch = "x86_64")]
         for isa in kernels() {
             got.clear();
-            assert!(x86::first_level::<P>(isa, &s, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits()))));
+            assert!(x86::first_level::<P>(isa, &s, &runs, &q, cut, &mut |r, ub, known| got.push((r, ub.to_bits(), known.to_bits())), &mut None));
             assert_eq!(want, got, "P = {P}, {isa:?}, two terms: {two}, in records");
         }
     }
@@ -3509,12 +3594,12 @@ mod tests {
             let (w, scale): (Vec<i8>, f32) = ((0..16 * P).map(|_| weight(&mut next)).collect(), unit(&mut next) * 1e-2);
             let want: Vec<u32> = (0..len).map(|i| (scale * dot(&codes[i * 16 * P..][..16 * P], &w) as f32 - meta[i][3]).to_bits()).collect();
             let mut out = vec![0f32; len];
-            rank_c::<P>(&cent, &w, scale, &mut out);
+            rank_c::<P>(&cent, &w, scale, &mut out, &mut None);
             assert_eq!(want, out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "P = {P}, {len} centres");
             #[cfg(target_arch = "x86_64")]
             for isa in kernels() {
                 let mut out = vec![f32::NAN; len];
-                if x86::rank::<P>(isa, &cent, &w, scale, &mut out) {
+                if x86::rank::<P>(isa, &cent, &w, scale, &mut out, &mut None) {
                     assert_eq!(want, out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "P = {P}, {len} centres, {isa:?}");
                 } else {
                     assert!(len < 4, "a kernel for {len} centres");

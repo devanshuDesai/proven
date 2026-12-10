@@ -20,6 +20,15 @@
 //! computes it (`_mm_crc32_u64`, 8 bytes an instruction, chosen when the program runs; a table
 //! otherwise). Long units are done in three independent runs combined after (as Mark Adler's
 //! crc32c.c does it), since the instruction takes three cycles but can start one a cycle.
+//!
+//! Or, in a segment built with `BuildOptions::check_sums` (`KIND` 1), the units the searches read
+//! most of (rows, sketch blocks, centres) have a lane sum instead (`lanes`): each of the unit's
+//! pieces padded with zeros to whole 64-byte vectors, its 32-bit words each multiplied by an odd
+//! number fixed by its place in the unit, summed modulo 2^32. A sum of units is then the same sum
+//! of their words added up place by place, so a search checks all the rows it reads of a level at
+//! once: 64 bytes an addition, and one comparison with the sum of their stored sums. Any change of
+//! one 32-bit word changes it (the multipliers are odd); what it misses that a CRC catches is two
+//! changed units whose changes cancel, and rows swapped whole among the rows checked together.
 
 use crate::{Level, Segment, FIXED};
 use std::sync::OnceLock;
@@ -42,6 +51,9 @@ pub(crate) const OFF: usize = 7;
 pub(crate) const COPY_OFF: usize = 8;
 pub(crate) const SK_OFF: usize = 9;
 pub(crate) const IDS: usize = 10;
+/// Which checksum the rows, sketch blocks and centres have: 0 CRC-32C, 1 lane sums (`lanes`; the
+/// centres' codes and numbers then one sum, in `CENT_CODES`).
+pub(crate) const KIND: usize = 15;
 pub(crate) const SMALL: usize = 16;
 pub(crate) const SLOT_NAMES: [&str; 11] = ["mean", "basis", "steps", "centres' codes", "centres' numbers", "copies' rows", "header", "lists' offsets", "copies' offsets", "sketches' offsets", "ids"];
 
@@ -55,6 +67,8 @@ pub(crate) struct Checks<'a> {
     pub rows: &'a [u32],
     /// The same for the copies.
     pub copies: &'a [u32],
+    /// Whether rows, sketch blocks and centres have lane sums (`KIND`) rather than CRCs.
+    pub sum: bool,
 }
 
 const TABLE: [u32; 256] = {
@@ -237,6 +251,175 @@ pub(crate) fn sketch_bytes<'a>(seg: &Segment<'a>, list: usize) -> &'a [u8] {
     seg.sketch.as_ref().map_or(&[][..], |s| &s.blocks[s.off[list] as usize * s.block_bytes()..s.off[list + 1] as usize * s.block_bytes()])
 }
 
+/// Most 64-byte vectors a unit of lane sums has: a row's codes (at most 384 bytes) and numbers
+/// and id, or a sketch block (at most 640 bytes).
+pub(crate) const VECS: usize = 12;
+
+/// The multiplier of each 32-bit word of a unit, by its vector and lane: odd, otherwise as
+/// splitmix64 gives them.
+const COEF: [[u32; 16]; VECS] = {
+    let mut c = [[0u32; 16]; VECS];
+    let mut i = 0;
+    while i < 16 * VECS {
+        let mut z = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        c[i / 16][i % 16] = z as u32 | 1;
+        i += 1;
+    }
+    c
+};
+
+/// Lane sums of units, added up: per vector of a unit, its sixteen words summed over the units.
+/// The units' pieces are given in order; each starts a vector. (The scan's kernels add the rows
+/// they read into one of these as they read them, `scan::x86`.)
+#[derive(Clone, Copy)]
+pub(crate) struct Lanes(pub(crate) [[u32; 16]; VECS]);
+
+impl Lanes {
+    pub(crate) fn new() -> Lanes {
+        Lanes([[0; 16]; VECS])
+    }
+
+    #[inline(always)]
+    fn add(&mut self, mut v: usize, spans: &[&[u8]]) -> usize {
+        for span in spans {
+            for chunk in span.chunks(64) {
+                assert!(v < VECS, "a unit of at most {VECS} vectors");
+                for (j, w) in chunk.chunks(4).enumerate() {
+                    let mut b = [0u8; 4];
+                    b[..w.len()].copy_from_slice(w);
+                    self.0[v][j] = self.0[v][j].wrapping_add(u32::from_le_bytes(b));
+                }
+                v += 1;
+            }
+        }
+        v
+    }
+
+    pub(crate) fn value(&self) -> u32 {
+        self.0.iter().zip(&COEF).flat_map(|(a, c)| a.iter().zip(c)).fold(0u32, |s, (&a, &c)| s.wrapping_add(a.wrapping_mul(c)))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use super::{Lanes, VECS};
+    use std::arch::x86_64::*;
+
+    /// `Lanes` sixteen words an addition.
+    pub(super) struct Wide([__m512i; VECS]);
+
+    impl Wide {
+        #[inline(always)]
+        pub(super) unsafe fn load(l: &Lanes) -> Wide {
+            Wide(std::array::from_fn(|v| _mm512_loadu_si512(l.0[v].as_ptr().cast())))
+        }
+
+        #[inline(always)]
+        pub(super) unsafe fn store(&self, l: &mut Lanes) {
+            (0..VECS).for_each(|v| _mm512_storeu_si512(l.0[v].as_mut_ptr().cast(), self.0[v]));
+        }
+
+        #[inline(always)]
+        pub(super) unsafe fn add(&mut self, mut v: usize, spans: &[&[u8]]) -> usize {
+            for span in spans {
+                let (p, n) = (span.as_ptr(), span.len());
+                let mut o = 0;
+                while o < n {
+                    assert!(v < VECS, "a unit of at most {VECS} vectors");
+                    let left = n - o;
+                    let x = if left >= 64 { _mm512_loadu_si512(p.add(o).cast()) } else { _mm512_maskz_loadu_epi8((1u64 << left) - 1, p.add(o).cast()) };
+                    self.0[v] = _mm512_add_epi32(self.0[v], x);
+                    (o, v) = (o + 64, v + 1);
+                }
+            }
+            v
+        }
+    }
+}
+
+/// Whether the lane sums go sixteen words at a time (AVX-512).
+#[inline(always)]
+fn wide() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static W: OnceLock<bool> = OnceLock::new();
+        return *W.get_or_init(|| is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw"));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// The units `unit(i)` gives, their lane sums added to `acc`.
+#[inline(always)]
+fn lanes_into<'u, I: Iterator, const N: usize>(acc: &mut Lanes, units: I, unit: impl Fn(I::Item) -> [&'u [u8]; N]) {
+    #[cfg(target_arch = "x86_64")]
+    if wide() {
+        #[target_feature(enable = "avx512f,avx512bw")]
+        unsafe fn go<'u, I: Iterator, const N: usize>(acc: &mut Lanes, units: I, unit: impl Fn(I::Item) -> [&'u [u8]; N]) {
+            let mut w = wide::Wide::load(acc);
+            for u in units {
+                w.add(0, &unit(u));
+            }
+            w.store(acc);
+        }
+        // SAFETY: the machine has AVX-512 F and BW (just asked).
+        return unsafe { go(acc, units, unit) };
+    }
+    for u in units {
+        acc.add(0, &unit(u));
+    }
+}
+
+/// The units `unit(i)` gives, their lane sums added up.
+#[inline(always)]
+fn lanes_of<'u, I: Iterator, const N: usize>(units: I, unit: impl Fn(I::Item) -> [&'u [u8]; N]) -> u32 {
+    let mut acc = Lanes::new();
+    lanes_into(&mut acc, units, unit);
+    acc.value()
+}
+
+/// `rows` of level `l` (their codes, numbers, and ids if given: the last level's), their lane
+/// sums added to `acc`.
+#[inline]
+pub(crate) fn add_rows(acc: &mut Lanes, l: &Level, ids: Option<&[u64]>, rows: impl Iterator<Item = usize>) {
+    match ids {
+        None => lanes_into(acc, rows, |r| [bytes(l.row(r)), bytes(std::slice::from_ref(l.num(r)))]),
+        Some(ids) => lanes_into(acc, rows, |r| [bytes(l.row(r)), bytes(std::slice::from_ref(l.num(r))), bytes(std::slice::from_ref(&ids[r]))]),
+    }
+}
+
+/// The lane sums of `rows` of level `l` (`add_rows`), added up.
+#[inline]
+pub(crate) fn lanes(l: &Level, ids: Option<&[u64]>, rows: impl Iterator<Item = usize>) -> u32 {
+    let mut acc = Lanes::new();
+    add_rows(&mut acc, l, ids, rows);
+    acc.value()
+}
+
+/// The lane sums of a list's sketch blocks, added up.
+#[inline]
+pub(crate) fn sketch_lanes(seg: &Segment, list: usize) -> u32 {
+    let b = sketch_bytes(seg, list);
+    let size = seg.sketch.as_ref().map_or(1, |s| s.block_bytes());
+    lanes_of(b.chunks_exact(size), |block| [block])
+}
+
+/// Row r's checksum at level `l` (its id with the last level's), of the segment's kind.
+#[inline]
+pub(crate) fn row_sum(sum: bool, l: &Level, r: usize, id: Option<&u64>) -> u32 {
+    if sum {
+        match id {
+            None => lanes_of(std::iter::once(r), |r| [bytes(l.row(r)), bytes(std::slice::from_ref(l.num(r)))]),
+            Some(id) => lanes_of(std::iter::once(r), |r| [bytes(l.row(r)), bytes(std::slice::from_ref(l.num(r))), bytes(std::slice::from_ref(id))]),
+        }
+    } else {
+        row_unit(l, r, id)
+    }
+}
+
 impl<'a> Segment<'a> {
     /// The bytes of a `small` slot's section.
     pub(crate) fn slot_bytes(&self, slot: usize) -> &'a [u8] {
@@ -265,19 +448,24 @@ pub(crate) struct Sealed {
 }
 
 /// Every unit's checksum of `seg` (whose check sections are not read).
-pub(crate) fn sums(seg: &Segment) -> Sealed {
+pub(crate) fn sums(seg: &Segment, sum: bool) -> Sealed {
     use rayon::prelude::*;
     let nl = seg.levels.len();
     let mut small = vec![0u64; SMALL];
     for slot in [MEAN, BASIS, STEP, CENT_CODES, CENT_META, COPY_SRC, OFF, COPY_OFF, SK_OFF, IDS] {
         small[slot] = crc(&[seg.slot_bytes(slot)]) as u64;
     }
-    let lists: Vec<[u32; 4]> = (0..seg.lists()).into_par_iter().map(|l| [dir_unit(seg, l), crc(&[sketch_bytes(seg, l)]), 0, 0]).collect();
+    if sum {
+        small[KIND] = 1;
+        (small[CENT_CODES], small[CENT_META]) = (lanes(&seg.cent, None, 0..seg.lists()) as u64, 0);
+    }
+    let sketch = |l: usize| if sum { sketch_lanes(seg, l) } else { crc(&[sketch_bytes(seg, l)]) };
+    let lists: Vec<[u32; 4]> = (0..seg.lists()).into_par_iter().map(|l| [dir_unit(seg, l), sketch(l), 0, 0]).collect();
     let units = |levels: &[Level], ids: &[u64], n: usize| -> Vec<u32> {
         let mut out = vec![0u32; n * nl];
         out.par_chunks_mut(nl.max(1)).enumerate().for_each(|(r, o)| {
             for (li, (l, o)) in levels.iter().zip(o.iter_mut()).enumerate() {
-                *o = row_unit(l, r, (li == nl - 1).then(|| &ids[r]));
+                *o = row_sum(sum, l, r, (li == nl - 1).then(|| &ids[r]));
             }
         });
         out
@@ -288,11 +476,11 @@ pub(crate) fn sums(seg: &Segment) -> Sealed {
 }
 
 /// Writes the checksums of the segment in `out` (finished but for them, laid out with check
-/// sections by `layout`), and last the header's and table's.
-pub(crate) fn seal(out: &mut [u8]) -> std::io::Result<()> {
+/// sections by `layout`), and last the header's and table's: lane sums (`KIND` 1) if `sum`.
+pub(crate) fn seal(out: &mut [u8], sum: bool) -> std::io::Result<()> {
     let sealed = {
         let seg = Segment::parse(out, false)?;
-        sums(&seg)
+        sums(&seg, sum)
     };
     let word = |out: &[u8], i: usize| u64::from_ne_bytes(out[8 * i..8 * i + 8].try_into().unwrap()) as usize;
     let nl = word(out, 6);
@@ -344,6 +532,15 @@ mod tests {
 
     #[test]
     fn a_damaged_byte_in_any_unit_a_search_reads_is_reported() {
+        damage_is_reported(false);
+    }
+
+    #[test]
+    fn a_damaged_byte_in_any_unit_a_search_reads_is_reported_with_lane_sums() {
+        damage_is_reported(true);
+    }
+
+    fn damage_is_reported(sums: bool) {
         let (n, d) = (6000, 160); // (more coordinates than the centres keep: no list leans, every list a guess reads is read by its sketches)
         let rows = data(n, d, 7);
         let ids: Vec<u64> = (0..n as u64).map(|i| 1000 + i).collect();
@@ -352,8 +549,10 @@ mod tests {
         o.copies = 0.1;
         o.lists = 60;
         o.sketch = Some(32);
+        o.check_sums = sums;
         let built = words(&build(&rows, d, &ids, &o).unwrap());
         let seg = Segment::from_bytes(view(&built)).unwrap();
+        assert!(seg.checks.as_ref().unwrap().sum == sums);
         assert!(seg.checked() && seg.sketch.is_some() && !seg.copies.ids.is_empty() && seg.levels.len() >= 3, "a segment with records, sketches, copies and checks");
         let (lists, nl) = (seg.lists(), seg.levels.len());
         // The query: row q of the data, at place p of the segment; a copy of some row is also damaged.
@@ -391,7 +590,7 @@ mod tests {
             ("basis", at(base, seg.basis.as_ptr()) + 4 * d + 3, false, Box::new(|d| *d == Damage::Section("basis"))),
             ("basis (guess: its f16 copy is made from it)", at(base, seg.basis.as_ptr()) + 4 * d + 3, true, Box::new(|d| *d == Damage::Section("basis"))),
             ("centres' codes", at(base, seg.cent.codes.as_ptr()) + 77, true, Box::new(|d| *d == Damage::Section("centres' codes"))),
-            ("centres' numbers", at(base, seg.cent.meta.as_ptr()) + 16 * 3 + 12, true, Box::new(|d| *d == Damage::Section("centres' numbers"))),
+            ("centres' numbers", at(base, seg.cent.meta.as_ptr()) + 16 * 3 + 12, true, Box::new(move |d| *d == Damage::Section(if sums { "centres' codes" } else { "centres' numbers" }))),
             ("list offsets", at(base, &seg.off[list + 1]), false, Box::new(move |d| matches!(d, Damage::List { sketches: false, .. }))),
             ("copies' offsets", at(base, &seg.copies.off[list + 1]), false, Box::new(move |d| *d == Damage::List { list, sketches: false })),
             ("sketch offsets", at(base, &seg.sketch.as_ref().unwrap().off[list + 1]), false, Box::new(move |d| matches!(d, Damage::List { sketches: false, .. }))),
@@ -434,7 +633,7 @@ mod tests {
         }
         // A query too far for bounds (L2) gets every row's id back: the ids are checked whole.
         let mut o2 = BuildOptions::default();
-        (o2.lists, o2.sketch) = (20, Some(32));
+        (o2.lists, o2.sketch, o2.check_sums) = (20, Some(32), sums);
         let small = words(&build(&rows[..2000 * d], d, &ids[..2000], &o2).unwrap());
         let far: Vec<f32> = (0..d).map(|j| if j == 0 { 1e30 } else { 0.0 }).collect();
         let mut sc = Scratch::default();
@@ -482,7 +681,7 @@ mod tests {
             empty: seg.empty.clone(),
             half: std::sync::OnceLock::new(),
             lead: std::sync::OnceLock::new(),
-            checks: seg.checks.as_ref().map(|c| Checks { small: mv(c.small, a, b), lists: mv(c.lists, a, b), rows: mv(c.rows, a, b), copies: mv(c.copies, a, b) }),
+            checks: seg.checks.as_ref().map(|c| Checks { small: mv(c.small, a, b), lists: mv(c.lists, a, b), rows: mv(c.rows, a, b), copies: mv(c.copies, a, b), sum: c.sum }),
         }
     }
 
@@ -495,6 +694,42 @@ mod tests {
     fn check_block(seg: &Segment, list: usize) -> *const u8 {
         let s = seg.sketch.as_ref().unwrap();
         &s.blocks[s.off[list] as usize * s.block_bytes() + 5]
+    }
+
+    /// The lane sums: sixteen words at a time as one at a time; a sum of units as the sum of each
+    /// unit's; and any one word changed, in any place, changes it.
+    #[test]
+    fn lane_sums_are_the_same_on_every_path_and_see_any_changed_word() {
+        let mut x = 99u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let data: Vec<u8> = (0..8192).map(|_| next() as u8).collect();
+        for shape in [[128usize, 16, 0], [384, 16, 8], [80, 16, 8], [640, 0, 0], [8, 0, 0], [0, 0, 0]] {
+            let units: Vec<[&[u8]; 3]> = (0..7).map(|u| std::array::from_fn(|k| &data[u * 700 + [0, 400, 500][k]..][..shape[k]])).collect();
+            let plain = |units: &[[&[u8]; 3]]| {
+                let mut p = Lanes::new();
+                units.iter().for_each(|u| _ = p.add(0, u));
+                p.value()
+            };
+            let all = plain(&units);
+            assert_eq!(all, units.iter().fold(0u32, |s, u| s.wrapping_add(plain(std::slice::from_ref(u)))), "{shape:?}");
+            assert_eq!(lanes_of(units.iter(), |u| *u), all, "{shape:?}: the machine's path");
+            let mut one = data.clone();
+            for at in (0..shape[0] + shape[1] + shape[2]).step_by(3) {
+                let (k, o) = if at < shape[0] { (0, at) } else if at < shape[0] + shape[1] { (1, at - shape[0]) } else { (2, at - shape[0] - shape[1]) };
+                let i = 3 * 700 + [0, 400, 500][k] + o;
+                for flip in [1u8, 0x80, 0xff] {
+                    one[i] ^= flip;
+                    let changed: Vec<[&[u8]; 3]> = (0..7).map(|u| std::array::from_fn(|k| &one[u * 700 + [0, 400, 500][k]..][..shape[k]])).collect();
+                    assert_ne!(lanes_of(changed.iter(), |u| *u), all, "{shape:?}: byte {at} ^ {flip}");
+                    one[i] ^= flip;
+                }
+            }
+        }
     }
 
     #[test]
