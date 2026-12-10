@@ -2219,6 +2219,79 @@ mod tests {
         }
     }
 
+    /// Where the first level lies twice (PROVEN09), a search that reads lists whole (exact, at a
+    /// share of 1, `within`) reads and checks its rows' first level in the first level's own
+    /// sections, and bounds a row that goes past every level with that copy too: not with its
+    /// record's, which it never reads, so damage there changes nothing it returns. (The bounds
+    /// read the record's, which nothing had checked: a damaged byte there changed a row's bounds,
+    /// or dropped it, and no damage was reported.) A search that reads the record's first level
+    /// checks it there: the sparse filter, which reads rows one by one. Damaged: the query's own
+    /// row's codes, its error and its half norm, and on one level its rho, which the bounds read
+    /// as the last level's (one level of 16 of 32 coordinates: the rest uncoded, so rho counts);
+    /// with several levels and with one, read checks of either kind. Every case is tried, and
+    /// those that fail are listed together.
+    #[test]
+    fn a_sweep_bounds_its_rows_with_the_first_level_it_checked() {
+        let mut wrong = Vec::new();
+        for (d, levels, lists, sketch, sums) in [(160, vec![], 60, 32, false), (160, vec![], 60, 32, true), (32, vec![16], 20, 16, false), (32, vec![16], 20, 16, true)] {
+            let n = 6000;
+            let rows = data(n, d, 7);
+            let ids: Vec<u64> = (0..n as u64).map(|i| 1000 + i).collect();
+            let mut o = BuildOptions::default();
+            (o.levels, o.lists, o.sketch, o.check_sums, o.copies) = (levels, lists, Some(sketch), sums, 0.1);
+            let built = words(&build(&rows, d, &ids, &o).unwrap());
+            let base = view(&built);
+            let seg = Segment::from_bytes(base).unwrap();
+            let nl = seg.levels.len();
+            assert!(base[..8] == *b"PROVEN09" && seg.first_twice() && (d == 32) == (nl == 1) && (nl > 1 || seg.levels[0].hi < d), "{d} dimensions: {nl} levels");
+            let p = 123;
+            let query = &rows[(seg.ids[p] - 1000) as usize * d..][..d];
+            let mut sc = Scratch::default();
+            let near = seg.search(query, 5, 0, Tolerance::default(), None, &mut sc);
+            assert!(near.iter().any(|h| h.id == seg.ids[p]) && sc.damage().is_none(), "{d} dimensions: {} hits, damage {:?}", near.len(), sc.damage());
+            // (`within` as far as the nearest rows' upper bounds reach)
+            let radius2 = near.iter().map(|h| h.upper).fold(0.0, f64::max);
+            // (row p and one row in 50: sparse, read one by one from the records)
+            let mut few = vec![0u64; n.div_ceil(64)];
+            (0..n).filter(|&r| r == p || r % 50 == 7).for_each(|r| few[r / 64] |= 1 << (r % 64));
+            type Search<'s> = &'s dyn Fn(&Segment, &mut Scratch) -> Vec<crate::Hit>;
+            let searches: [(&str, Search); 4] = [
+                ("exact", &|s: &Segment, sc: &mut Scratch| s.search(query, 5, 0, Tolerance::default(), None, sc)),
+                ("15 lists at a share of 1", &|s: &Segment, sc: &mut Scratch| s.search_with(query, 5, 15, Tolerance::default(), None, Tail::from(1.0), sc)),
+                ("within", &|s: &Segment, sc: &mut Scratch| s.within(query, radius2, Tolerance::default(), None, sc)),
+                ("by row", &|s: &Segment, sc: &mut Scratch| s.search(query, 5, 0, Tolerance::default(), Some(&few), sc)),
+            ];
+            let clean: Vec<Vec<crate::Hit>> = searches
+                .iter()
+                .map(|(name, search)| {
+                    let mut sc = Scratch::default();
+                    let hits = search(&seg, &mut sc);
+                    assert!(sc.damage().is_none() && hits.iter().any(|h| h.id == seg.ids[p]), "{d} dimensions, {name}");
+                    hits
+                })
+                .collect();
+            let (codes, numbers) = (at(base, seg.levels[0].row(p).as_ptr()), at(base, seg.levels[0].num(p)));
+            let mut bytes = vec![("codes", codes + 3), ("error", numbers + 7), ("half norm", numbers + 15)];
+            if nl == 1 {
+                bytes.push(("rho", numbers + 11));
+            }
+            for (what, byte) in bytes {
+                let mut damaged = built.clone();
+                view_mut(&mut damaged)[byte] ^= 0x10;
+                let bad = rebase(&seg, base, view(&damaged));
+                for ((name, search), clean) in searches.iter().zip(&clean) {
+                    let mut sc = Scratch::default();
+                    let hits = search(&bad, &mut sc);
+                    let right = if *name == "by row" { hits.is_empty() && sc.damage() == Some(Damage::Row { row: p, level: 0, copy: false }) } else { sc.damage().is_none() && hits == *clean };
+                    if !right {
+                        wrong.push(format!("{d} dimensions, sums {sums}, its record's {what}, {name}: damage {:?}, the answer {}", sc.damage(), if hits == *clean { "the same" } else { "changed" }));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// A buffer for a segment with read checks that is not aligned to 8: an error, never a panic.
     #[test]
     fn a_fold_into_an_unaligned_buffer_is_an_error() {

@@ -2860,6 +2860,10 @@ impl Segment<'_> {
                     }
                 }
                 alive.clear();
+                // (where the batch's rows had their first level read and checked: the records, or the
+                // first level's own sections where a sweep read the lists whole; a row that goes on
+                // past it is bounded with that copy, which is the one checked)
+                let mut read_from = levels;
                 if sparse && s == 0 {
                     // (the batch's lists are at start..next in `order`; its rows, these)
                     let (from, to) = (picked[start], picked[next]);
@@ -3091,6 +3095,7 @@ impl Segment<'_> {
                     } else {
                         // The lists whole: their first level as a sweep reads it (`by_list`).
                         let first = &by_list[0];
+                        read_from = by_list;
                         // (with sums, as they are read; the last level's rows have their ids too)
                         let mut lanes = checks.lanes(s).filter(|_| levels.len() > 1);
                         if !checks.ok() || (lanes.is_none() && !checks.rows(s, by_list, ids, 0, runs.iter().flat_map(|rows| rows.clone()))) {
@@ -3258,7 +3263,7 @@ impl Segment<'_> {
                     }
                     if ub < cut {
                         // (a list read before the bar existed has no other way to offer a closing row)
-                        if beyond.is_none() && first_of(first, q0, r, q0.proof).0 < cut {
+                        if beyond.is_none() && first_of(&read_from[0], q0, r, q0.proof).0 < cut {
                             beyond = Some((s, r));
                         }
                         continue;
@@ -3285,8 +3290,8 @@ impl Segment<'_> {
                     // Past every level: bound the row from both sides with unrounded weights.
                     *finished += 1;
                     past_finished += (sketched && !this_again) as usize;
-                    levels.iter().for_each(|l| touch_row(l, r));
-                    let (lower, upper) = bounds(levels, r);
+                    read_from.iter().for_each(|l| touch_row(l, r));
+                    let (lower, upper) = bounds(read_from, r);
                     let limit = radius.unwrap_or(if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY });
                     if lower > limit {
                         beyond.get_or_insert((s, r));
@@ -3307,7 +3312,7 @@ impl Segment<'_> {
                     }
                     cut = bar(&heap);
                     if narrow {
-                        let share = spread(levels, r, lower, upper);
+                        let share = spread(read_from, r, lower, upper);
                         shares.push(share);
                         let centre = (lower + upper) / 2.0;
                         tops.push(Kept(centre + (1.0 + share) / 2.0 * (upper - centre), ids[r]));
