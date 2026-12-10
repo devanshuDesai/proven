@@ -11,8 +11,9 @@
 //! the rows, and the real offsets of the lists and of their sketch blocks. A later version may
 //! add fields after these (`MODEL_VERSION`); a reader refuses a version it does not know.
 //! Version 2 adds one: the kind of read checks the segment keeps (`CheckKind`: 1 CRCs, 2 sums),
-//! which the reencoder makes again. A model of a segment without read checks is written as
-//! version 1, byte for byte as before; a version 1 model reads as one of no checks.
+//! which the reencoder makes again (a model keeps no checksums: one that says sums gets this
+//! reader's sums, whatever sums its segment had). A model of a segment without read checks is
+//! written as version 1, byte for byte as before; a version 1 model reads as one of no checks.
 //!
 //! Making the rows again is the build's own second pass (`build::Coder`), not a copy of it.
 

@@ -93,9 +93,10 @@ pub struct BuildOptions {
     pub checks: bool,
     /// With `checks`: the rows, sketch blocks and centres get sums instead of CRCs (`check`), which
     /// the kernels add up as they read them, for all the rows a search reads of a level at once.
-    /// They catch every error of one or two bits, and rows swapped, in what a search reads at
-    /// once; errors of three or four bits and random bytes only all but surely (a 32-bit word
-    /// replaced by random bits keeps its sum about one time in 2^21.5), where a CRC catches every
+    /// They catch every error of one or two bits, and rows swapped (but for rows whose sums agree,
+    /// as rows that differ only in words of equal lanes do), in what a search reads at once;
+    /// errors of three or four bits and random bytes only all but surely (a 32-bit word replaced
+    /// by random bits keeps its sum about one time in 2^21.5), where a CRC catches every
     /// error of up to three bits in a unit and misses random bytes one time in 2^32. They take 8
     /// bytes a row and level to a CRC's 4 (Cohere 1M: 633 MB, 620 MB with CRCs, 608 MB without
     /// checks). On by default. On Cohere 1M, against no checks (one binary, runs alternated

@@ -426,16 +426,18 @@ impl<'a> Segment<'a> {
             let stored = match small[check::KIND] {
                 check::KIND_CRC => check::Stored::Crc { lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)? },
                 check::KIND_SUMS => check::Stored::Sums { lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)? },
-                1 => return Err(bad("the checksums are a draft's sums, which this reader no longer reads: build the segment again")),
+                k if check::KINDS_EARLIER.contains(&k) => return Err(bad(check::EARLIER)),
                 _ => return Err(bad("the checksums are of a kind this reader does not know")),
             };
-            let (l, r, c) = match stored {
-                check::Stored::Crc { lists, rows, copies } => (lists.len(), rows.len(), copies.len()),
-                check::Stored::Sums { lists, rows, copies } => (lists.len(), rows.len(), copies.len()),
+            let (l, r, c, list_bytes, unit_bytes) = match stored {
+                check::Stored::Crc { lists, rows, copies } => (lists.len(), rows.len(), copies.len(), size_of::<[u32; 4]>(), size_of::<u32>()),
+                check::Stored::Sums { lists, rows, copies } => (lists.len(), rows.len(), copies.len(), size_of::<[u64; 8]>(), size_of::<u64>()),
             };
             if l != lists || Some(r) != n.checked_mul(nlevels) || Some(c) != n2.checked_mul(nlevels) {
                 return Err(bad("the checksums do not fit the header"));
             }
+            // (each check section no longer than its room: not into the next one)
+            check::in_rooms(t, bytes.len(), at, [8 * check::SMALL, list_bytes * l, unit_bytes * r, unit_bytes * c])?;
             Some(check::Checks { small, stored })
         } else {
             None

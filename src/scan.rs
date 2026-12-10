@@ -3607,15 +3607,18 @@ mod tests {
     }
 
     /// The sums of `rows` of `l` as a stream (`check::stream`: the k-th row unit k), on the
-    /// machine's widest path and on the path of a machine without AVX-512, which must agree.
+    /// machine's widest path and on the paths of a machine without AVX-512 or without VNNI, which
+    /// must agree (`check::Paths`: held while they are taken).
     fn rows_sums(l: &Level, rows: impl Iterator<Item = usize> + Clone) -> check::Sums {
-        use std::sync::atomic::Ordering::Relaxed;
-        let (mut wide, mut narrow) = (check::Sums::default(), check::Sums::default());
-        check::stream(&mut wide, rows.clone(), |r| check::row_spans(l, r, None));
-        check::NARROW.store(true, Relaxed);
-        check::stream(&mut narrow, rows, |r| check::row_spans(l, r, None));
-        check::NARROW.store(false, Relaxed);
+        let paths = check::Paths::hold();
+        let [wide, narrow, no_vnni] = [(false, false), (true, false), (false, true)].map(|(narrow, no_vnni)| {
+            paths.set(narrow, no_vnni);
+            let mut s = check::Sums::default();
+            check::stream(&mut s, rows.clone(), |r| check::row_spans(l, r, None));
+            s
+        });
         assert_eq!(wide, narrow, "the sums without AVX-512");
+        assert_eq!(wide, no_vnni, "the sums without VNNI");
         wide
     }
 

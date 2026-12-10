@@ -62,9 +62,12 @@
 //!   m_p (a + b), 0 only if b = -a; B then moves by m_p a (u - v), whose factors of two number at
 //!   most 21 + (those of u - v) < 64 in groups of fewer than 2^32 units: not 0;
 //! - two units swapped (A as it was): B moves by (u - v)(h_v - h_u), 0 only if the two sums agree
-//!   in their low 64 - (factors of two of u - v) bits; never when the units differ in one word
-//!   whose lanes differ (their sums then differ by m_p times a number under 2^22), else about one
-//!   time in 2^32 for units 2^32 apart, far less for nearer ones.
+//!   in their low 64 - (factors of two of u - v) bits. Units that differ in one word whose lanes
+//!   differ are always told apart (their sums differ by m_p times a number under 2^22 in size, so
+//!   by at most 21 factors of two). Units whose words differ only where their lanes agree (lo +
+//!   45 hi the same: (45, 0) and (0, 1), say) have the same sum, and a swap of them is always
+//!   missed; other units' sums agree in those bits about one time in 2^32 for units 2^32 apart,
+//!   far less for nearer ones.
 //! What the sums miss must leave A and B as they were. A word's lane keeps 21 of its 32 bits'
 //! worth, so a word replaced by random bits keeps its lane about one time in 2^21.5 (five or more
 //! bits flipped in the one word); random bytes over two words or more, about one time in 2^43 or
@@ -97,8 +100,13 @@ pub(crate) const IDS: usize = 10;
 /// centres' sums then in `CENT_CODES`, A, and `CENT_META`, B).
 pub(crate) const KIND: usize = 15;
 pub(crate) const KIND_CRC: u64 = 0;
-/// (1 was a draft's sums of 32 bits, which missed errors these catch: a reader refuses it.)
-pub(crate) const KIND_SUMS: u64 = 2;
+pub(crate) const KIND_SUMS: u64 = 3;
+/// Kinds of earlier development layouts of the read checks, which a reader refuses (`EARLIER`):
+/// 1, a draft's sums of 32 bits, which missed errors these catch; 2, sums of whole words times odd
+/// multipliers, with 32 bytes a list, which this reader would take for 64 and read past.
+pub(crate) const KINDS_EARLIER: [u64; 2] = [1, 2];
+/// What a reader says of a segment of an earlier kind (`KINDS_EARLIER`); hosts show it.
+pub(crate) const EARLIER: &str = "the segment was built by an earlier development layout of the read checks, which this version does not read: it must be rebuilt (REINDEX)";
 pub(crate) const SMALL: usize = 16;
 /// A list's words with sums (`Stored::Sums`): its offsets' CRC, its sketch blocks' sums (A then B),
 /// its rows' first level's (A, B) and its copies' (A, B).
@@ -735,6 +743,37 @@ pub(crate) static NARROW_VNNI: std::sync::atomic::AtomicBool = std::sync::atomic
 #[cfg(test)]
 pub(crate) static NARROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The paths the sums take, held by one test at a time: the flags (`NARROW`, `NARROW_VNNI`) are
+/// global, and a test that set them beside another could have them put back under it (both still
+/// pass, one of them on the wrong path). Tests set them only through this; dropped, the widest.
+#[cfg(test)]
+pub(crate) struct Paths {
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Paths {
+    /// Waits till no other test holds the paths.
+    pub(crate) fn hold() -> Self {
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Paths { _held: HELD.lock().unwrap_or_else(|e| e.into_inner()) }
+    }
+
+    /// From now on, the paths of a machine without AVX-512 (`narrow`) or of one with AVX-512 but
+    /// without VNNI (`no_vnni`); neither, the widest.
+    pub(crate) fn set(&self, narrow: bool, no_vnni: bool) {
+        NARROW.store(narrow, std::sync::atomic::Ordering::Relaxed);
+        NARROW_VNNI.store(no_vnni, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for Paths {
+    fn drop(&mut self) {
+        self.set(false, false);
+    }
+}
+
 /// Whether the sums go sixteen words at a time (AVX-512).
 #[inline(always)]
 fn wide() -> bool {
@@ -1104,6 +1143,22 @@ pub(crate) fn sums(seg: &Segment, sums: bool) -> Sealed {
     Sealed { small, lists, rows, copies }
 }
 
+/// Whether the check sections (from `at` in the section table `table`: offset and count each), of
+/// `bytes` bytes each in turn (`SMALL` words, the lists', the rows', the copies'), fit their rooms:
+/// each from its offset to the next offset any section starts at, or to `len`, the end of the
+/// buffer, after the last. A section that would run into the next is an error: its layout is not
+/// the one these sizes come from (an earlier kind's, or a damaged table).
+pub(crate) fn in_rooms(table: &[u64], len: usize, at: usize, bytes: [usize; SECTIONS]) -> std::io::Result<()> {
+    for (s, &b) in bytes.iter().enumerate() {
+        let off = table[2 * (at + s)];
+        let room = table.chunks_exact(2).map(|e| e[0]).filter(|&o| o > off).min().map_or(len, |o| (o as usize).min(len));
+        if (off as usize).checked_add(b).is_none_or(|end| end > room) || off > len as u64 {
+            return Err(crate::bad("a check section runs past its room in the section table (a layout of another kind of read checks, or a damaged table)"));
+        }
+    }
+    Ok(())
+}
+
 /// Writes the checksums of the segment in `out` (finished but for them, laid out with check
 /// sections of `kind` by `layout`), and last the header's and table's. The checksums are made
 /// from a view of `out`, which must therefore be aligned to 8 bytes: an error otherwise (and for
@@ -1122,11 +1177,11 @@ pub(crate) fn seal(out: &mut [u8], kind: CheckKind) -> std::io::Result<()> {
     let word = |out: &[u8], i: usize| u64::from_ne_bytes(out[8 * i..8 * i + 8].try_into().unwrap()) as usize;
     let nl = word(out, 6);
     let base = 12 + 4 * nl;
-    let [small_at, lists_at, rows_at, copies_at] = std::array::from_fn(|s| word(out, FIXED + 2 * (base + s)));
-    let fits = |at: usize, b: &[u8]| at.checked_add(b.len()).is_some_and(|end| end <= out.len());
-    if !fits(lists_at, &sealed.lists) || !fits(rows_at, &sealed.rows) || !fits(copies_at, &sealed.copies) || !fits(small_at, &[0; 8 * SMALL]) {
-        return Err(crate::bad("the check sections do not fit the buffer"));
-    }
+    // (each part where the table puts it, and no longer than its room there, all checked before
+    // anything is written: what does not fit is an error, never a part written)
+    let table: Vec<u64> = (0..2 * (base + SECTIONS)).map(|i| word(out, FIXED + i) as u64).collect();
+    let [small_at, lists_at, rows_at, copies_at] = std::array::from_fn(|s| table[2 * (base + s)] as usize);
+    in_rooms(&table, out.len(), base, [8 * SMALL, sealed.lists.len(), sealed.rows.len(), sealed.copies.len()])?;
     out[lists_at..][..sealed.lists.len()].copy_from_slice(&sealed.lists);
     out[rows_at..][..sealed.rows.len()].copy_from_slice(&sealed.rows);
     out[copies_at..][..sealed.copies.len()].copy_from_slice(&sealed.copies);
@@ -1206,6 +1261,57 @@ mod tests {
                 assert_eq!(hits[0].id, 1_000_000 + 7 * q as u64, "row {q} is its own nearest");
             }
         }
+    }
+
+    /// A segment of an earlier development layout of the read checks (`KINDS_EARLIER`) is refused
+    /// where it is read, saying so (`EARLIER`), and by `reseal`, which writes nothing. So is one
+    /// whose check sections do not fit the rooms its section table gives them (kind 2's 32 bytes a
+    /// list under this kind), and a seal of sums into a layout made for CRCs.
+    #[test]
+    fn earlier_kinds_and_check_sections_past_their_rooms_are_refused() {
+        let (n, d, lists) = (3000, 64, 40);
+        let rows = data(n, d, 12);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        o.lists = lists;
+        let built = words(&build(&rows, d, &ids, &o).unwrap());
+        let seg = Segment::from_bytes(view(&built)).unwrap();
+        assert_eq!(seg.check_kind(), CheckKind::Sums);
+        let base = 12 + 4 * seg.levels.len();
+        let entry = |s: usize| FIXED + 2 * (base + s); // (the table's word for check section s)
+        let small = built[entry(0)] as usize / 8;
+        for kind in KINDS_EARLIER {
+            let mut old = built.clone();
+            old[small + KIND] = kind;
+            let err = Segment::from_bytes(view(&old)).err().expect("an earlier kind is refused");
+            assert!(err.to_string().contains(EARLIER), "kind {kind}: {err}");
+            let before = old.clone();
+            let err = crate::reseal(view_mut(&mut old)).unwrap_err();
+            assert!(err.to_string().contains(EARLIER), "kind {kind}: {err}");
+            assert!(old == before, "kind {kind}: reseal wrote nothing");
+        }
+        // The lists' section with the room of 32 bytes a list (kind 2's), the rows' moved up to it.
+        let mut short = built.clone();
+        let lists_at = short[entry(1)] as usize;
+        assert_eq!(short[entry(1) + 1] as usize, lists);
+        short[entry(2)] = (lists_at + 32 * lists).next_multiple_of(64) as u64;
+        let before = short.clone();
+        let err = crate::reseal(view_mut(&mut short)).unwrap_err();
+        assert!(err.to_string().contains("runs past its room"), "{err}");
+        assert!(short == before, "reseal wrote nothing");
+        // (with the header's checksum made to match: refused where it is read too)
+        short[small + HEAD] = crc(&[&view(&short)[..8 * entry(SECTIONS)]]) as u64;
+        let err = Segment::from_bytes(view(&short)).err().expect("refused");
+        assert!(err.to_string().contains("runs past its room"), "{err}");
+        // Sums sealed into a layout made for CRCs (16 bytes a list, 4 a row and level).
+        o.check_sums = false;
+        let mut crcs = words(&build(&rows, d, &ids, &o).unwrap());
+        let before = crcs.clone();
+        let err = seal(view_mut(&mut crcs), CheckKind::Sums).unwrap_err();
+        assert!(err.to_string().contains("runs past its room"), "{err}");
+        assert!(crcs == before, "seal wrote nothing");
+        seal(view_mut(&mut crcs), CheckKind::Crc).unwrap();
+        assert!(crcs == before, "sealed again as it was built");
     }
 
     #[test]
@@ -1399,6 +1505,8 @@ mod tests {
     /// two groups' sums add up to their union's.
     #[test]
     fn sums_are_the_same_on_every_path_at_any_width() {
+        // (the paths held throughout: what is meant for the widest takes it)
+        let paths = Paths::hold();
         let mut rng = Rng(99);
         let data: Vec<u8> = (0..1 << 17).map(|_| rng.next() as u8).collect();
         // (shapes of a unit's three pieces: codes, numbers, id; past 768 bytes too)
@@ -1471,14 +1579,13 @@ mod tests {
         let (spans, units) = ([&data[..1000], &data[1000..1016], &data[1016..1024]], |u: usize| [&data[24 * u..][..16], &data[24 * u + 16..][..8]]);
         let (h, mut g) = (unit(&spans), Sums::default());
         group(&mut g, (3..80).chain(90..95), units);
-        NARROW_VNNI.store(true, std::sync::atomic::Ordering::Relaxed);
+        paths.set(false, true);
         let mut g1 = Sums::default();
         group(&mut g1, (3..80).chain(90..95), units);
-        NARROW_VNNI.store(false, std::sync::atomic::Ordering::Relaxed);
-        NARROW.store(true, std::sync::atomic::Ordering::Relaxed);
+        paths.set(true, false);
         let (h2, mut g2) = (unit(&spans), Sums::default());
         group(&mut g2, (3..80).chain(90..95), units);
-        NARROW.store(false, std::sync::atomic::Ordering::Relaxed);
+        paths.set(false, false);
         assert_eq!((h, g), (h2, g2), "without AVX-512");
         assert_eq!(g, g1, "without VNNI");
         // a stream: the k-th item unit k; stored sums shifted to their places agree
@@ -1502,16 +1609,14 @@ mod tests {
             let units: Vec<&[u8]> = spans.iter().flat_map(|s| s.chunks_exact(size)).collect();
             let mut want = Sums::default();
             group(&mut want, 9..9 + units.len(), |u| [units[u - 9]]);
-            let paths = [(false, false), (true, false), (false, true)].map(|(narrow, vnni)| {
-                NARROW.store(narrow, std::sync::atomic::Ordering::Relaxed);
-                NARROW_VNNI.store(vnni, std::sync::atomic::Ordering::Relaxed);
+            let got = [(false, false), (true, false), (false, true)].map(|(narrow, vnni)| {
+                paths.set(narrow, vnni);
                 let mut got = Sums::default();
                 blocks(&mut got, 9, size, spans.iter().copied());
                 got
             });
-            NARROW.store(false, std::sync::atomic::Ordering::Relaxed);
-            NARROW_VNNI.store(false, std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(paths, [want; 3], "units of {size} bytes end to end");
+            paths.set(false, false);
+            assert_eq!(got, [want; 3], "units of {size} bytes end to end");
         }
     }
 
