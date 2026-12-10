@@ -92,6 +92,26 @@ unsafe fn fold4(a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __m128i {
     _mm512_castsi512_si128(_mm512_permutexvar_epi32(_mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), v))
 }
 
+/// `len` weights from `p` as 64-byte vectors, the last masked to them (zeros past the last), then
+/// vectors of zeros: as a kernel takes a query's weights, made where it starts (a search under a
+/// sparse filter starts one for every few rows). (Loaded in a loop: built by `array::from_fn`
+/// from a zero-padded copy, it was a call a vector where the kernels add sums as they read.)
+///
+/// # Safety
+/// AVX-512 F and BW; `len` bytes readable from p, `len` at most 64 V.
+#[inline(always)]
+unsafe fn vectors<const V: usize>(p: *const i8, len: usize) -> [__m512i; V] {
+    debug_assert!(len <= 64 * V);
+    let mut v = [_mm512_setzero_si512(); V];
+    let mut c = 0;
+    while 64 * c < len && c < V {
+        let left = len - 64 * c;
+        v[c] = if left >= 64 { _mm512_loadu_si512(p.add(64 * c).cast()) } else { _mm512_maskz_loadu_epi8((1u64 << left) - 1, p.add(64 * c)) };
+        c += 1;
+    }
+    v
+}
+
 /// vpdpbusd multiplies unsigned bytes by signed ones, so a row's codes are moved up by 128 (their
 /// top bit flipped) and 128 sum(w) is taken off the end. Exact for any bytes.
 struct Vnni<const P: usize> {
@@ -122,10 +142,8 @@ impl<const P: usize> Dots<P> for Vnni<P> {
     #[inline(always)]
     unsafe fn new(w: &[i8]) -> Self {
         assert!(w.len() == 16 * P && P <= 32);
-        let mut padded = [0i8; 512];
-        padded[..w.len()].copy_from_slice(w);
         Vnni {
-            w: std::array::from_fn(|c| _mm512_loadu_si512(padded.as_ptr().add(64 * c).cast())),
+            w: vectors(w.as_ptr(), 16 * P),
             tail: if P % 4 == 0 { !0 } else { (1u64 << (16 * (P % 4))) - 1 },
             bias: _mm_set1_epi32(128 * w.iter().map(|&x| x as i32).sum::<i32>()),
         }
@@ -174,12 +192,9 @@ impl<const P: usize> Dots<P> for Vnni4<P> {
     #[inline(always)]
     unsafe fn new(w: &[i8]) -> Self {
         assert!(w.len() == 16 * P && P <= 32 && P % 2 == 0);
-        let (mut lo, mut hi) = ([0i8; 256], [0i8; 256]);
-        lo[..8 * P].copy_from_slice(&w[..8 * P]);
-        hi[..8 * P].copy_from_slice(&w[8 * P..]);
         Vnni4 {
-            lo: std::array::from_fn(|c| _mm512_loadu_si512(lo.as_ptr().add(64 * c).cast())),
-            hi: std::array::from_fn(|c| _mm512_loadu_si512(hi.as_ptr().add(64 * c).cast())),
+            lo: vectors(w.as_ptr(), 8 * P),
+            hi: vectors(w.as_ptr().add(8 * P), 8 * P),
             tail: if 8 * P % 64 == 0 { !0 } else { (1u64 << (8 * P % 64)) - 1 },
             bias: _mm_set1_epi32(NIBBLE * w.iter().map(|&x| x as i32).sum::<i32>()),
         }
