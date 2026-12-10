@@ -17,7 +17,7 @@
 //!
 //! Making the rows again is the build's own second pass (`build::Coder`), not a copy of it.
 
-use crate::build::{bytes_of, layout, Coder, Placed, Rows};
+use crate::build::{bytes_of, layout, Coder, Layout, Placed, Rows};
 use crate::scan::Encoded;
 use crate::{bad, CheckKind, Copies, Level, Metric, Segment, Sketch, FIXED, MAGIC};
 use std::io;
@@ -54,7 +54,7 @@ fn empty_layout(seg: &Segment) -> (Vec<u64>, usize) {
     let levels: Vec<usize> = seg.levels.iter().map(|l| l.hi - l.lo).collect();
     let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
     let dp = levels.iter().sum::<usize>() as u64;
-    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, false, CheckKind::None);
+    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, Layout::Sections, CheckKind::None);
     let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
     let units = seg.sketch.as_ref().map_or([0f32; 4], |s| s.units);
     (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), seg.bmax.to_bits(), 0, sk as u64);
@@ -135,6 +135,13 @@ impl<'a> Segment<'a> {
         out.push(("sketches".into(), o, l));
         out
     }
+}
+
+/// How the segment a model makes again lays its rows out (`sk` bits of sketch a row): as a build
+/// does, the first level apart and the levels after it in records where there are sketches,
+/// whatever layout the segment the model was written from had (a model does not say).
+fn laid(sk: usize) -> Layout {
+    if sk > 0 { Layout::FirstApart } else { Layout::Sections }
 }
 
 /// Bytes of a model's tail: its head, the lists' and sketch blocks' offsets, and in version 2 the
@@ -268,7 +275,7 @@ impl<'a> Model<'a> {
         let levels: Vec<usize> = self.seg.levels.iter().map(|l| l.hi - l.lo).collect();
         let bits: Vec<usize> = self.seg.levels.iter().map(|l| l.bits).collect();
         let sk = self.seg.sketch.as_ref().map_or(0, |s| s.dims);
-        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), sk > 0, self.kind).1
+        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), laid(sk), self.kind).1
     }
 
     fn head(&self) -> [u64; 8] {
@@ -290,7 +297,7 @@ impl<'a> Model<'a> {
         let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
         let nl = levels.len();
         let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
-        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), sk > 0, self.kind);
+        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), laid(sk), self.kind);
         let start = |section: usize| words[FIXED + 2 * section] as usize;
         let out = &mut out[..len];
         let small: [&[u8]; 6] = [bytes_of(seg.mean), bytes_of(seg.basis), bytes_of(seg.step), bytes_of(seg.cent.codes), bytes_of(seg.cent.meta), bytes_of(&self.off)];
@@ -370,7 +377,7 @@ impl Reencoder<'_> {
     /// count for nothing.
     pub fn finish(self) -> io::Result<()> {
         self.coder.finish(0, self.out)?;
-        if self.out[..8] == *b"PROVEN07" {
+        if crate::checks_at(self.out) {
             crate::check::seal(self.out, self.kind)?;
         }
         Ok(())

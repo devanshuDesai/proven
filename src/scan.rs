@@ -142,7 +142,7 @@ const BATCH: usize = 512;
 /// times k of its rows (at least `FRONT_LEAST`), those its sketches allow most, to every level: the
 /// list's front rows. The bar they set then rules out the rest of the list by its sketches, as it
 /// does in the lists after it. Without this the first list's first level is read whole: in a
-/// segment of records (`MAGIC_06`), the whole list, 160 pages of the 10M Cohere index's lists of
+/// segment whose records hold the first level (`MAGIC_06`), the whole list, 160 pages of the 10M Cohere index's lists of
 /// 790 rows when not in memory. (The share each round may let through, `SEED_PAST_SHARE`, does not
 /// count the first list, as before.)
 const FRONT_PER_K: usize = 2;
@@ -3095,7 +3095,7 @@ impl Segment<'_> {
                         if let Some(advise) = mapped_advice.filter(|_| s == 0 && self.sketch.is_some()) {
                             // (the first level, read row by row where rows have sketches: these lists whole)
                             for rows in runs.iter().filter(|rows| !rows.is_empty()) {
-                                // (rows in records: the records whole, which hold the first level)
+                                // (first level in records, as before `MAGIC_08`: the records whole)
                                 let last = rows.end - 1;
                                 advise(crate::build::bytes_of(&first.codes[rows.start * first.stride..last * first.stride + first.bytes()]));
                                 advise(crate::build::bytes_of(&first.meta[rows.start * first.mstride..=last * first.mstride]));

@@ -1,5 +1,6 @@
 //! Read checks: a checksum for every unit of bytes a search reads, stored beside the segment
-//! (`MAGIC_07`) and checked where the search reads the unit, before its bytes decide anything.
+//! (`MAGIC_09`, and in the format before `MAGIC_07`) and checked where the search reads the unit,
+//! before its bytes decide anything.
 //!
 //! A host maps a segment from a file and trusts what the page cache hands it. Bytes that change
 //! below the file system (a damaged block re-read after the page was dropped) would otherwise give
@@ -89,7 +90,8 @@ use std::sync::OnceLock;
 /// CRC-32C's polynomial, reflected.
 const POLY: u32 = 0x82F6_3B78;
 
-/// The check sections' place in the table: after the 12 + 4 nl sections of `MAGIC_06`.
+/// The check sections' place in the table: after the 12 + 4 nl sections of `MAGIC_08` (or of
+/// `MAGIC_06`).
 pub(crate) const SECTIONS: usize = 4;
 
 /// Slots of the `small` section (u64 each, the CRC in the low 32 bits).
@@ -123,7 +125,7 @@ pub(crate) const LIST_SKETCH: usize = 1;
 pub(crate) const LIST_FIRST: usize = 3;
 pub(crate) const SLOT_NAMES: [&str; 11] = ["mean", "basis", "steps", "centres' codes", "centres' numbers", "copies' rows", "header", "lists' offsets", "copies' offsets", "sketches' offsets", "ids"];
 
-/// A segment's stored checksums (`MAGIC_07`).
+/// A segment's stored checksums (`MAGIC_09`, `MAGIC_07`).
 pub(crate) struct Checks<'a> {
     /// The sections read whole, by slot.
     pub small: &'a [u64],
@@ -1281,7 +1283,7 @@ pub(crate) fn seal(out: &mut [u8], kind: CheckKind) -> std::io::Result<()> {
     if out.as_ptr() as usize % 8 != 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a segment with read checks is written to a buffer aligned to 8 bytes (its checks are made from a view of it)"));
     }
-    if kind == CheckKind::None || out.get(..8) != Some(&crate::MAGIC_07.to_le_bytes()[..]) {
+    if kind == CheckKind::None || !crate::checks_at(out) {
         return Err(crate::bad("not a segment laid out for read checks"));
     }
     let sealed = {
@@ -1308,7 +1310,8 @@ pub(crate) fn seal(out: &mut [u8], kind: CheckKind) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build, BuildOptions, CheckKind, Damage, Metric, Scratch, Tail, Tolerance};
+    use crate::build::{self, build, Layout};
+    use crate::{BuildOptions, CheckKind, Damage, Metric, Scratch, Tail, Tolerance};
 
     /// Clustered rows with a decaying spectrum (as tests/exact.rs makes them).
     fn data(n: usize, d: usize, seed: u64) -> Vec<f32> {
@@ -1448,7 +1451,7 @@ mod tests {
                 assert!(seg.sketch.is_some() && seg.copies.ids.is_empty() == (copies == 0.0));
                 let base = view(&built);
                 let mut unchecked = built.clone();
-                unchecked[0] = u64::from_le_bytes(*b"PROVEN06");
+                unchecked[0] = unchecked_magic(built[0]);
                 let plain = Segment::from_bytes(view(&unchecked)).unwrap();
                 // one row in 20 kept (sparse: fewer than one in 8), and three rows
                 let keep = |every: usize| {
@@ -1514,15 +1517,27 @@ mod tests {
 
     #[test]
     fn a_damaged_byte_in_any_unit_a_search_reads_is_reported() {
-        damage_is_reported(false);
+        damage_is_reported(false, Layout::FirstApart);
     }
 
     #[test]
     fn a_damaged_byte_in_any_unit_a_search_reads_is_reported_with_lane_sums() {
-        damage_is_reported(true);
+        damage_is_reported(true, Layout::FirstApart);
     }
 
-    fn damage_is_reported(sums: bool) {
+    /// The magic of the same bytes read without read checks: PROVEN07's is PROVEN06, PROVEN09's
+    /// PROVEN08.
+    fn unchecked_magic(magic: u64) -> u64 {
+        match magic {
+            crate::MAGIC_07 => crate::MAGIC_06,
+            crate::MAGIC_09 => crate::MAGIC_08,
+            m => panic!("{:?} keeps no read checks", m.to_le_bytes()),
+        }
+    }
+
+    /// Rows laid out as `laid` says (the first level apart, or in records with the rest), damage in
+    /// each unit a search reads: the first level's section, a record, a copy, the rest.
+    fn damage_is_reported(sums: bool, laid: Layout) {
         let (n, d) = (6000, 160); // (more coordinates than the centres keep: no list leans, every list a guess reads is read by its sketches)
         let rows = data(n, d, 7);
         let ids: Vec<u64> = (0..n as u64).map(|i| 1000 + i).collect();
@@ -1532,10 +1547,12 @@ mod tests {
         o.lists = 60;
         o.sketch = Some(32);
         o.check_sums = sums;
-        let built = words(&build(&rows, d, &ids, &o).unwrap());
+        let built = words(&build::build_as(&rows, d, &ids, &o, laid).unwrap());
         let seg = Segment::from_bytes(view(&built)).unwrap();
         assert!(seg.checks.as_ref().unwrap().sums() == sums);
         assert!(seg.checked() && seg.sketch.is_some() && !seg.copies.ids.is_empty() && seg.levels.len() >= 3, "a segment with records, sketches, copies and checks");
+        // (the first level in a section of its own, or in the records with the rest)
+        assert!(seg.levels[0].dense_rows() == (laid == Layout::FirstApart) && seg.levels[1..].iter().all(|l| !l.dense_rows()), "{laid:?}");
         let (lists, nl) = (seg.lists(), seg.levels.len());
         // The query: row q of the data, at place p of the segment; a copy of some row is also damaged.
         let p = 123;
@@ -1549,7 +1566,7 @@ mod tests {
         // Undamaged: answers as the same bytes read without checks (the format before), and no damage.
         let mut sc = Scratch::default();
         let mut old = built.clone();
-        old[0] = u64::from_le_bytes(*b"PROVEN06");
+        old[0] = unchecked_magic(built[0]);
         let unchecked = Segment::from_bytes(view(&old)).unwrap();
         assert!(!unchecked.checked());
         let mut sc2 = Scratch::default();
@@ -1603,7 +1620,7 @@ mod tests {
             assert!(hits.is_empty(), "{name}: rows returned from damaged bytes");
             // read without checks, the same bytes answer (wrongly or not) with no error
             let mut unchecked = damaged.clone();
-            unchecked[0] = u64::from_le_bytes(*b"PROVEN06");
+            unchecked[0] = unchecked_magic(built[0]);
             let mut sc = Scratch::default();
             let mut plain = rebase(&Segment::from_bytes(view(&old)).unwrap(), view(&old), view(&unchecked));
             plain.checks = None;
@@ -1989,9 +2006,9 @@ mod tests {
     }
 
     /// A segment's check kind (none, CRC, sums) is the build's, and its folds and the model's
-    /// reencoder keep it: a segment of the format before (PROVEN06) made again from its model is
-    /// the same bytes, folded it is PROVEN06 again; one with checks of either kind made again is
-    /// the same bytes, folded it keeps its kind. The model says the kind (a model of a segment
+    /// reencoder keep it: a segment without checks (PROVEN08) made again from its model is the
+    /// same bytes, folded it is PROVEN08 again; one with checks of either kind (PROVEN09) made
+    /// again is the same bytes, folded it keeps its kind. The model says the kind (a model of a segment
     /// with no checks is written as before, version 1).
     #[test]
     fn folds_and_the_reencoder_keep_the_check_kind() {
@@ -2002,7 +2019,7 @@ mod tests {
             let mut o = BuildOptions::default();
             (o.lists, o.sketch, o.checks, o.check_sums) = (30, Some(32), kind != CheckKind::None, kind == CheckKind::Sums);
             let built = words(&build(&rows, d, &ids, &o).unwrap());
-            let magic: &[u8] = if kind == CheckKind::None { b"PROVEN06" } else { b"PROVEN07" };
+            let magic: &[u8] = if kind == CheckKind::None { b"PROVEN08" } else { b"PROVEN09" };
             assert_eq!(&view(&built)[..8], magic);
             let seg = Segment::from_bytes(view(&built)).unwrap();
             assert_eq!(seg.check_kind(), kind);

@@ -3,7 +3,7 @@
 //! the new segment bounds every row exactly as the old one and the added rows did; the added rows
 //! gain what only a segment gives them (sketches, and one store to read).
 
-use crate::build::{bytes_of, layout, row_at};
+use crate::build::{bytes_of, layout, row_at, Layout};
 use crate::scan::Extra;
 use crate::{Segment, FIXED};
 
@@ -51,9 +51,11 @@ impl<'s> Segment<'s> {
         let bits: Vec<usize> = self.levels.iter().map(|l| l.bits).collect();
         let dp = widths.iter().sum::<usize>() as u64;
         let head = [0, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
-        // (rows in records where there are sketches, as the build lays them out; read checks of the
-        // segment's kind, so a fold keeps its format: PROVEN06 stays PROVEN06)
-        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), sk > 0, self.check_kind());
+        // (rows in records where there are sketches, as the build lays them out, the first level
+        // apart: a segment of the format before, every level in records, is folded into this one;
+        // read checks of the segment's kind, so a fold keeps its format: PROVEN08 stays PROVEN08)
+        let laid = if sk > 0 { Layout::FirstApart } else { Layout::Sections };
+        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), laid, self.check_kind());
         Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len }
     }
 }
@@ -99,7 +101,7 @@ impl Fold<'_> {
     pub fn write_with(&self, out: &mut [u8], mut every: impl FnMut()) -> std::io::Result<()> {
         const EVERY: usize = 1 << 13;
         assert_eq!(out.len(), self.len, "the planned length");
-        if self.words[0] == crate::MAGIC_07 && out.as_ptr() as usize % 8 != 0 {
+        if crate::checked_magic(self.words[0]) && out.as_ptr() as usize % 8 != 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a segment with read checks is written to a buffer aligned to 8 bytes (its checks are made from a view of it)"));
         }
         let (seg, nl, lists) = (self.seg, self.seg.levels.len(), self.seg.lists());
@@ -179,7 +181,7 @@ impl Fold<'_> {
         (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), bmax.to_bits(), 0, seg.sketch.as_ref().map_or(0, |s| s.dims as u64));
         (0..4).for_each(|k| words[20 + k] = units[k].to_bits());
         out[..8 * words.len()].copy_from_slice(bytes_of(&words));
-        if out[..8] == *b"PROVEN07" {
+        if crate::checks_at(out) {
             // ponytail: the rows copied from the old segment are not checked as they are read here,
             // so bytes damaged there would be sealed with fresh checksums; check them first.
             crate::check::seal(out, seg.check_kind())?;

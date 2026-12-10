@@ -37,17 +37,38 @@ const MAGIC_04: u64 = u64::from_le_bytes(*b"PROVEN04");
 /// Segments whose rows lie in records: each row's numbers for every level, then its codes for
 /// every level, side by side (see `layout`), where the other formats keep a section a level. A
 /// search reads the levels of a row past its sketch from one page, not a page a level. Level words
-/// are `MAGIC`'s. Builds with sketches write it.
+/// are `MAGIC`'s. Builds with sketches wrote it before `MAGIC_08`; it is read as before.
 const MAGIC_06: u64 = u64::from_le_bytes(*b"PROVEN06");
 /// `MAGIC_06`'s layout with read checks: four more sections after its table's (`check`), holding
 /// a checksum for every unit of bytes a search reads (CRC-32C, or sums for the rows, sketch blocks
 /// and centres: `CheckKind`), which a search checks as it reads the unit.
 /// Its first 12 + 4 levels sections are `MAGIC_06`'s, byte for byte: a reader of that format reads
-/// it as such if the magic says so (and checks nothing).
+/// it as such if the magic says so (and checks nothing). Builds wrote it before `MAGIC_09`.
 const MAGIC_07: u64 = u64::from_le_bytes(*b"PROVEN07");
+/// Segments whose rows' first level lies in a section of its own, its codes and its numbers row
+/// after row as in `MAGIC_04`, and whose levels after the first lie in records as in `MAGIC_06`:
+/// each row's numbers for those levels, then its codes for them. A search that proves reads the
+/// first level of every row of the lists it reads, and nothing more of most of them: in
+/// `MAGIC_06`'s records those 144 bytes a row (Cohere's embeddings) lay among 560, and the sweep
+/// pulled about twice the cache lines it used. A row read past its first level still reads its
+/// later levels from one page. Level words are `MAGIC`'s. Builds with sketches write it.
+const MAGIC_08: u64 = u64::from_le_bytes(*b"PROVEN08");
+/// `MAGIC_08`'s layout with read checks, as `MAGIC_07` is `MAGIC_06`'s: the same four sections
+/// after its table's, the same units with the same checksums (a row's unit at a level is its codes,
+/// its numbers and at the last level its id, wherever they lie). Its first 12 + 4 levels sections
+/// are `MAGIC_08`'s, byte for byte.
+const MAGIC_09: u64 = u64::from_le_bytes(*b"PROVEN09");
 /// Header words before the section table.
 const FIXED: usize = 24;
 const MAX_LEVELS: usize = 8;
+
+/// Every magic this reader reads.
+const MAGICS: [u64; 6] = [MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAGIC_08, MAGIC_09];
+
+/// Whether a segment of this magic keeps read checks.
+fn checked_magic(magic: u64) -> bool {
+    magic == MAGIC_07 || magic == MAGIC_09
+}
 
 /// The read checks a segment keeps (`Segment::check_kind`), chosen at its build
 /// (`BuildOptions::checks`, `BuildOptions::check_sums`) and kept by its folds and by the
@@ -129,7 +150,7 @@ pub struct Segment<'a> {
     /// The centres' leading coordinates again, made by the first `encode` that may use them
     /// (`scan::Lead`): held here, never stored. (Made only where a kernel reads them: x86.)
     pub(crate) lead: std::sync::OnceLock<Option<scan::Lead>>,
-    /// The stored checksums of what a search reads (`MAGIC_07`), if the segment keeps them.
+    /// The stored checksums of what a search reads (`MAGIC_09`, `MAGIC_07`), if the segment keeps them.
     pub(crate) checks: Option<check::Checks<'a>>,
 }
 
@@ -174,7 +195,8 @@ pub(crate) struct Level<'a> {
     /// Rows.
     pub n: usize,
     /// Bytes from a row's codes to the next row's: `bytes()` where the level's codes lie in a
-    /// section of their own, a row's record where a row's levels lie together (`MAGIC_06`).
+    /// section of their own, a row's record where the level lies in records (every level in
+    /// `MAGIC_06`, the levels after the first in `MAGIC_08`).
     pub stride: usize,
     /// The same for the numbers, in fours of floats: 1, or a record's sixteenths.
     pub mstride: usize,
@@ -239,8 +261,8 @@ pub(crate) fn unpack4(packed: &[i8], out: &mut [i8]) {
     }
 }
 
-/// Bytes of a row's record (`MAGIC_06`) whose levels keep `code_bytes` bytes of codes each: four
-/// floats of numbers a level, then the codes, rounded up to 16 bytes.
+/// Bytes of a row's record (`MAGIC_06`, `MAGIC_08`) whose levels keep `code_bytes` bytes of codes
+/// each: four floats of numbers a level, then the codes, rounded up to 16 bytes.
 pub(crate) fn record_bytes(code_bytes: impl Iterator<Item = usize>) -> usize {
     code_bytes.map(|w| 16 + w).sum::<usize>().next_multiple_of(16)
 }
@@ -282,7 +304,7 @@ fn strided<'a, T>(bytes: &'a [u8], table: &[u64], section: usize, stride: usize,
 /// host that stores the segment in pieces reads to name its rows without reading the rest.
 pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
     let word = |i: usize| head.get(8 * i..8 * i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(|| bad("too short"));
-    if ![MAGIC, MAGIC_04, MAGIC_06, MAGIC_07].contains(&(word(0)? as u64)) {
+    if !MAGICS.contains(&(word(0)? as u64)) {
         return Err(bad("not a segment"));
     }
     Ok((word(FIXED + 12)?, word(FIXED + 13)?))
@@ -291,13 +313,22 @@ pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
 /// Bytes of a segment's start that hold what `ids_at` reads.
 pub const HEAD_BYTES: usize = 8 * (FIXED + 14);
 
-/// Makes a segment's read checks (`MAGIC_07`) again, of the kind it has, after its host changed
-/// bytes they cover: a host that builds with each row named by its place and writes its own ids in
-/// after (at `ids_at`) calls this next, or every search that reads a row's last level reports it
-/// damaged. Bytes it writes the checks over are trusted as they are. A segment without read checks
-/// is left as it is. The bytes must be aligned to 8 (an error otherwise), as for `from_bytes`.
+/// Whether the segment that starts with `head` (its first 8 bytes at least) keeps read checks, by
+/// its magic (`PROVEN07` or `PROVEN09`; `Segment::checked` once it is read): for a host that keeps
+/// data of its own beside the segment, with checksums of its own only where the segment's searches
+/// check what they read, and must know which before it reads the segment.
+pub fn checks_at(head: &[u8]) -> bool {
+    head.get(..8).is_some_and(|m| checked_magic(u64::from_le_bytes(m.try_into().unwrap())))
+}
+
+/// Makes a segment's read checks (`MAGIC_07`, `MAGIC_09`) again, of the kind it has, after its host
+/// changed bytes they cover: a host that builds with each row named by its place and writes its own
+/// ids in after (at `ids_at`) calls this next, or every search that reads a row's last level
+/// reports it damaged. Bytes it writes the checks over are trusted as they are. A segment without
+/// read checks is left as it is. The bytes must be aligned to 8 (an error otherwise), as for
+/// `from_bytes`.
 pub fn reseal(bytes: &mut [u8]) -> io::Result<()> {
-    if bytes.get(..8) != Some(&MAGIC_07.to_le_bytes()[..]) {
+    if !checks_at(bytes) {
         return Ok(());
     }
     if bytes.as_ptr() as usize % 8 != 0 {
@@ -309,14 +340,15 @@ pub fn reseal(bytes: &mut [u8]) -> io::Result<()> {
 
 impl<'a> Segment<'a> {
     /// Reads a segment from bytes aligned to 8. Checks the header and that every array fits; reads
-    /// nothing else. A segment with read checks (`MAGIC_07`) has its header and section table
-    /// checked against their checksum here (once: what is read of them is kept), and every other
-    /// unit when a search reads it (`Scratch::damage`).
+    /// nothing else. A segment with read checks (`MAGIC_07`, `MAGIC_09`) has its header and section
+    /// table checked against their checksum here (once: what is read of them is kept), and every
+    /// other unit when a search reads it (`Scratch::damage`).
     pub fn from_bytes(bytes: &'a [u8]) -> io::Result<Self> {
         Self::parse(bytes, true)
     }
 
-    /// Whether the segment keeps read checks (`MAGIC_07`): its searches check what they read.
+    /// Whether the segment keeps read checks (`MAGIC_07`, `MAGIC_09`): its searches check what
+    /// they read.
     pub fn checked(&self) -> bool {
         self.checks.is_some()
     }
@@ -328,10 +360,10 @@ impl<'a> Segment<'a> {
         }
         // SAFETY: at least FIXED aligned words (checked above).
         let h = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), FIXED) };
-        if ![MAGIC, MAGIC_04, MAGIC_06, MAGIC_07].contains(&h[0]) {
+        if !MAGICS.contains(&h[0]) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a proven segment, or one from another format version"));
         }
-        let records = h[0] == MAGIC_06 || h[0] == MAGIC_07;
+        let checked = checked_magic(h[0]);
         let (n, d, dp, lists, cd, nlevels) = (h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize, h[5] as usize, h[6] as usize);
         let metric = match h[7] {
             0 => Metric::L2,
@@ -341,7 +373,7 @@ impl<'a> Segment<'a> {
         if nlevels == 0 || nlevels > MAX_LEVELS || dp % 16 != 0 || dp == 0 || cd > dp || cd == 0 || cd % 16 != 0 || lists == 0 {
             return Err(bad("inconsistent header"));
         }
-        let sections = 12 + 4 * nlevels + if h[0] == MAGIC_07 { check::SECTIONS } else { 0 };
+        let sections = 12 + 4 * nlevels + if checked { check::SECTIONS } else { 0 };
         if bytes.len() < 8 * (FIXED + 2 * sections) {
             return Err(bad("truncated section table"));
         }
@@ -363,16 +395,27 @@ impl<'a> Segment<'a> {
             shape.push((lo, hi, bits));
             lo = hi;
         }
-        if records {
-            // A row's record: its numbers for every level, then its codes for every level. (Every
-            // sum checked: a damaged header may say anything.)
-            let widths = shape.iter().map(|&(lo, hi, bits)| (hi - lo).checked_mul(bits).map(|x| x / 8)).collect::<Option<Vec<usize>>>().ok_or_else(|| bad("a level's width"))?;
+        // The levels before `from` lie in sections of their own, a level's rows side by side; the
+        // rest in records (`build::Layout`).
+        let from = build::Layout::of(h[0]).records_from(nlevels);
+        for (i, &(lo, hi, bits)) in shape.iter().enumerate().take(from) {
+            let level = Level::dense(lo, hi, bits, view(bytes, t, 7 + 2 * i)?, view(bytes, t, 8 + 2 * i)?);
+            if n.checked_mul(level.bytes()) != Some(level.codes.len()) || level.meta.len() != n {
+                return Err(bad("a level's arrays do not fit the row count"));
+            }
+            levels.push(level);
+        }
+        if from < nlevels {
+            // A row's record: its numbers for every level from `from` on, then its codes for each.
+            // (Every sum checked: a damaged header may say anything.)
+            let widths = shape[from..].iter().map(|&(lo, hi, bits)| (hi - lo).checked_mul(bits).map(|x| x / 8)).collect::<Option<Vec<usize>>>().ok_or_else(|| bad("a level's width"))?;
             let rec = widths.iter().try_fold(0usize, |a, &w| a.checked_add(16)?.checked_add(w)).and_then(|r| r.checked_next_multiple_of(16)).ok_or_else(|| bad("a record's length"))?;
-            let region = t[2 * 8] as usize; // (level 0's numbers open the first record)
-            let mut code_at = region.checked_add(16 * nlevels).ok_or_else(|| bad("the records' offset"))?;
-            for (i, (&(lo, hi, bits), &w)) in shape.iter().zip(&widths).enumerate() {
-                // (region + 16 i is below code_at, which did not overflow)
-                if t[2 * (7 + 2 * i)] as usize != code_at || t[2 * (8 + 2 * i)] as usize != region + 16 * i || t[2 * (7 + 2 * i) + 1] as usize != n || t[2 * (8 + 2 * i) + 1] as usize != n {
+            let region = t[2 * (8 + 2 * from)] as usize; // (the numbers of level `from` open the first record)
+            let mut code_at = region.checked_add(16 * (nlevels - from)).ok_or_else(|| bad("the records' offset"))?;
+            for (j, (&(lo, hi, bits), &w)) in shape[from..].iter().zip(&widths).enumerate() {
+                let i = from + j;
+                // (region + 16 j is below code_at, which did not overflow)
+                if t[2 * (7 + 2 * i)] as usize != code_at || t[2 * (8 + 2 * i)] as usize != region + 16 * j || t[2 * (7 + 2 * i) + 1] as usize != n || t[2 * (8 + 2 * i) + 1] as usize != n {
                     return Err(bad("a level's place in the records"));
                 }
                 let level = Level { lo, hi, bits, codes: strided(bytes, t, 7 + 2 * i, rec, w)?, meta: strided(bytes, t, 8 + 2 * i, rec, 1)?, n, stride: rec, mstride: rec / 16 };
@@ -381,14 +424,6 @@ impl<'a> Segment<'a> {
             }
             if n.checked_mul(rec).and_then(|x| x.checked_add(region)).is_none_or(|end| end > bytes.len()) {
                 return Err(bad("records out of bounds"));
-            }
-        } else {
-            for (i, &(lo, hi, bits)) in shape.iter().enumerate() {
-                let level = Level::dense(lo, hi, bits, view(bytes, t, 7 + 2 * i)?, view(bytes, t, 8 + 2 * i)?);
-                if n.checked_mul(level.bytes()) != Some(level.codes.len()) || level.meta.len() != n {
-                    return Err(bad("a level's arrays do not fit the row count"));
-                }
-                levels.push(level);
             }
         }
         let n2 = h[18] as usize;
@@ -414,7 +449,7 @@ impl<'a> Segment<'a> {
             return Err(bad("arrays do not fit the header"));
         }
         let empty = (0..lists).filter(|&i| off[i] == off[i + 1] && copies.off[i] == copies.off[i + 1]).map(|i| i as u32).collect();
-        let checks = if h[0] == MAGIC_07 {
+        let checks = if checked {
             let at = 12 + 4 * nlevels;
             let small: &[u64] = view(bytes, t, at)?;
             if small.len() != check::SMALL {
@@ -446,13 +481,13 @@ impl<'a> Segment<'a> {
     }
 
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`
-    /// feature (for telling which rows a search read).
+    /// feature (for telling which rows a search read): the levels in sections of their own, then,
+    /// where rows lie in records, the records (`records`) with no numbers beside them.
     #[cfg(feature = "pages")]
     pub fn level_bytes(&self) -> Vec<(&[u8], &[u8])> {
-        match self.records() {
-            Some(records) => vec![(records, &[][..])],
-            None => self.levels.iter().map(|l| (crate::build::bytes_of(l.codes), crate::build::bytes_of(l.meta))).collect(),
-        }
+        let mut out: Vec<(&[u8], &[u8])> = self.levels.iter().filter(|l| l.dense_rows()).map(|l| (crate::build::bytes_of(l.codes), crate::build::bytes_of(l.meta))).collect();
+        out.extend(self.records().map(|records| (records, &[][..])));
+        out
     }
 
     /// The bytes a search reads a row at a time rather than list by list: every level's codes and
@@ -463,32 +498,31 @@ impl<'a> Segment<'a> {
     /// that asks for rows ahead (`Scratch::advise`) asks only for bytes of these and of
     /// `first_level_past_sketches`.
     ///
-    /// Where a row's levels lie together in a record (segments with sketches), every row is read
-    /// past its sketch, row by row: the records are all read at random, and a list read whole is
-    /// asked for as a range by a search that asks.
+    /// Where rows lie in records (segments with sketches), the records are named whole. In a
+    /// segment of the format before `MAGIC_08`, whose records hold the first level too, every row
+    /// is read past its sketch, row by row: the records are all read at random, and a list read
+    /// whole is asked for as a range by a search that asks.
     pub fn read_by_row(&self) -> Vec<&[u8]> {
         let mut out = vec![crate::build::bytes_of(self.ids), crate::build::bytes_of(self.copies.ids)];
         if let Some(records) = self.records() {
             out.push(records);
         }
-        let own = if self.records().is_some() { &[][..] } else { &self.levels[1.min(self.levels.len())..] };
-        for l in own.iter().chain(self.copies.levels.iter().skip(1)) {
+        for l in self.levels.iter().skip(1).filter(|l| l.dense_rows()).chain(self.copies.levels.iter().skip(1)) {
             out.push(crate::build::bytes_of(l.codes));
             out.push(crate::build::bytes_of(l.meta));
         }
         out
     }
 
-    /// The rows' records, where a row's levels lie together (`MAGIC_06`): every row's numbers and
-    /// codes, row after row.
+    /// The rows' records, where rows lie in records: every row's numbers and codes of the levels
+    /// in them, row after row. In `MAGIC_08` and `MAGIC_09` those are the levels after the first;
+    /// in the format before (`MAGIC_06`, `MAGIC_07`), every level. None where no level lies in
+    /// records.
     pub fn records(&self) -> Option<&'a [u8]> {
-        let l = &self.levels[0];
-        if l.dense_rows() {
-            return None;
-        }
-        // (level 0's numbers open a record)
+        let l = self.levels.iter().find(|l| !l.dense_rows())?;
+        // (the numbers of the first level in records open a record)
         let start = l.meta.as_ptr().cast::<u8>();
-        // SAFETY: the records are one run of n records from level 0's numbers (checked by `from_bytes`).
+        // SAFETY: the records are one run of n records from that level's numbers (checked by `from_bytes`).
         Some(unsafe { std::slice::from_raw_parts(start, self.n * l.stride) })
     }
 
@@ -499,11 +533,11 @@ impl<'a> Segment<'a> {
     /// their rows ahead (`Scratch::advise`). A search that asks reads the lists it reads whole
     /// (before it has a bar, or every one when it proves) after asking for them as ranges. A search
     /// that proves reads it list by list, so a host that does not ask then should leave it to the
-    /// system's read-ahead.
+    /// system's read-ahead. (Nothing in a segment of the format before `MAGIC_08`, whose records
+    /// hold the first level: `read_by_row` names them.)
     pub fn first_level_past_sketches(&self) -> Vec<&[u8]> {
         match self.sketch {
-            // (records: already in `read_by_row`)
-            Some(_) if self.records().is_none() => vec![crate::build::bytes_of(self.levels[0].codes), crate::build::bytes_of(self.levels[0].meta)],
+            Some(_) if self.levels[0].dense_rows() => vec![crate::build::bytes_of(self.levels[0].codes), crate::build::bytes_of(self.levels[0].meta)],
             _ => Vec::new(),
         }
     }

@@ -1026,9 +1026,12 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
         let levels = seg.shape().0;
         assert!(d == 64 || levels == 4, "{d} dimensions: {levels} levels, not the four asked for");
         if seg.records().is_some() {
-            // (rows with sketches keep their levels in records: the ids, the copies' ids, the records)
-            assert!(seg.sketch_bytes() > 0 && seg.first_level_past_sketches().is_empty());
+            // (rows with sketches keep their levels after the first in records: the ids, the copies'
+            // ids, the records; and their first level apart, its codes and its numbers)
+            let first = by_row.len() - 2;
+            assert!(seg.sketch_bytes() > 0 && seg.first_level_past_sketches().len() == 2 && first == 3 + 2 * (levels - 1));
             assert!(into(0) && into(2), "rows in records, and none was asked for ahead, or its id");
+            assert!(into(first) && into(first + 1), "rows have sketches, and none was asked for ahead at the first level");
         } else {
             if levels >= 4 {
                 assert!(into(0) && into(6) && into(7), "with {levels} levels, no row was asked for ahead at the fourth, or for its id");
@@ -1041,10 +1044,10 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
     }
 }
 
-/// Rows kept in records (a row's levels together) and in sections (a level's rows together) give
-/// the same answers, bit for bit, at every setting: exact, some lists, a share below 1, a filter,
-/// rows added since the build, and once folded. A fold, and a segment made again from its model,
-/// keep records. The records' bytes are the sections' bytes, moved.
+/// Rows kept in records (a row's levels after the first together, the first level in a section of
+/// its own) and in sections (a level's rows together) give the same answers, bit for bit, at every
+/// setting: exact, some lists, a share below 1, a filter, rows added since the build, and once
+/// folded. A fold keeps the layout. The records' bytes are the sections' bytes, moved.
 #[test]
 fn records_and_sections_give_the_same_answers() {
     for (d, levels, four) in [(64, vec![], false), (256, vec![64; 4], false), (256, vec![64, 64, 128], true)] {
@@ -1061,7 +1064,13 @@ fn records_and_sections_give_the_same_answers() {
         assert!(a.sketch_bytes() > 0, "the default sketches at {d} dimensions");
         assert!(a.records().is_some() && b.records().is_none(), "records as asked");
         let rec = a.records().unwrap().len() / built;
-        assert!(rec * built == a.records().unwrap().len() && rec % 16 == 0 && rec >= 16 * a.shape().0 + a.shape().1 / 2, "a record a row ({rec} bytes)");
+        // (the first level apart: its codes and its numbers, row after row, outside the records)
+        let first = a.first_level_past_sketches();
+        let w = first[0].len() / built;
+        assert!(first.len() == 2 && w % 16 == 0 && first[0].len() == built * w && first[1].len() == 16 * built, "the first level in a section of its own");
+        let (r0, r1) = (a.records().unwrap().as_ptr() as usize, a.records().unwrap().as_ptr() as usize + rec * built);
+        assert!(first.iter().all(|s| s.as_ptr() as usize + s.len() <= r0 || s.as_ptr() as usize >= r1), "the first level outside the records");
+        assert!(rec * built == a.records().unwrap().len() && rec % 16 == 0 && rec >= 16 * (a.shape().0 - 1) + (a.shape().1 - w) / 2, "a record a row ({rec} bytes)");
         let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| a.encode(v).unwrap()).collect();
         let extra = proven::Extra::new(&a, n - built, |i| added(&encoded[i], ids[built + i]));
         let also = [(&extra, None)];
@@ -1092,11 +1101,11 @@ fn records_and_sections_give_the_same_answers() {
         // the same bytes, and the fold of records with them keeps them)
         let (fa, fb, fc) = (fold(&a), fold(&b), fold(&c));
         assert!(fc == fb, "a fold of records and one of sections differ ({d} dimensions)");
-        assert!(fa[..8] == *b"PROVEN07" && fb[..8] == *b"PROVEN06", "a fold keeps the read checks it had");
+        assert!(fa[..8] == *b"PROVEN09" && fb[..8] == *b"PROVEN08", "a fold keeps the read checks it had");
         for bytes in [&fa, &fb] {
             let folded = aligned(bytes);
             let f = segment(&folded);
-            assert!(f.records().is_some() && f.rows() == n);
+            assert!(f.records().is_some() && f.first_level_past_sketches().len() == 2 && f.rows() == n, "a fold keeps the first level apart, the rest in records");
             assert_eq!(f.check_kind(), if bytes == &fa { a.check_kind() } else { proven::CheckKind::None });
         }
         let (folded_a, folded_b) = (aligned(&fa), aligned(&fb));
