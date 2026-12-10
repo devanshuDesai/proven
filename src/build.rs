@@ -76,9 +76,18 @@ pub struct BuildOptions {
     /// row costs one page for them, not one a level, when the segment is not all in memory; a
     /// search that sweeps the first level of whole lists (one that proves) reads it as densely as
     /// in sections. The arithmetic and the answers are the same. On by default; a fold, and a
-    /// segment made again from its model, always keep this layout where there are sketches. (Builds
-    /// before it kept every level in the record, the first too, `MAGIC_06`, which an exact search
-    /// read at half the speed: such segments are read as before, and folded into this layout.)
+    /// segment made again from its model, always keep this layout where there are sketches.
+    ///
+    /// Builds before it kept every level in the record, the first too (`MAGIC_06`); such segments
+    /// are read as before, and folded into this layout. Against them, on Cohere 1M in memory
+    /// (15,627 lists, read checks on both, the segments searched in turn in one process): an exact
+    /// search takes 0.46 of the time, a search of 256 or 1,024 lists that proves 0.82 and 0.69,
+    /// one of 64 to 4,096 lists at a share of 0.5 1.04 to 1.08 (a row read past its sketch is read
+    /// from two places, not one). Not all in memory (1,000 lists, 256-bit sketches, 40 to 320
+    /// lists at a share of 0.5), a search reads 1.57 to 1.68 times their 4 KiB pages of row data,
+    /// 0.86 to 0.88 times those of a section a level: a row read past its sketch costs a page of
+    /// the first level too, where few rows of a list pass. At a share of 1 it reads 0.48 to 0.73
+    /// times their pages.
     pub records: bool,
     /// The most bytes of the segment one pass of the encoding writes into (0: no limit). The
     /// encoding writes each row at its place, in list order, so one pass over the rows in the
