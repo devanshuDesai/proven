@@ -165,6 +165,13 @@ const LEAN_FROM: f64 = 0.35;
 const ROW_AHEAD: usize = 16;
 /// Under a sparse filter, how many of the rows it keeps are asked for ahead of the one scored.
 const SPARSE_AHEAD: usize = 16;
+/// Rows of the basis a search with read checks checks and then rotates by at a time (`Guard::rotated`):
+/// a multiple of 4, the rows a kernel takes at once. (16 rows of 768 floats: 48 KB.)
+const ROTATE_PIECE: usize = 16;
+/// A search of every list under a sparse filter ranks only the lists that hold a row it keeps; with
+/// sums, which check the centres all at once, it ranks every centre instead (adding their sums as
+/// it reads them) where at least one list in this many holds such a row.
+const RANK_ALL: usize = 4;
 /// First-level bytes past which a partial search asks for its next lists ahead of reading them.
 // ponytail: one number for every machine (twice an M4's second-level cache); read the cache size if it matters.
 const READ_AHEAD_FROM: usize = 32 << 20;
@@ -501,6 +508,23 @@ impl<'s, 'a> Guard<'s, 'a> {
         let b = self.seg.slot_bytes(slot);
         self.count(b.len());
         check::crc(&[b]) as u64 == c.small[slot] || self.fail(Damage::Section(check::SLOT_NAMES[slot]))
+    }
+
+    /// The query rotated by the basis (`rotate`), the basis checked (`check::BASIS`) as it is read:
+    /// `ROTATE_PIECE` rows at a time, each piece's CRC taken and the piece then rotated while it is
+    /// in cache, so the basis (2.4 MB at 768 dimensions, more than a core's second-level cache) is
+    /// read from memory once, not once to check and again to rotate. A row's coordinate is its own
+    /// (the same, bit for bit, in pieces), and none is used unless the whole basis matches.
+    fn rotated(&self, a: &[f32]) -> Option<Vec<f64>> {
+        let basis = self.seg.basis;
+        let Some(c) = self.checks else { return Some(rotate(basis, a)) };
+        let (mut out, mut reg) = (Vec::with_capacity(basis.len() / a.len().max(1)), !0u32);
+        for piece in basis.chunks(ROTATE_PIECE * a.len().max(1)) {
+            reg = check::update(reg, check::bytes(piece));
+            out.extend(rotate(piece, a));
+        }
+        self.count(size_of_val(basis));
+        (!reg as u64 == c.small[check::BASIS] || self.fail(Damage::Section(check::SLOT_NAMES[check::BASIS]))).then_some(out)
     }
 
     /// A list's offsets (its rows', its copies' and its sketch blocks').
@@ -2105,12 +2129,10 @@ impl Segment<'_> {
         let approximate = half_basis && tail < 1.0 && radius.is_none();
         let (rot, sigma, column) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
             Some(rotated) => rotated,
-            None => {
-                if !checks.small(check::BASIS) {
-                    return Vec::new();
-                }
-                (rotate(self.basis, &a32), 0.0, 0.0)
-            }
+            None => match checks.rotated(&a32) {
+                Some(rotated) => (rotated, 0.0, 0.0),
+                None => return Vec::new(),
+            },
         };
         let weights: Vec<f64> = rot.iter().zip(self.step).map(|(&y, &s)| y * s as f64).collect();
         let weights32: Vec<f32> = weights.iter().map(|&w| w as f32).collect(); // unrounded, for the last pass
@@ -2197,7 +2219,9 @@ impl Segment<'_> {
         if radius.is_none() && !checks.sums() && (!checks.small(check::CENT_CODES) || !checks.small(check::CENT_META)) {
             return Vec::new();
         }
-        if include.is_some() && (!checks.small(check::OFF) || !checks.small(check::COPY_OFF) || !checks.small(check::COPY_SRC)) {
+        // (the copies' offsets and rows only where there are copies: with none they are never read)
+        let copied = !self.copies.ids.is_empty();
+        if include.is_some() && (!checks.small(check::OFF) || (copied && (!checks.small(check::COPY_OFF) || !checks.small(check::COPY_SRC)))) {
             return Vec::new();
         }
         let lists = self.lists();
@@ -2268,10 +2292,26 @@ impl Segment<'_> {
                 order.extend(all.iter().map(|&list| (0.0, list)));
             }
             if radius.is_none() {
-                if checks.sums() && !checks.small(check::CENT_CODES) {
-                    return Vec::new();
+                if checks.sums() && order.len() * RANK_ALL >= lists {
+                    // The centres' sums are of all of them, so a search with sums reads every centre
+                    // to check them: where the lists to rank are many, every centre is ranked by the
+                    // kernel that adds the sums as it reads (one pass, as a search of some lists
+                    // makes), and the lists take the same numbers `rank_some` gives them.
+                    reach.resize(lists, 0.0);
+                    touch(self.cent.codes);
+                    touch(self.cent.meta);
+                    let mut lanes = checks.lanes(0);
+                    rank(&self.cent, &route, t as f32, reach, lanes.as_mut());
+                    if lanes.is_some_and(|l| !checks.centres(&l)) {
+                        return Vec::new();
+                    }
+                    order.iter_mut().for_each(|o| o.0 = -reach[o.1]);
+                } else {
+                    if checks.sums() && !checks.small(check::CENT_CODES) {
+                        return Vec::new();
+                    }
+                    rank_some(&self.cent, &route, t as f32, &mut order);
                 }
-                rank_some(&self.cent, &route, t as f32, &mut order);
                 if order.iter().any(|o| o.0.is_nan()) {
                     order.iter_mut().for_each(|o| o.0 = 0.0); // a score that is not a number: no ranking (as below)
                 }
@@ -2598,7 +2638,7 @@ impl Segment<'_> {
                         r = at + 1;
                     }
                     let holds = included.len() > picked[picked.len() - 1]
-                        || (copies.off[list] as usize..copies.off[list + 1] as usize).any(|c| bit(copies.src[c] as usize))
+                        || (copied && (copies.off[list] as usize..copies.off[list + 1] as usize).any(|c| bit(copies.src[c] as usize)))
                         || also.iter().any(|&(extra, bits)| {
                             let rows = extra.off[list] as usize..extra.off[list + 1] as usize;
                             bits.map_or(!rows.is_empty(), |bits| next_set(bits, rows.start, rows.end).is_some())
@@ -2617,7 +2657,10 @@ impl Segment<'_> {
                 lean_of.truncate(kept_near);
                 near = kept_near;
             }
-            included.iter().take(SPARSE_AHEAD).for_each(|&r| prefetch(&self.levels[0], r));
+            included.iter().take(SPARSE_AHEAD).for_each(|&r| {
+                prefetch(&self.levels[0], r);
+                checks.prefetch(0, self.levels.len(), 0, r); // (and its stored sums, as the batches ask for theirs)
+            });
         }
         let deep = near > 0 && leaning_levels.last().is_some_and(|&i| i > 0); // (whether a level past the first can lean)
         // (per batch, its leaning lists, as their place in `order` and their set of the query's
@@ -2716,7 +2759,10 @@ impl Segment<'_> {
         // (the first list's front rows, in row order (`FRONT_PER_K`); whether the batch now read is
         // that list again, for the rest of its rows; where that batch starts, once the front is read)
         let (mut front, mut again, mut back_to) = (Vec::<usize>::new(), false, None::<usize>);
-        let mut dir_to = 0; // (the lists order[..dir_to] have had their offsets checked)
+        // (the lists order[..dir_to] have had their offsets checked: all of them where a filter had
+        // the offsets checked whole above and no sketch blocks are read, which leaves none of
+        // a list's offsets unchecked)
+        let mut dir_to = if include.is_some() && sketch.is_none() { order.len() } else { 0 };
         let mut read: Vec<usize> = Vec::new(); // (rows as a kernel read them, for their sums)
         'scan: while next < order.len() {
             // One list at a time until k rows are bounded (the bar comes from the nearest lists);

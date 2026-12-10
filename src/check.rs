@@ -5,10 +5,14 @@
 //! below the file system (a damaged block re-read after the page was dropped) would otherwise give
 //! wrong answers with no error. So every unit a search reads is checked as it is read:
 //! - the sections every search reads whole: the mean, the steps, the centres' codes and numbers,
-//!   the basis (where a search rotates with it; the f16 copy is made from it once, checked then);
-//!   under a filter also the lists' offsets and the copies' offsets and rows (`SMALL` slots);
-//! - per list, its offsets (the three pairs: rows, copies, sketch blocks) and, apart, its sketch
-//!   blocks (`lists`);
+//!   the basis (where a search rotates with it, a few rows at a time as it rotates, so that it is
+//!   read once; the f16 copy is made from it once, checked then);
+//!   under a filter also the lists' offsets, and where there are copies the copies' offsets and
+//!   rows (`SMALL` slots: a segment without copies has copies' offsets of 0, which no search reads);
+//! - per list, its offsets (the three pairs: rows, copies, sketch blocks), once a search, where
+//!   they are not checked whole (a search under a filter that reads no sketch blocks, as one under
+//!   a sparse filter, has checked whole every offset it reads) and, apart, its sketch blocks
+//!   (`lists`);
 //! - per row and level, the row's four numbers and codes at that level, and with the last level
 //!   the row's id (`rows`; the copies' in `copies`, laid out the same).
 //!
@@ -458,12 +462,15 @@ pub(crate) fn row_unit(l: &Level, r: usize, id: Option<&u64>) -> u32 {
     !id.map_or(c, |id| update(c, bytes(std::slice::from_ref(id))))
 }
 
-/// A list's offsets: of its rows, its copies and its sketch blocks.
+/// A list's offsets: of its rows, its copies and its sketch blocks. (A segment without copies has
+/// copies' offsets of 0, which `Segment::from_bytes` sees: they are taken as such, not read, as a
+/// search never reads them then.)
 #[inline]
 pub(crate) fn dir_unit(seg: &Segment, list: usize) -> u32 {
     let sk = seg.sketch.as_ref().map_or(&[][..], |s| s.off);
     let at = |o: &[u64], i: usize| o.get(i).copied().unwrap_or(0);
-    let words = [seg.off[list], seg.off[list + 1], seg.copies.off[list], seg.copies.off[list + 1], at(sk, list), at(sk, list + 1)];
+    let copies = if seg.copies.ids.is_empty() { [0, 0] } else { [seg.copies.off[list], seg.copies.off[list + 1]] };
+    let words = [seg.off[list], seg.off[list + 1], copies[0], copies[1], at(sk, list), at(sk, list + 1)];
     crc(&[bytes(&words)])
 }
 
@@ -1419,6 +1426,90 @@ mod tests {
         assert!(crcs == before, "seal wrote nothing");
         seal(view_mut(&mut crcs), CheckKind::Crc).unwrap();
         assert!(crcs == before, "sealed again as it was built");
+    }
+
+    /// Under a filter, a search checks the lists' offsets whole (and the copies' where there are
+    /// copies), and one that reads no sketch blocks (a sparse filter) checks no list's offsets on
+    /// their own: damage to the offsets it reads is reported; offsets it does not read (the
+    /// sketches', the copies' of a segment without copies) change nothing. A search of every list
+    /// that ranks many lists ranks every centre, adding their sums: the same answer as without
+    /// checks, and damage to a centre reported; as where it ranks a few.
+    #[test]
+    fn under_a_filter_offsets_are_checked_whole_and_damage_is_reported() {
+        let (n, d) = (6000, 160);
+        let rows = data(n, d, 9);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        for sums in [false, true] {
+            for copies in [0.0, 0.1] {
+                let mut o = BuildOptions::default();
+                (o.metric, o.copies, o.lists, o.sketch, o.check_sums) = (Metric::Cosine, copies, 60, Some(32), sums);
+                let built = words(&build(&rows, d, &ids, &o).unwrap());
+                let seg = Segment::from_bytes(view(&built)).unwrap();
+                assert!(seg.sketch.is_some() && seg.copies.ids.is_empty() == (copies == 0.0));
+                let base = view(&built);
+                let mut unchecked = built.clone();
+                unchecked[0] = u64::from_le_bytes(*b"PROVEN06");
+                let plain = Segment::from_bytes(view(&unchecked)).unwrap();
+                // one row in 20 kept (sparse: fewer than one in 8), and three rows
+                let keep = |every: usize| {
+                    let mut bits = vec![0u64; n.div_ceil(64)];
+                    (0..n).filter(|r| r % every == 3).for_each(|r| bits[r / 64] |= 1 << (r % 64));
+                    bits
+                };
+                let (many, few) = (keep(20), keep(2000));
+                let q = &rows[17 * d..][..d];
+                type Search<'b> = Box<dyn Fn(&Segment, &mut Scratch) -> Vec<crate::Hit> + 'b>;
+                let searches: Vec<(&str, Search)> = vec![
+                    ("every list, many lists", Box::new(|s: &Segment, sc: &mut Scratch| s.search(q, 5, 0, Tolerance::default(), Some(&many), sc))),
+                    ("every list, few lists", Box::new(|s: &Segment, sc: &mut Scratch| s.search(q, 5, 0, Tolerance::default(), Some(&few), sc))),
+                    ("some lists", Box::new(|s: &Segment, sc: &mut Scratch| s.search_with(q, 5, 20, Tolerance::default(), Some(&many), Tail::from(0.5), sc))),
+                ];
+                let mut want = Vec::new();
+                for (name, search) in &searches {
+                    let (mut sc, mut sc2) = (Scratch::default(), Scratch::default());
+                    let (a, b) = (search(&seg, &mut sc), search(&plain, &mut sc2));
+                    assert!(!a.is_empty() && sc.damage().is_none() && sc.checked > 0, "{name}");
+                    assert_eq!(a, b, "{name} ({sums} {copies}): the same answer with checks as without");
+                    want.push(a);
+                }
+                let (list, sk) = (7, seg.sketch.as_ref().unwrap());
+                let copies_off = if copies > 0.0 { Some(Damage::Section(SLOT_NAMES[COPY_OFF])) } else { None };
+                let cases = [
+                    ("lists' offsets", at(base, &seg.off[list + 1]), Some(Damage::Section(SLOT_NAMES[OFF]))),
+                    ("copies' offsets", at(base, &seg.copies.off[list + 1]), copies_off),
+                    ("sketch offsets", at(base, &sk.off[list + 1]), None),
+                    ("centres' codes", at(base, seg.cent.codes.as_ptr()) + 77, Some(Damage::Section(SLOT_NAMES[CENT_CODES]))),
+                ];
+                for (what, byte, expect) in cases {
+                    let mut damaged = built.clone();
+                    view_mut(&mut damaged)[byte] ^= 0x10;
+                    let bad = rebase(&seg, base, view(&damaged));
+                    for ((name, search), want) in searches.iter().zip(&want) {
+                        let mut sc = Scratch::default();
+                        let hits = search(&bad, &mut sc);
+                        assert_eq!(sc.damage(), expect, "{what}, {name} ({sums} {copies})");
+                        if expect.is_some() {
+                            assert!(hits.is_empty(), "{what}, {name}: rows returned from damaged bytes");
+                        } else {
+                            assert_eq!(&hits, want, "{what}, {name}: bytes not read change nothing");
+                        }
+                    }
+                }
+                if copies == 0.0 {
+                    // (nor does a search without a filter read the copies' offsets of a segment
+                    // without copies: each list's offsets are checked with them taken as 0)
+                    let mut damaged = built.clone();
+                    view_mut(&mut damaged)[at(base, &seg.copies.off[list + 1])] ^= 0x10;
+                    let bad = rebase(&seg, base, view(&damaged));
+                    for probes in [0, 20] {
+                        let (mut sc, mut sc2) = (Scratch::default(), Scratch::default());
+                        let a = seg.search_with(q, 5, probes, Tolerance::default(), None, Tail::from(0.5), &mut sc);
+                        let b = bad.search_with(q, 5, probes, Tolerance::default(), None, Tail::from(0.5), &mut sc2);
+                        assert!(!a.is_empty() && a == b && sc2.damage().is_none() && sc2.checked > 0, "no copies, {probes} lists");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
