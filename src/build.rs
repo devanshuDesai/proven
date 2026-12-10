@@ -94,8 +94,9 @@ pub struct BuildOptions {
     /// With `checks`: the rows, sketch blocks and centres get sums instead of CRCs (`check`), which
     /// a search adds up as it reads them, for all the rows it reads of a level at once. They catch
     /// every error of one or two bits, and rows swapped, in what a search reads at once; a CRC
-    /// catches more (every 3-bit error in a unit). On by default: CRCs made searches about 45%
-    /// slower on Cohere 1M.
+    /// catches more (every 3-bit error in a unit). On by default. On Cohere 1M, against no
+    /// checks, CRCs made searches of 64 to 256 lists 40% to 43% slower and exact ones 103%; sums
+    /// 21% to 33%, and 40%.
     pub check_sums: bool,
 }
 
