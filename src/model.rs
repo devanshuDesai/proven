@@ -327,7 +327,7 @@ impl Reencoder<'_> {
     pub fn finish(self) -> io::Result<()> {
         self.coder.finish(0, self.out)?;
         if self.out[..8] == *b"PROVEN07" {
-            crate::check::seal(self.out, false)?;
+            crate::check::seal(self.out, true)?; // (lane sums, as a build's by default)
         }
         Ok(())
     }

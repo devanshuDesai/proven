@@ -170,7 +170,7 @@ impl Fold<'_> {
         if out[..8] == *b"PROVEN07" {
             // ponytail: the rows copied from the old segment are not checked as they are read here,
             // so bytes damaged there would be sealed with fresh checksums; check them first.
-            crate::check::seal(out, seg.checks.as_ref().is_some_and(|c| c.sum)).expect("a fold's own layout");
+            crate::check::seal(out, seg.checks.as_ref().is_none_or(|c| c.sum)).expect("a fold's own layout");
         }
     }
 }
