@@ -2344,7 +2344,7 @@ impl Segment<'_> {
         }
         // A search of every list under a sparse filter, for the k nearest: the rows it keeps, not
         // the lists (`scan_kept`).
-        if let Some(bits) = include.filter(|_| sparse && radius.is_none() && (probes == 0 || probes >= self.lists())) {
+        if let Some(bits) = include.filter(|_| kept_path() && sparse && radius.is_none() && (probes == 0 || probes >= self.lists())) {
             if self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize) {
                 return self.scan_kept(k, bits, None, false, also, &bounder, None, scratch, checks);
             }
@@ -2551,7 +2551,7 @@ impl Segment<'_> {
         // (a search that reads the rows the filter keeps of its lists, not the lists, `scan_kept`:
         // under a sparse filter, where no list leans and rows have no second copies. Its rows are
         // found here, as they are counted.)
-        let rows_first = sparse && !every && radius.is_none() && !leans && self.copies.ids.is_empty() && self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize);
+        let rows_first = kept_path() && sparse && !every && radius.is_none() && !leans && self.copies.ids.is_empty() && self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize);
         if let Some(bits) = include.filter(|_| !every && radius.is_none() && probes < lists) {
             let ones = |lo: usize, hi: usize| -> usize {
                 if lo >= hi {
@@ -3962,6 +3962,22 @@ impl Segment<'_> {
     }
 }
 
+/// Whether a search under a sparse filter may read the kept rows (`scan_kept`); tests turn it off
+/// on their thread (`NO_KEPT`) to compare with the search through the lists.
+#[inline(always)]
+fn kept_path() -> bool {
+    #[cfg(test)]
+    if NO_KEPT.with(|c| c.get()) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NO_KEPT: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Whether k rows are bounded (there is a bar).
 #[inline(always)]
 fn set_of(heap: &BinaryHeap<Kept>, k: usize) -> bool {
@@ -4878,5 +4894,231 @@ mod tests {
             use std::arch::x86_64::*;
             _mm_extract_epi16::<0>(_mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set1_ps(x))) as u16
         }
+    }
+
+    /// Rows for `kept_rows_answer_as_the_lists_did`: `n` rows of `d` dimensions in 40 clusters.
+    fn cluster_rows(n: usize, d: usize, seed: u64) -> Vec<f32> {
+        let mut next = rng(seed);
+        let mut unit = move || (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+        let fall = |j: usize| 1.0 / (1.0 + j as f32 * 0.05);
+        let clusters = 40;
+        let centres: Vec<f32> = (0..clusters * d).map(|i| unit() * fall(i % d)).collect();
+        (0..n * d).map(|i| centres[(i / d * 7919) % clusters * d + i % d] + 0.3 * unit() * fall(i % d)).collect()
+    }
+
+    /// Under a sparse filter, the search that reads the kept rows (`scan_kept`) against the search
+    /// through the lists before it (`NO_KEPT`) and brute force, on small segments of one to four
+    /// levels (8 and 4 bits, records and sections, CRCs and sums, L2 and cosine): filters that keep
+    /// one row in 9, 20 and 300, one row, none, and one row short of one in 8; k of 1 to more
+    /// than the rows kept; every list and some, proving and not; with rows added since, kept by
+    /// bits or all of them. Every bound holds, only kept rows come back, each once, nearest lower
+    /// bound first; a search that proves scores to the true top k, says where it may stop, and
+    /// returns the rows with bounds (and their bounds) that the lists did.
+    #[test]
+    fn kept_rows_answer_as_the_lists_did() {
+        use crate::{Added, BuildOptions, Hit, Tail, Tolerance};
+        let (n, d, added) = (2600, 160, 260);
+        let configs: Vec<(&str, BuildOptions)> = vec![
+            ("four levels", BuildOptions { lists: 40, rest: 0.0, levels: vec![32, 32, 32, 64], ..Default::default() }),
+            ("one level", BuildOptions { lists: 30, rest: 0.0, levels: vec![160], ..Default::default() }),
+            ("two levels, crc", BuildOptions { lists: 50, rest: 0.0, levels: vec![64, 96], check_sums: false, ..Default::default() }),
+            ("4-bit tail, cosine", BuildOptions { lists: 40, rest: 0.0, levels: vec![32, 64, 64], bits: vec![8, 8, 4], metric: Metric::Cosine, ..Default::default() }),
+            ("sections, no checks", BuildOptions { lists: 40, rest: 0.0, records: false, checks: false, sketch: Some(0), ..Default::default() }),
+            ("default", BuildOptions { lists: 40, ..Default::default() }),
+            ("coarse 4-bit tail", BuildOptions { lists: 40, rest: 0.0, levels: vec![32, 128], bits: vec![8, 4], clip: 1.5, ..Default::default() }),
+        ];
+        let mut bad: Vec<String> = Vec::new();
+        let (mut searches, mut kept_path_used) = (0usize, 0usize);
+        let (mut found_new, mut found_old, mut asked) = (0usize, 0usize, 0usize); // (true neighbours among the rows a search that need not prove returns)
+        for (ci, (name, o)) in configs.iter().enumerate() {
+            // (built from the first n rows; the rest are added)
+            let rows = cluster_rows(n + added, d, 0x9e37_79b9 + ci as u64);
+            let bytes = crate::build(&rows[..n * d], d, &(0..n as u64).collect::<Vec<_>>(), o).unwrap();
+            let mut words = vec![0u64; bytes.len().div_ceil(8)];
+            // SAFETY: the words hold at least bytes.len() bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+            // SAFETY: the words' bytes, 8-aligned.
+            let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+            let metric = seg.metric;
+            let lists = seg.lists();
+            let encoded: Vec<Encoded> = rows[n * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+            let extra = Extra::new(&seg, added, |i| {
+                let e = &encoded[i];
+                Added { id: (n + i) as u64, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
+            });
+            let dist = |q: &[f32], id: u64| -> f64 {
+                let r = &rows[id as usize * d..][..d];
+                let norm = |v: &[f32]| if metric == Metric::Cosine { v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt() } else { 1.0 };
+                let (nq, nr) = (norm(q), norm(r));
+                q.iter().zip(r).map(|(&a, &b)| (a as f64 / nq - b as f64 / nr).powi(2)).sum()
+            };
+            let hash = |id: u64| id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
+            let filters: Vec<(String, Box<dyn Fn(u64) -> bool>)> = vec![
+                ("1 in 9".into(), Box::new(move |id| hash(id) % 9 == 0)),
+                ("1 in 20".into(), Box::new(move |id| hash(id) % 20 == 0)),
+                ("1 in 300".into(), Box::new(move |id| hash(id) % 300 == 0)),
+                ("one row".into(), Box::new(move |id| id == 1234)),
+                ("none".into(), Box::new(|_| false)),
+                ("one short of 1 in 8".into(), Box::new(move |id| id < (n as u64).div_ceil(8) - 1)),
+            ];
+            for (fname, keeps) in &filters {
+                let mut bits = vec![0u64; n.div_ceil(64)];
+                seg.ids.iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
+                assert!(bits.iter().map(|w| w.count_ones() as usize).sum::<usize>() * 8 < n, "{fname}: sparse");
+                let mut extra_bits = vec![0u64; added.div_ceil(64)];
+                (0..added).filter(|&i| keeps((n + i) as u64)).for_each(|i| extra_bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
+                for (aname, also) in [("none added", &[][..]), ("added, all kept", &[(&extra, None)][..]), ("added, filtered", &[(&extra, Some(&extra_bits[..]))][..])] {
+                    let kept = |id: u64| if (id as usize) < n { keeps(id) } else { !also.is_empty() && (also[0].1.is_none() || keeps(id)) };
+                    let kept_count = (0..(n + added) as u64).filter(|&id| kept(id)).count();
+                    // (rows at random, and rows the filter keeps)
+                    let mut queries: Vec<usize> = (0..3).map(|qi| (qi * 977 + 13) % (n + added)).collect();
+                    queries.extend((0..n + added).filter(|&id| kept(id as u64)).step_by(7).take(3));
+                    for (qi, &qr) in queries.iter().enumerate() {
+                        let q = &rows[qr * d..][..d];
+                        let mut truth: Vec<(f64, u64)> = (0..(n + added) as u64).filter(|&id| kept(id)).map(|id| (dist(q, id), id)).collect();
+                        truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        for k in [1, 3, 10, 40, kept_count + 3] {
+                            for (probes, tail) in [(0, 1.0), (0, 0.5), (lists / 4, 1.0), (lists / 4, 0.5), (1, 1.0), (2, 0.5)] {
+                                let how = format!("{name}, {fname}, {aname}, query {qi}, k {k}, {probes} lists, share {tail}");
+                                let mut sc = Scratch::default();
+                                let new = seg.search_also(q, k, probes, Tolerance::default(), Some(&bits), Tail::from(tail), also, &mut sc);
+                                NO_KEPT.with(|c| c.set(true));
+                                let mut sc2 = Scratch::default();
+                                let old = seg.search_also(q, k, probes, Tolerance::default(), Some(&bits), Tail::from(tail), also, &mut sc2);
+                                NO_KEPT.with(|c| c.set(false));
+                                searches += 1;
+                                kept_path_used += (new != old) as usize;
+                                if sc.damage().is_some() {
+                                    bad.push(format!("{how}: damage {:?}", sc.damage()));
+                                    continue;
+                                }
+                                let proves = tail == 1.0 || probes == 0;
+                                if !proves {
+                                    let top = &truth[..k.min(truth.len())];
+                                    asked += top.len();
+                                    found_new += top.iter().filter(|t| new.iter().any(|h| h.id == t.1)).count();
+                                    found_old += top.iter().filter(|t| old.iter().any(|h| h.id == t.1)).count();
+                                }
+                                // the contract, of the new search
+                                let mut ids: Vec<u64> = new.iter().map(|h| h.id).collect();
+                                ids.sort_unstable();
+                                ids.dedup();
+                                if ids.len() != new.len() {
+                                    bad.push(format!("{how}: an id twice: {new:?}"));
+                                }
+                                if !new.windows(2).all(|w| w[0].lower <= w[1].lower) {
+                                    bad.push(format!("{how}: not nearest lower bound first"));
+                                }
+                                for h in &new {
+                                    let t = dist(q, h.id);
+                                    if !kept(h.id) {
+                                        bad.push(format!("{how}: row {} not kept", h.id));
+                                    }
+                                    if !(h.lower <= t && t <= h.upper) {
+                                        bad.push(format!("{how}: row {} bounds {}..{} miss {t}", h.id, h.lower, h.upper));
+                                    }
+                                }
+                                if probes == 0 {
+                                    let mut scored: Vec<(f64, u64)> = new.iter().map(|h| (dist(q, h.id), h.id)).collect();
+                                    scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                    scored.truncate(k);
+                                    if scored[..] != truth[..k.min(truth.len())] {
+                                        bad.push(format!("{how}: not the top k"));
+                                    }
+                                    if !(new.len() >= truth.len() || new.iter().any(|h| h.lower >= truth[k.min(truth.len()) - 1].0)) {
+                                        bad.push(format!("{how}: nothing tells the host it may stop"));
+                                    }
+                                }
+                                if proves {
+                                    // the rows with bounds, and their bounds, as the lists gave them
+                                    let core = |hits: &[Hit]| {
+                                        let mut c: Vec<(u64, u64, u64)> = hits.iter().filter(|h| h.upper.is_finite()).map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect();
+                                        c.sort_unstable();
+                                        c
+                                    };
+                                    let closing = |hits: &[Hit]| hits.iter().filter(|h| !h.upper.is_finite()).map(|h| h.lower).collect::<Vec<_>>();
+                                    if core(&new) != core(&old) {
+                                        bad.push(format!("{how}: rows with bounds differ:\n  new {new:?}\n  old {old:?}"));
+                                    } else if closing(&new).len() != closing(&old).len() || closing(&new).iter().zip(closing(&old)).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                                        bad.push(format!("{how}: closing rows differ:\n  new {new:?}\n  old {old:?}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{searches} searches, {kept_path_used} with answers that differ from the lists' in some way; {} faults; searches that need not prove returned {found_new} of {asked} true neighbours, through the lists {found_old}", bad.len());
+        for b in bad.iter().take(30) {
+            eprintln!("{b}");
+        }
+        assert!(bad.is_empty(), "{} faults, first: {}", bad.len(), bad[0]);
+    }
+
+    /// The row that closes a search under a sparse filter is one it ruled out, never one it also
+    /// returns with bounds. Here the first level bounds a row near the query more tightly than all
+    /// its levels do (coarse codes past it, and rows that differ from the query only in the first
+    /// level's coordinates, so that its bound on the rest is exact), so a row read on and found
+    /// while the bar was low can be ruled out by its first level alone once a nearer row sets the
+    /// bar: the query is row x, added again after the build, and the filter keeps it and one of
+    /// the rows x + t e (e a row of the basis that the first level codes, t on a geometric grid),
+    /// which is read on first (the segment's rows go before the added ones). The search through
+    /// the lists (`NO_KEPT`) never returned a row twice; nor does the one that reads the kept rows.
+    #[test]
+    fn the_closing_row_is_not_a_row_returned_with_bounds() {
+        use crate::{Added, BuildOptions, Tail, Tolerance};
+        let (d, base, grid) = (160, 6000, 1200);
+        let t_of = |i: usize| 0.1 * 1.004f32.powi(i as i32);
+        let rows = cluster_rows(base, d, 0x51ed_27a3);
+        let x = rows[5 * d..6 * d].to_vec();
+        let (mut twice, mut within) = (Vec::new(), 0);
+        for o in [
+            BuildOptions { lists: 30, rest: 0.0, levels: vec![32, 64, 64], bits: vec![8, 4, 4], ..Default::default() },
+            BuildOptions { lists: 30, rest: 0.0, levels: vec![32, 128], bits: vec![8, 4], clip: 1.5, ..Default::default() },
+            BuildOptions { lists: 30, rest: 0.0, levels: vec![16, 144], clip: 1.0, ..Default::default() },
+        ] {
+            let build = |rows: &[f32]| -> Vec<u64> {
+                let n = rows.len() / d;
+                let bytes = crate::build(rows, d, &(0..n as u64).collect::<Vec<_>>(), &o).unwrap();
+                let mut words = vec![0u64; bytes.len().div_ceil(8)];
+                // SAFETY: the words hold at least bytes.len() bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+                words
+            };
+            // SAFETY (both): the words' bytes, 8-aligned.
+            let view = |w: &[u64]| unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 8) };
+            // (the directions the first level codes: of the rows without the grid, which moves them little)
+            let first = build(&rows);
+            let seg = Segment::from_bytes(view(&first)).unwrap();
+            let lead: Vec<Vec<f32>> = (0..seg.levels[0].hi).map(|j| seg.basis[j * d..][..d].to_vec()).collect();
+            let mut all = rows.clone();
+            for i in 0..grid {
+                all.extend(x.iter().zip(&lead[i % lead.len()]).map(|(a, e)| a + t_of(i) * e));
+            }
+            let n = base + grid;
+            let words = build(&all);
+            let seg = Segment::from_bytes(view(&words)).unwrap();
+            let e = seg.encode(&x).unwrap();
+            let extra = Extra::new(&seg, 1, |_| Added { id: n as u64, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers });
+            let one = [1u64];
+            for g in base..n {
+                let p = seg.ids.iter().position(|&id| id == g as u64).unwrap();
+                let mut bits = vec![0u64; n.div_ceil(64)];
+                bits[p / 64] |= 1 << (p % 64);
+                for lists in [false, true] {
+                    NO_KEPT.with(|c| c.set(lists));
+                    let mut sc = Scratch::default();
+                    let hits = seg.search_also(&x, 1, 0, Tolerance::default(), Some(&bits), Tail::from(1.0), &[(&extra, Some(&one[..]))], &mut sc);
+                    NO_KEPT.with(|c| c.set(false));
+                    within += hits.iter().filter(|h| h.id == g as u64 && h.upper.is_finite()).count();
+                    if hits.iter().filter(|h| h.id == g as u64).count() > 1 {
+                        twice.push(format!("{}levels {:?} bits {:?}, row x + t e at t = {:e}: {hits:?}", if lists { "through the lists, " } else { "" }, o.levels, o.bits, t_of(g - base)));
+                    }
+                }
+            }
+        }
+        assert!(within > 0, "no row of the grid comes back with bounds");
+        assert!(twice.is_empty(), "{} searches return a row twice, first: {}", twice.len(), twice[0]);
     }
 }
