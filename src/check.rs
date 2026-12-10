@@ -1433,12 +1433,14 @@ mod tests {
         assert!(crcs == before, "sealed again as it was built");
     }
 
-    /// Under a filter, a search checks the lists' offsets whole (and the copies' where there are
-    /// copies), and one that reads no sketch blocks (a sparse filter) checks no list's offsets on
-    /// their own: damage to the offsets it reads is reported; offsets it does not read (the
-    /// sketches', the copies' of a segment without copies) change nothing. A search of every list
-    /// that ranks many lists ranks every centre, adding their sums: the same answer as without
-    /// checks, and damage to a centre reported; as where it ranks a few.
+    /// Under a filter, a search that goes through the lists checks the lists' offsets whole (and
+    /// the copies' where there are copies), and one that reads no sketch blocks (a sparse filter)
+    /// checks no list's offsets on their own: damage to the offsets it reads is reported; offsets
+    /// it does not read (the sketches', the copies' of a segment without copies) change nothing.
+    /// A search of every list under a sparse filter reads the kept rows in the order they are
+    /// stored, not the lists (`scan_kept`): it reads neither the offsets nor the centres, so
+    /// damage to them changes nothing; the same answer as without checks, with many kept rows or
+    /// a few. A search of some lists ranks the centres, and damage to a centre is reported.
     #[test]
     fn under_a_filter_offsets_are_checked_whole_and_damage_is_reported() {
         let (n, d) = (6000, 160);
@@ -1464,13 +1466,14 @@ mod tests {
                 let (many, few) = (keep(20), keep(2000));
                 let q = &rows[17 * d..][..d];
                 type Search<'b> = Box<dyn Fn(&Segment, &mut Scratch) -> Vec<crate::Hit> + 'b>;
-                let searches: Vec<(&str, Search)> = vec![
-                    ("every list, many lists", Box::new(|s: &Segment, sc: &mut Scratch| s.search(q, 5, 0, Tolerance::default(), Some(&many), sc))),
-                    ("every list, few lists", Box::new(|s: &Segment, sc: &mut Scratch| s.search(q, 5, 0, Tolerance::default(), Some(&few), sc))),
-                    ("some lists", Box::new(|s: &Segment, sc: &mut Scratch| s.search_with(q, 5, 20, Tolerance::default(), Some(&many), Tail::from(0.5), sc))),
+                // (and whether it goes through the lists: reads their offsets and centres)
+                let searches: Vec<(&str, bool, Search)> = vec![
+                    ("every list, many lists", false, Box::new(|s: &Segment, sc: &mut Scratch| s.search(q, 5, 0, Tolerance::default(), Some(&many), sc))),
+                    ("every list, few lists", false, Box::new(|s: &Segment, sc: &mut Scratch| s.search(q, 5, 0, Tolerance::default(), Some(&few), sc))),
+                    ("some lists", true, Box::new(|s: &Segment, sc: &mut Scratch| s.search_with(q, 5, 20, Tolerance::default(), Some(&many), Tail::from(0.5), sc))),
                 ];
                 let mut want = Vec::new();
-                for (name, search) in &searches {
+                for (name, _, search) in &searches {
                     let (mut sc, mut sc2) = (Scratch::default(), Scratch::default());
                     let (a, b) = (search(&seg, &mut sc), search(&plain, &mut sc2));
                     assert!(!a.is_empty() && sc.damage().is_none() && sc.checked > 0, "{name}");
@@ -1489,15 +1492,36 @@ mod tests {
                     let mut damaged = built.clone();
                     view_mut(&mut damaged)[byte] ^= 0x10;
                     let bad = rebase(&seg, base, view(&damaged));
-                    for ((name, search), want) in searches.iter().zip(&want) {
+                    for ((name, lists, search), want) in searches.iter().zip(&want) {
                         let mut sc = Scratch::default();
                         let hits = search(&bad, &mut sc);
+                        let expect = expect.filter(|_| *lists);
                         assert_eq!(sc.damage(), expect, "{what}, {name} ({sums} {copies})");
                         if expect.is_some() {
                             assert!(hits.is_empty(), "{what}, {name}: rows returned from damaged bytes");
                         } else {
                             assert_eq!(&hits, want, "{what}, {name}: bytes not read change nothing");
                         }
+                    }
+                }
+                // Damage to the row each search returns first, past its first level, is reported
+                // (at the next level, at the last, or in the row's id, checked with the last level):
+                // never an answer.
+                let nl = seg.levels.len();
+                for ((name, _, search), want) in searches.iter().zip(&want) {
+                    let r = (0..n).find(|&r| seg.ids[r] == want[0].id).unwrap();
+                    for (what, byte, level) in [
+                        ("codes, level 1", at(base, seg.levels[1].row(r).as_ptr()) + 2, 1),
+                        ("codes, last level", at(base, seg.levels[nl - 1].row(r).as_ptr()) + 1, nl - 1),
+                        ("id", at(base, &seg.ids[r]) + 1, nl - 1),
+                    ] {
+                        let mut damaged = built.clone();
+                        view_mut(&mut damaged)[byte] ^= 0x10;
+                        let bad = rebase(&seg, base, view(&damaged));
+                        let mut sc = Scratch::default();
+                        let hits = search(&bad, &mut sc);
+                        assert_eq!(sc.damage(), Some(Damage::Row { row: r, level, copy: false }), "row {what}, {name} ({sums} {copies})");
+                        assert!(hits.is_empty(), "row {what}, {name}: rows returned from damaged bytes");
                     }
                 }
                 if copies == 0.0 {

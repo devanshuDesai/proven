@@ -165,6 +165,19 @@ const LEAN_FROM: f64 = 0.35;
 const ROW_AHEAD: usize = 16;
 /// Under a sparse filter, how many of the rows it keeps are asked for ahead of the one scored.
 const SPARSE_AHEAD: usize = 16;
+/// A search under a sparse filter (`scan_kept`): the kept rows whose first level is checked as one
+/// stream (a multiple of `SPARSE_AHEAD`), and the fewest rows that go on first.
+const KEPT_CHUNK: usize = 256;
+const KEPT_FIRST: usize = 32;
+/// ... and how many of the rows ruled out at the first level, least promising first, it tries for
+/// one ruled out with proof to close the result with, if no row did on the way.
+const CLOSING_TRIES: usize = 16;
+/// ... and how many buckets of their upper bounds the rows go on in, once the first `KEPT_FIRST`
+/// (or 2 k) have set the bar: buckets, not a sort, as most of them outlast the first level.
+const KEPT_BUCKETS: usize = 64;
+/// A search of some lists under a filter that reads on past them (see `scan_checked`): how many
+/// lists it ranks first.
+const READ_ON_FIRST: usize = 64;
 /// Rows of the basis a search with read checks checks and then rotates by at a time (`Guard::rotated`):
 /// a multiple of 4, the rows a kernel takes at once. (16 rows of 768 floats: 48 KB.)
 const ROTATE_PIECE: usize = 16;
@@ -409,6 +422,10 @@ pub struct Scratch {
     picked: Vec<usize>, // ... the i-th list's being rows[picked[i]..picked[i + 1]]
     held: Vec<usize>,   // ... in a search of every list, those rows in the order they are stored
     holders: Vec<(usize, usize)>, // ... and the lists that hold them, each with where its rows start in `held`
+    kept: Vec<(f32, f32, u32, u32)>, // ... (`scan_kept`) each row's (ub, known) after its first level, the row and its store
+    seq: Vec<(f32, f32, u32, u32)>,  // ... and those rows in the order they go on
+    asked: Vec<bool>,                // ... (under a filter) the lists asked for, as the search reads on past them
+    rest: Vec<(f32, usize)>,         // ... and the lists past them
     /// If set, a search hands it each row of the segment (or a copy) it is about to read past the
     /// row's first level, a level at a time (the row's codes, then its numbers), all of a list's
     /// rows in doubt before it reads the first of them; never rows added since (`Extra`), which
@@ -692,6 +709,70 @@ struct QLevel {
     rest: f32,  // |A[hi..]| (times `levels_tail`), times the row's rho
     proof: f32, // |A[hi..]| itself: what the row's rho is weighed at when a dismissal has to be a proof
     precise: f64, // what `dot_codes` can be off by on this level, as a share of sum |c w|
+}
+
+/// What a row's final bounds are made of (`Bounder::of`): the query's unrounded weights, its
+/// levels, what the bounds owe to arithmetic (`guard`), the largest |row - mean| read, |a_out|^2,
+/// |a|^2 and the host's tolerance.
+struct Bounder<'q> {
+    weights32: &'q [f32],
+    ql: &'q [QLevel],
+    guard: f64,
+    bmax: f64,
+    out2: f64,
+    an2: f64,
+    tol: Tolerance,
+}
+
+impl Bounder<'_> {
+    /// A row's bounds from every level, with unrounded weights: (lower, upper) on its squared distance.
+    #[inline]
+    fn of(&self, levels: &[Level], r: usize) -> (f64, f64) {
+        let (an2, bmax, tol) = (self.an2, self.bmax, self.tol);
+        let (mut est, mut slack) = (0f64, self.guard);
+        let mut sums = [0f32; crate::MAX_LEVELS];
+        level_sums(levels, r, self.weights32, &mut sums);
+        for ((l, q), sum) in levels.iter().zip(self.ql).zip(sums) {
+            let err = l.num(r)[1] as f64;
+            est += sum as f64;
+            // the code's error, and the f32 sum's: a share of sum |c w| <= |A_level| |decoded| <= |A_level| (bmax + err)
+            slack += q.norm as f64 * (err + q.precise * (bmax + err));
+        }
+        // what no level codes: at most |a_out| times the last level's rho, which is |b_out|
+        slack += self.out2.sqrt() * levels[levels.len() - 1].num(r)[2] as f64;
+        let half = levels[0].num(r)[3];
+        // (`half` was rounded down from the nearest f32, so two steps up is above the true value.)
+        (
+            ((an2 + 2.0 * half as f64 - 2.0 * (est + slack)) * (1.0 - tol.relative) - tol.absolute).max(0.0),
+            (an2 + 2.0 * half.next_up().next_up() as f64 - 2.0 * (est - slack)) * (1.0 + tol.relative) + tol.absolute,
+        )
+    }
+
+    /// What a row's (upper bound on <A, B>) - |b|^2/2 must reach not to be dropped, with `limit`
+    /// the k-th upper bound found so far (a distance must clear it by the tolerance).
+    #[inline]
+    fn bar_at(&self, limit: f64) -> f32 {
+        ((self.an2 - (limit + self.tol.absolute) / (1.0 - self.tol.relative)) / 2.0 - self.guard) as f32
+    }
+}
+
+/// What a search that need not prove narrows a found row's bounds to (`Narrow::spread`): what its
+/// codes got wrong, per level (`noise`), the hedge, and the f16 basis's part (`basis_var`).
+struct Narrow<'q> {
+    noise: &'q [f64],
+    hedge: f64,
+    basis_var: f64,
+}
+
+impl Narrow<'_> {
+    /// The share of a row's bounds kept: the hedge, or `SPREAD` standard deviations of what its
+    /// codes got wrong, if that is more (see `scan_checked`).
+    #[inline]
+    fn spread(&self, levels: &[Level], r: usize, lower: f64, upper: f64) -> f64 {
+        let var: f64 = levels.iter().zip(self.noise).map(|(l, f)| f * (l.num(r)[1] as f64).powi(2)).sum::<f64>() + self.basis_var * 2.0 * levels[0].num(r)[3] as f64;
+        let half = (upper - lower) / 4.0; // the bounds' half-width on <A, B>
+        if half > 0.0 { self.hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { self.hedge }
+    }
 }
 
 /// A level whose largest weight is more than this many times the mean size of its others is read
@@ -1809,6 +1890,48 @@ fn prefetch_rows(l: &Level, rows: Range<usize>) {
     }
 }
 
+/// The rows lo..hi whose bits are set, in order, onto `out`.
+#[inline]
+fn push_set(bits: &[u64], lo: usize, hi: usize, out: &mut Vec<usize>) {
+    if lo >= hi {
+        return;
+    }
+    let (first, last) = (lo / 64, (hi - 1) / 64);
+    for w in first..=last {
+        let mut word = bits[w];
+        if w == first {
+            word &= u64::MAX << (lo % 64);
+        }
+        if w == last {
+            word &= u64::MAX >> (63 - (hi - 1) % 64);
+        }
+        push_word(out, w * 64, word);
+    }
+}
+
+/// The rows `at + i` for each bit i set in `word`, in order, onto `out`. (Two are written whatever
+/// the word holds, and as many kept as it holds: under a sparse filter a word holds none or one as
+/// a rule, which a loop's branch would guess wrong about as often as not. At one row in 100, a
+/// pass over 1M rows' bits took 107 µs a row at a time.)
+#[inline(always)]
+fn push_word(out: &mut Vec<usize>, at: usize, word: u64) {
+    out.reserve(2);
+    let (len, ones) = (out.len(), word.count_ones() as usize);
+    let rest = word & word.wrapping_sub(1);
+    // SAFETY: room for two more was reserved; only those written are kept (`ones` of them, if 2 or fewer).
+    unsafe {
+        let p = out.as_mut_ptr().add(len);
+        p.write(at + word.trailing_zeros() as usize);
+        p.add(1).write(at + rest.trailing_zeros() as usize);
+        out.set_len(len + ones.min(2));
+    }
+    let mut rest = rest & rest.wrapping_sub(1);
+    while rest != 0 {
+        out.push(at + rest.trailing_zeros() as usize);
+        rest &= rest - 1;
+    }
+}
+
 /// The first row at or after `from` and before `end` whose bit is set, if any.
 #[inline(always)]
 fn next_set(bits: &[u64], from: usize, end: usize) -> Option<usize> {
@@ -2102,8 +2225,14 @@ impl Segment<'_> {
         } else {
             (tail, hedge)
         };
-        // When few rows are included, score them one at a time instead of whole lists.
-        let sparse = include.is_some_and(|bits| (bits.iter().map(|w| w.count_ones() as usize).sum::<usize>()) * 8 < self.n);
+        // When few rows are included, score them one at a time instead of whole lists. (And the
+        // segment's rows a filter keeps: not its bits past the last row, which name none.)
+        let (sparse, kept_rows) = include.map_or((false, self.n), |bits| {
+            let all: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+            let words = self.n.div_ceil(64);
+            let past = bits[words..].iter().map(|w| w.count_ones() as usize).sum::<usize>() + if self.n % 64 == 0 { 0 } else { (bits[words - 1] >> (self.n % 64)).count_ones() as usize };
+            (all * 8 < self.n, all - past)
+        });
         assert_eq!(query.len(), self.d, "query dimension");
         let d = self.d;
         if k == 0 {
@@ -2200,6 +2329,7 @@ impl Segment<'_> {
         let guard = if sigma > 0.0 { guard + HALF_DEVIATIONS * sigma * (1.0 + self.kappa).sqrt() * an2.sqrt() * bmax } else { guard };
         // (and the variance of that part of a row's <A, y>, per unit of |y|^2, for `spread`)
         let basis_var = sigma * sigma * (1.0 + self.kappa) * an2;
+        let bounder = Bounder { weights32: &weights32, ql: &ql, guard, bmax, out2, an2, tol };
         if !(an2.sqrt() * bmax < 1e30) {
             // Too far (or not finite) for f32 bounds to mean anything: rule nothing out.
             let all = |ids: &[u64], bits: Option<&[u64]>| -> Vec<Hit> {
@@ -2211,6 +2341,13 @@ impl Segment<'_> {
             let mut hits = all(self.ids, include);
             also.iter().for_each(|&(extra, bits)| hits.extend(all(&extra.ids, bits)));
             return hits;
+        }
+        // A search of every list under a sparse filter, for the k nearest: the rows it keeps, not
+        // the lists (`scan_kept`).
+        if let Some(bits) = include.filter(|_| sparse && radius.is_none() && (probes == 0 || probes >= self.lists())) {
+            if self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize) {
+                return self.scan_kept(k, bits, None, false, also, &bounder, None, scratch, checks);
+            }
         }
 
         // The centres, which the lists are ranked by; and under a filter, the lists' offsets and the
@@ -2225,7 +2362,7 @@ impl Segment<'_> {
             return Vec::new();
         }
         let lists = self.lists();
-        let Scratch { alive, rows: included, picked, held, holders, swept, outlasted, finished, passed, past, seen, reach, keys, advise, used, used_some, .. } = scratch;
+        let Scratch { alive, rows: included, picked, held, holders, swept, outlasted, finished, passed, past, seen, reach, keys, advise, used, used_some, asked: asked_for, rest, .. } = scratch;
         // Rank the lists. Their centres are kept as rows keep their first level, so this is the same
         // sweep: the weights of the leading coordinates as int8, one dot product a centre, and
         // |centre|^2 / 2 - <A, centre> orders them by distance. (Rounding only reorders near-ties.)
@@ -2411,6 +2548,10 @@ impl Segment<'_> {
         // every list instead: the kept rows one at a time, at most one row in eight, and a proof.
         // (The lists' ranking is then done twice.) A filter that keeps rows at random does so in
         // about one search in 700.
+        // (a search that reads the rows the filter keeps of its lists, not the lists, `scan_kept`:
+        // under a sparse filter, where no list leans and rows have no second copies. Its rows are
+        // found here, as they are counted.)
+        let rows_first = sparse && !every && radius.is_none() && !leans && self.copies.ids.is_empty() && self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize);
         if let Some(bits) = include.filter(|_| !every && radius.is_none() && probes < lists) {
             let ones = |lo: usize, hi: usize| -> usize {
                 if lo >= hi {
@@ -2424,10 +2565,21 @@ impl Segment<'_> {
                 };
                 (first..=last).map(|w| (bits[w] & mask(w)).count_ones() as usize).sum()
             };
-            let held = |list: usize| ones(self.off[list] as usize, self.off[list + 1] as usize);
+            // (a list's kept rows: counted, or found and counted)
+            held.clear();
+            let mut held_by = |list: usize| -> usize {
+                let rows = self.off[list] as usize..self.off[list + 1] as usize;
+                if rows_first {
+                    let before = held.len();
+                    push_set(bits, rows.start, rows.end, held);
+                    held.len() - before
+                } else {
+                    ones(rows.start, rows.end)
+                }
+            };
             let in_lists: usize = order.iter().map(|o| (self.off[o.1 + 1] - self.off[o.1]) as usize).sum();
-            let want = (in_lists as f64 * ones(0, self.n) as f64 / self.n.max(1) as f64).ceil() as usize;
-            let have: usize = order.iter().map(|o| held(o.1)).sum();
+            let want = (in_lists as f64 * kept_rows as f64 / self.n.max(1) as f64).ceil() as usize;
+            let have: usize = order.iter().map(|o| held_by(o.1)).sum();
             if sparse && (have as f64) < want as f64 - 3.0 * (want as f64).sqrt() {
                 // (with no read-ahead: a search of every list under a sparse filter reads a row
                 // or two of a list, as the kernel asks for them itself)
@@ -2439,31 +2591,56 @@ impl Segment<'_> {
             if have < want {
                 // The lists past those asked for, nearest first, in batches that double (a
                 // selection, not a sort of every list), to the one that brings the kept rows to
-                // `want`; every list read is at least as near.
-                let mut asked_for = vec![false; lists];
+                // `want`; every list read is at least as near. (The first batch is small: a
+                // filter that keeps rows at random falls short by a few dozen rows.)
+                asked_for.clear();
+                asked_for.resize(lists, false);
                 order.iter().for_each(|o| asked_for[o.1] = true);
-                let mut rest: Vec<(f32, usize)> = (0..lists).filter(|&l| reach[l] > f32::NEG_INFINITY && !asked_for[l]).map(|l| (reach[l], l)).collect();
-                let (mut sum, mut edge) = (have, f32::NEG_INFINITY);
-                let (mut start, mut batch) = (0, probes.max(16));
+                rest.clear();
+                rest.reserve(lists);
+                // (every list is written where the next one past goes, and the place moves on only
+                // if it is one: as `pass` does)
+                let mut beyond = 0;
+                for (list, &x) in reach.iter().enumerate() {
+                    // SAFETY: beyond <= list < lists, within the capacity reserved; set_len covers only what was written.
+                    unsafe { rest.as_mut_ptr().add(beyond).write((x, list)) };
+                    beyond += (x > f32::NEG_INFINITY && !asked_for[list]) as usize;
+                }
+                unsafe { rest.set_len(beyond) };
+                let (mut sum, mut edge, mut upto) = (have, f32::NEG_INFINITY, rest.len());
+                let (mut start, mut batch) = (0, READ_ON_FIRST);
                 while start < rest.len() {
                     let end = (start + batch).min(rest.len());
                     if end < rest.len() {
                         rest[start..].select_nth_unstable_by_key(end - start - 1, |h| std::cmp::Reverse(key(h.0)));
                     }
                     rest[start..end].sort_unstable_by_key(|h| std::cmp::Reverse(key(h.0)));
-                    if let Some(h) = rest[start..end].iter().find(|h| {
-                        sum += held(h.1);
+                    if let Some(at) = rest[start..end].iter().position(|h| {
+                        sum += held_by(h.1);
                         sum >= want
                     }) {
-                        edge = h.0;
+                        (edge, upto) = (rest[start + at].0, start + at + 1);
                         break;
                     }
                     (start, batch) = (end, batch.saturating_mul(2));
+                }
+                if rows_first {
+                    // (and the lists past that one as near as it, which are read too)
+                    for i in upto..rest.len() {
+                        if rest[i].0 >= edge {
+                            held_by(rest[i].1);
+                        }
+                    }
                 }
                 order.clear();
                 order.extend(reach.iter().enumerate().filter(|&(_, &x)| x >= edge && x > f32::NEG_INFINITY).map(|(list, &x)| (-x, list)));
                 probes = order.len();
             }
+        }
+        if let Some(bits) = include.filter(|_| rows_first) {
+            let narrowing = (tail < 1.0).then_some(Narrow { noise: &noise, hedge, basis_var });
+            // (the rows of the lists it reads were found above)
+            return self.scan_kept(k, bits, Some(&order[..]), true, also, &bounder, narrowing.as_ref(), scratch, checks);
         }
         // The nearest few lists go first, nearest first: they set the bar. (`probes` stays the lists
         // asked for, all of them or fewer: what `every` lists, the lists that hold rows to read, is
@@ -2702,25 +2879,7 @@ impl Segment<'_> {
         let mut shares: Vec<f64> = Vec::new(); // with `narrow`, each found row's (`found`'s order)
         let mut cut = bar(&heap); // recomputed when the heap changes, not at every use (it divides)
         // A row's bounds from every level, with unrounded weights: (lower, upper) on its squared distance.
-        let bounds = |levels: &[Level], r: usize| -> (f64, f64) {
-            let (mut est, mut slack) = (0f64, guard);
-            let mut sums = [0f32; crate::MAX_LEVELS];
-            level_sums(levels, r, &weights32, &mut sums);
-            for ((l, q), sum) in levels.iter().zip(&ql).zip(sums) {
-                let err = l.num(r)[1] as f64;
-                est += sum as f64;
-                // the code's error, and the f32 sum's: a share of sum |c w| <= |A_level| |decoded| <= |A_level| (bmax + err)
-                slack += q.norm as f64 * (err + q.precise * (bmax + err));
-            }
-            // what no level codes: at most |a_out| times the last level's rho, which is |b_out|
-            slack += out2.sqrt() * levels[levels.len() - 1].num(r)[2] as f64;
-            let half = levels[0].num(r)[3];
-            // (`half` was rounded down from the nearest f32, so two steps up is above the true value.)
-            (
-                ((an2 + 2.0 * half as f64 - 2.0 * (est + slack)) * (1.0 - tol.relative) - tol.absolute).max(0.0),
-                (an2 + 2.0 * half.next_up().next_up() as f64 - 2.0 * (est - slack)) * (1.0 + tol.relative) + tol.absolute,
-            )
-        };
+        let bounds = |levels: &[Level], r: usize| -> (f64, f64) { bounder.of(levels, r) };
         // The share of a row's bounds a search that need not prove keeps: the hedge, or SPREAD
         // standard deviations of what its codes got wrong (`noise`), if that is more. The bounds
         // charge that error at its worst, |A_level| |error|: in many dimensions far more than it
@@ -2730,11 +2889,8 @@ impl Segment<'_> {
         // hedge alone left 14% of the neighbours out at any number of lists). (With the f16 copy,
         // what its rounding does to the row's <A, y> is a second error of the same kind, independent
         // of the first: its variance adds, at most `basis_var` |y|^2, with |y|^2 = 2 (|b|^2 / 2).)
-        let spread = |levels: &[Level], r: usize, lower: f64, upper: f64| -> f64 {
-            let var: f64 = levels.iter().zip(&noise).map(|(l, f)| f * (l.num(r)[1] as f64).powi(2)).sum::<f64>() + basis_var * 2.0 * levels[0].num(r)[3] as f64;
-            let half = (upper - lower) / 4.0; // the bounds' half-width on <A, B>
-            if half > 0.0 { hedge.max((SPREAD * var.sqrt() / half).min(1.0)) } else { hedge }
-        };
+        let narrowing = Narrow { noise: &noise, hedge, basis_var };
+        let spread = |levels: &[Level], r: usize, lower: f64, upper: f64| -> f64 { narrowing.spread(levels, r, lower, upper) };
         let (mut next, mut runs, mut plain) = (0, Vec::<Range<usize>>::new(), Vec::<Range<usize>>::new());
         // A search that guesses reads the first level of about a share of the rows it sweeps at
         // most (`SEED_PAST_SHARE`, `PAST_SHARE`), in two rounds, the nearest lists and the rest.
@@ -3389,6 +3545,427 @@ impl Segment<'_> {
         }
         found
     }
+
+    /// A search under a sparse filter (fewer than one row in eight kept), for the k nearest, of
+    /// every list (`lists` none) or of some (`lists`, in the order they are stored): it reads the
+    /// rows the filter keeps, not the lists. Such a search reads every kept row's first level
+    /// whatever order it goes in, so the order of the lists only decides how soon the bar is set;
+    /// and ranking the centres (for every list: half of Cohere 1M's 15,627 lists hold a row where
+    /// a filter keeps one row in 100), finding each kept row's list, and going through the lists
+    /// a few rows (or one list) at a time cost about as much as reading the rows. So the first
+    /// level of every kept row is read first, in the order the rows are stored (each asked for
+    /// `SPARSE_AHEAD` rows ahead, their sums checked a stream of `KEPT_CHUNK` rows at a time);
+    /// then the rows go on to their later levels most promising first (highest upper bound after
+    /// the first level), in blocks that double from `KEPT_FIRST`, each selected from the rows
+    /// still in doubt and sorted; until a row's upper bound is below the bar, which rules out
+    /// every row after it.
+    ///
+    /// A search of every list has a tail of 1 (`Tail`: it proves): every dismissal is a proof, so
+    /// the rows returned with bounds are those whose lower bound is within the k-th upper bound,
+    /// with the same bounds, whatever the order; only the closing row (a row ruled out, under the
+    /// k-th upper bound, with no upper bound) can be another of the rows ruled out. A search of
+    /// some lists that need not prove (`narrow`) drops rows as `scan_checked` does, against the
+    /// bar of the narrowed bounds, and returns what it does.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_kept(&self, k: usize, include: &[u64], lists: Option<&[(f32, usize)]>, gathered: bool, also: &[(&Extra, Option<&[u64]>)], bounder: &Bounder, narrow: Option<&Narrow>, scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
+        let Scratch { alive, held, kept, seq, swept, outlasted, finished, advise, .. } = scratch;
+        let ql = bounder.ql;
+        let (nl, q0) = (self.levels.len(), &ql[0]);
+        // Where rows are read from: store 0 the segment's rows (in records where it keeps them so),
+        // 2 on the rows added since (1, the copies, is never read here).
+        let extra_levels: Vec<Vec<Level>> = also.iter().map(|(extra, _)| extra.levels(self)).collect();
+        let stores: Vec<(&[Level], &[u64])> = [(&self.levels[..], self.ids), (&[][..], &[][..])].into_iter().chain(also.iter().zip(&extra_levels).map(|(&(extra, _), levels)| (&levels[..], &extra.ids[..]))).collect();
+        let store = |s: usize| stores[s];
+        debug_assert!(narrow.is_some() || q0.rest == q0.proof, "a search that proves");
+        kept.clear();
+        // The segment's rows the filter keeps, in the order they are stored: of every list in one
+        // pass over its bits, of some list by list (unless found already, `gathered`); and their
+        // first level.
+        if !gathered {
+            held.clear();
+            match lists {
+                None => push_set(include, 0, self.n, held),
+                Some(order) => order.iter().for_each(|&(_, list)| push_set(include, self.off[list] as usize, self.off[list + 1] as usize, held)),
+            }
+        }
+        {
+            let (levels, ids) = store(0);
+            let first = &levels[0];
+            // (where rows have sketches the first level is read row by row: a host short of memory
+            // is told of them, a chunk at a time)
+            let advice = (*advise).filter(|_| self.sketch.is_some());
+            held.iter().take(SPARSE_AHEAD).for_each(|&r| {
+                prefetch(first, r);
+                checks.prefetch(0, nl, 0, r); // (and its stored sums)
+            });
+            for (c, chunk) in held.chunks(KEPT_CHUNK).enumerate() {
+                // (with sums, as they are read, and checked before what is read is used; the last
+                // level's rows have their ids too)
+                let mut lanes = checks.lanes(0).filter(|_| nl > 1);
+                if lanes.is_none() && !checks.rows(0, levels, ids, 0, chunk.iter().copied()) {
+                    return Vec::new();
+                }
+                if let Some(advise) = advice {
+                    chunk.iter().for_each(|&r| advise_row(first, r, advise));
+                }
+                for (g, piece) in chunk.chunks(SPARSE_AHEAD).enumerate() {
+                    let ahead = c * KEPT_CHUNK + (g + 1) * SPARSE_AHEAD;
+                    held.get(ahead..(ahead + SPARSE_AHEAD).min(held.len())).unwrap_or(&[]).iter().for_each(|&r| {
+                        prefetch(first, r);
+                        checks.prefetch(0, nl, 0, r);
+                    });
+                    first_rows(first, piece, q0, &mut |r, ub, known| {
+                        touch_row(first, r);
+                        // (a bound that is not a number passes no bar, as a row with none set yet)
+                        if ub >= f32::NEG_INFINITY {
+                            kept.push((ub, known, r as u32, 0));
+                        }
+                    }, lanes.as_mut().map(|l| (l, g * SPARSE_AHEAD)));
+                }
+                if lanes.is_some_and(|l| !checks.read_rows(0, levels, 0, chunk.iter().copied(), &l)) {
+                    return Vec::new();
+                }
+            }
+            *swept += held.len() as u64;
+        }
+        // The rows added since that are kept (all of them, for rows given without bits), of the
+        // lists read.
+        let mut added: Vec<usize> = Vec::new();
+        for (i, &(extra, bits)) in also.iter().enumerate() {
+            let (levels, _) = store(i + 2);
+            let rows = extra.ids.len();
+            added.clear();
+            let mut add = |from: usize, end: usize| match bits {
+                None => added.extend(from..end),
+                Some(bits) => {
+                    let mut r = from;
+                    while let Some(at) = next_set(bits, r, end) {
+                        added.push(at);
+                        r = at + 1;
+                    }
+                }
+            };
+            match lists {
+                None => add(0, rows),
+                Some(order) => order.iter().for_each(|&(_, list)| add(extra.off[list] as usize, extra.off[list + 1] as usize)),
+            }
+            first_rows(&levels[0], &added, q0, &mut |r, ub, known| {
+                if ub >= f32::NEG_INFINITY {
+                    kept.push((ub, known, r as u32, (i + 2) as u32));
+                }
+            }, None);
+            *swept += added.len() as u64;
+        }
+
+        // On, most promising first: first the `first` most promising, chosen by selection, which set
+        // the bar; then the rest the bar leaves, in buckets of their upper bound (`KEPT_BUCKETS`),
+        // highest first, a block of whole buckets at a time (blocks that double), until the bar
+        // rules out every bucket left. (`seq` holds the rows in the order they go on; kept[mid..]
+        // the rows the first block's bar ruled out.)
+        let mut heap: BinaryHeap<Kept> = BinaryHeap::with_capacity(k + 1);
+        let mut found: Vec<Hit> = Vec::new();
+        // (a search that need not prove: the narrowed bounds' k-th top, which sets the bar, and
+        // each found row's share, in `found`'s order)
+        let (mut tops, mut shares) = (BinaryHeap::<Kept>::new(), Vec::<f64>::new());
+        let mut beyond: Option<(usize, usize)> = None; // a (store, row) ruled out with proof
+        let bar = |heap: &BinaryHeap<Kept>| if heap.len() == k { bounder.bar_at(heap.peek().unwrap().0) } else { f32::NEG_INFINITY };
+        let mut cut = f32::NEG_INFINITY;
+        let most_first = |a: &(f32, f32, u32, u32), b: &(f32, f32, u32, u32)| b.0.total_cmp(&a.0);
+        let first = (2 * k).max(KEPT_FIRST).min(kept.len());
+        if first < kept.len() {
+            kept.select_nth_unstable_by(first - 1, most_first);
+        }
+        kept[..first].sort_unstable_by(most_first);
+        seq.clear();
+        seq.extend_from_slice(&kept[..first]);
+        let mut mid = kept.len();
+        let (mut at, mut upto) = (0, first); // (the block: seq[at..upto])
+        let mut starts = [0usize; KEPT_BUCKETS + 1];
+        let mut above = [f32::NEG_INFINITY; KEPT_BUCKETS + 1]; // (the highest upper bound from each bucket on)
+        let (mut bucket, mut target, mut bucketed) = (KEPT_BUCKETS, 2 * first, false);
+        let mut read: Vec<usize> = Vec::new(); // (rows as a kernel read them, for their sums)
+        let mut in_block: Vec<u32> = Vec::new();
+        let mut before: Vec<(usize, f32)> = Vec::new();
+        loop {
+            // (the stores of the rows the bar does not rule out)
+            in_block.clear();
+            in_block.extend(seq[at..upto].iter().filter(|c| c.0 >= cut).map(|c| c.3));
+            in_block.sort_unstable();
+            in_block.dedup();
+            for &s in in_block.iter() {
+                let s = s as usize;
+                let (levels, ids) = store(s);
+                alive.clear();
+                alive.extend(seq[at..upto].iter().filter(|c| c.3 as usize == s && c.0 >= cut).map(|c| (c.0, c.2 as usize, c.1)));
+                // (only the segment's rows lie in its bytes; rows added since are the host's)
+                let mapped_advice = (*advise).filter(|_| s < 2);
+                *outlasted += alive.len() as u64;
+                let mut from = 1; // the level each of `alive` goes on from
+                if set_of(&heap, k) && nl > 1 {
+                    // The second level for all of them at once (asked for together: they lie
+                    // scattered); the few rows past it go on one by one.
+                    alive.iter().for_each(|a| {
+                        touch_row(&levels[1], a.1);
+                        prefetch(&levels[1], a.1);
+                        checks.prefetch(s, nl, 1, a.1);
+                    });
+                    // (with sums, as they are read, unless the level is the last, whose rows have
+                    // their ids too; checked before what is read is used)
+                    let mut lanes = checks.lanes(s).filter(|_| nl > 2);
+                    if lanes.is_none() && !checks.rows(s, levels, ids, 1, alive.iter().map(|a| a.1)) {
+                        return Vec::new();
+                    }
+                    if lanes.is_some() {
+                        read.clear();
+                        read.extend(alive.iter().map(|a| a.1));
+                    }
+                    if let Some(advise) = mapped_advice {
+                        alive.iter().for_each(|a| advise_row(&levels[1], a.1, advise));
+                    }
+                    // (while no row closes the result yet: the rows before this level, to find one
+                    // it rules out with proof)
+                    before.clear();
+                    if beyond.is_none() {
+                        before.extend(alive.iter().map(|a| (a.1, a.2)));
+                    }
+                    next_level(&levels[1], &ql[1], cut, alive, lanes.as_mut().map(|l| (l, 0)));
+                    if lanes.is_some_and(|l| !checks.read_rows(s, levels, 1, read.iter().copied(), &l)) {
+                        return Vec::new();
+                    }
+                    if before.len() > alive.len() {
+                        // (`next_level` keeps the rows it keeps in order: those missing were dropped)
+                        let proof = QLevel { rest: ql[1].proof, ..ql[1].clone() };
+                        let mut at = 0;
+                        for &(r, known) in &before {
+                            if alive.get(at).is_some_and(|a| a.1 == r) {
+                                at += 1;
+                                continue;
+                            }
+                            let (dot, fine) = level_dots(&levels[1], &proof, r);
+                            if grow(&levels[1], &proof, r, known, dot, fine).0 < cut {
+                                beyond = Some((s, r));
+                                break;
+                            }
+                        }
+                    }
+                    from = 2;
+                }
+                // The rows go on a level at a time from here, each to its end: ask for the next
+                // level a few rows ahead (as `scan_checked` does).
+                let next = &levels[from.min(nl)..(from + 1).min(nl)];
+                if let Some(advise) = mapped_advice {
+                    alive.iter().filter(|a| a.0 >= cut).for_each(|&(_, r, _)| next.iter().for_each(|l| advise_row(l, r, advise)));
+                }
+                alive.iter().take(ROW_AHEAD).for_each(|&(_, r, _)| {
+                    next.iter().for_each(|l| prefetch(l, r));
+                    checks.prefetch(s, nl, from, r);
+                });
+                // Asked to (a host whose map is short of memory), as `scan_checked` does: that level
+                // checked here for every row that may read it, and the rows that pass it at the bar
+                // as it stands asked for at the level after it, and for their ids.
+                let ahead = from + 1 < nl && mapped_advice.is_some();
+                if ahead && !checks.rows(s, levels, ids, from, alive.iter().filter(|a| a.0 >= cut).map(|a| a.1)) {
+                    return Vec::new();
+                }
+                if let Some(advise) = mapped_advice.filter(|_| from + 1 < nl) {
+                    let (l, deeper, q) = (&levels[from], &levels[from + 1], &ql[from]);
+                    for &(_, r, known) in alive.iter().filter(|a| a.0 >= cut) {
+                        let [l1, err, rho, half] = *l.num(r);
+                        let (dot, fine) = level_dots(l, q, r);
+                        let known = known
+                            + if q.fine.is_empty() {
+                                q.scale * dot as f32 + q.half * l1 + q.norm * err
+                            } else {
+                                q.scale * dot as f32 + q.fine_scale * fine as f32 + q.half * l1 + q.norm * err
+                            };
+                        if known + q.rest * rho - half >= cut {
+                            advise_row(deeper, r, advise);
+                            advise(crate::build::bytes_of(&ids[r..r + 1]));
+                        }
+                    }
+                }
+                'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
+                    if let Some(&(_, ahead_row, _)) = alive.get(i + ROW_AHEAD) {
+                        next.iter().for_each(|l| prefetch(l, ahead_row));
+                        checks.prefetch(s, nl, from, ahead_row);
+                    }
+                    if ub < cut {
+                        if beyond.is_none() && first_of(&levels[0], q0, r, q0.proof).0 < cut {
+                            beyond = Some((s, r));
+                        }
+                        continue;
+                    }
+                    for (li, (l, q)) in levels.iter().zip(ql).enumerate().skip(from) {
+                        if !(ahead && li == from) && !checks.row(s, levels, ids, li, r) {
+                            return Vec::new();
+                        }
+                        touch_row(l, r);
+                        let [l1, err, rho, half] = *l.num(r);
+                        let (dot, fine) = level_dots(l, q, r);
+                        known += if q.fine.is_empty() {
+                            q.scale * dot as f32 + q.half * l1 + q.norm * err
+                        } else {
+                            q.scale * dot as f32 + q.fine_scale * fine as f32 + q.half * l1 + q.norm * err
+                        };
+                        if known + q.rest * rho - half < cut {
+                            if beyond.is_none() && known + q.proof * rho - half < cut {
+                                beyond = Some((s, r));
+                            }
+                            continue 'row;
+                        }
+                    }
+                    // Past every level: bound the row from both sides with unrounded weights.
+                    *finished += 1;
+                    levels.iter().for_each(|l| touch_row(l, r));
+                    let (lower, upper) = bounder.of(levels, r);
+                    if heap.len() == k && lower > heap.peek().unwrap().0 {
+                        beyond.get_or_insert((s, r));
+                        continue;
+                    }
+                    #[cfg(feature = "pages")]
+                    touch(&ids[r..r + 1]);
+                    found.push(Hit { id: ids[r], lower, upper });
+                    heap.push(Kept(upper, ids[r]));
+                    if heap.len() > k {
+                        heap.pop();
+                    }
+                    cut = bar(&heap);
+                    if let Some(narrow) = narrow {
+                        let share = narrow.spread(levels, r, lower, upper);
+                        shares.push(share);
+                        let centre = (lower + upper) / 2.0;
+                        tops.push(Kept(centre + (1.0 + share) / 2.0 * (upper - centre), ids[r]));
+                        if tops.len() > k {
+                            tops.pop();
+                        }
+                        cut = bar(&tops);
+                    }
+                }
+            }
+            if !bucketed {
+                bucketed = true;
+                // The rest that the bar leaves, at kept[first..mid], in buckets.
+                let mut keep = first;
+                for i in first..kept.len() {
+                    if kept[i].0 >= cut {
+                        kept.swap(keep, i);
+                        keep += 1;
+                    }
+                }
+                mid = keep;
+                let rest = &kept[first..mid];
+                let (lo, hi) = rest.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), c| (lo.min(c.0), hi.max(c.0)));
+                // (one bucket if the bounds do not spread, or not by a finite amount)
+                let scale = if hi > lo && (hi - lo).is_finite() { KEPT_BUCKETS as f32 / (hi - lo) } else { 0.0 };
+                let of = |ub: f32| (((hi - ub) * scale) as usize).min(KEPT_BUCKETS - 1);
+                let (mut counts, mut most) = ([0usize; KEPT_BUCKETS], [f32::NEG_INFINITY; KEPT_BUCKETS]);
+                for c in rest {
+                    let b = of(c.0);
+                    counts[b] += 1;
+                    most[b] = most[b].max(c.0);
+                }
+                starts[0] = seq.len();
+                for b in 0..KEPT_BUCKETS {
+                    starts[b + 1] = starts[b] + counts[b];
+                }
+                for b in (0..KEPT_BUCKETS).rev() {
+                    above[b] = most[b].max(above[b + 1]);
+                }
+                seq.resize(starts[KEPT_BUCKETS], (0.0, 0.0, 0, 0));
+                let mut next = starts;
+                for c in rest {
+                    let b = of(c.0);
+                    seq[next[b]] = *c;
+                    next[b] += 1;
+                }
+                bucket = 0;
+            }
+            // The next block: whole buckets, `target` rows or more; none if the bar rules out every
+            // row from here on.
+            if bucket >= KEPT_BUCKETS || above[bucket] < cut {
+                break;
+            }
+            at = starts[bucket];
+            let mut e = bucket + 1;
+            while e < KEPT_BUCKETS && starts[e] - at < target {
+                e += 1;
+            }
+            (upto, bucket, target) = (starts[e], e, target.saturating_mul(2));
+        }
+        if !checks.ok() {
+            return Vec::new();
+        }
+        if beyond.is_none() && !kept.is_empty() {
+            // A row to close the result with: of those ruled out at the first level (with proof, at
+            // the bar as it ends, where the search need not prove), the least promising few: of
+            // those the first block's bar ruled out, or if none, of those the bar rules out now.
+            if mid == kept.len() {
+                let mut keep = 0;
+                for i in 0..kept.len() {
+                    if kept[i].0 >= cut {
+                        kept.swap(keep, i);
+                        keep += 1;
+                    }
+                }
+                mid = keep;
+            }
+            let out = &mut kept[mid..];
+            let few = out.len().min(CLOSING_TRIES);
+            if few < out.len() {
+                out.select_nth_unstable_by(few - 1, |a, b| a.0.total_cmp(&b.0));
+            }
+            out[..few].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            beyond = out[..few].iter().map(|c| (c.3 as usize, c.2 as usize)).find(|&(s, r)| narrow.is_none() || first_of(&store(s).0[0], q0, r, q0.proof).0 < cut);
+        }
+        // (the row to close with: checked whole first, as it may have been ruled out before its
+        // deeper levels were read)
+        if let Some((s, r)) = beyond {
+            let (levels, ids) = store(s);
+            if !(0..nl).all(|li| checks.row(s, levels, ids, li, r)) {
+                return Vec::new();
+            }
+        }
+        let kth = if heap.len() == k { heap.peek().unwrap().0 } else { f64::INFINITY };
+        if narrow.is_some() && found.iter().filter(|h| h.lower <= kth).count() > k {
+            // As `scan_checked` closes a search that need not prove: the rows that still overlap
+            // the k-th with their bounds narrowed to their share, and a row dropped with proof
+            // under its own true bound.
+            let edge = |h: &Hit, share: f64, side: f64| (h.lower + h.upper) / 2.0 + side * share * (h.upper - h.lower) / 2.0;
+            let mut tops: Vec<f64> = found.iter().zip(&shares).filter(|(h, _)| h.lower <= kth).map(|(h, &share)| edge(h, share, 1.0)).collect();
+            let kth_top = *tops.select_nth_unstable_by(k - 1, |a, b| a.partial_cmp(b).unwrap()).1;
+            let mut shares = shares.iter();
+            found.retain(|h| {
+                let share = *shares.next().unwrap();
+                h.lower <= kth && edge(h, share, -1.0) <= kth_top
+            });
+            if let Some((s, r)) = beyond {
+                let (levels, ids) = store(s);
+                found.push(Hit { id: ids[r], lower: bounder.of(levels, r).0, upper: f64::INFINITY });
+            }
+            found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
+            return found;
+        }
+        // One row past the k-th bound closes the list: one found past it, or one ruled out. Every
+        // row left out is farther than `kth`, so that is the bound it is given (or, where the
+        // search need not prove, its own true bound if that is less).
+        found.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
+        let within = found.partition_point(|h| h.lower <= kth);
+        let closing = found.get(within).map(|h| (h.id, kth)).or(beyond.map(|(s, r)| {
+            let (levels, ids) = store(s);
+            (ids[r], if narrow.is_some() { bounder.of(levels, r).0.min(kth) } else { kth })
+        }));
+        found.truncate(within);
+        if let Some((id, lower)) = closing {
+            found.push(Hit { id, lower, upper: f64::INFINITY });
+        }
+        found
+    }
+}
+
+/// Whether k rows are bounded (there is a bar).
+#[inline(always)]
+fn set_of(heap: &BinaryHeap<Kept>, k: usize) -> bool {
+    heap.len() == k
 }
 
 #[cfg(test)]
