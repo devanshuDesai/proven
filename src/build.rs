@@ -4,7 +4,7 @@
 //! rotated coordinates, what each code got wrong, the norms of the uncovered coordinates, and how
 //! far the stored basis is from orthonormal.
 
-use crate::{pack4, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAX_LEVELS};
+use crate::{pack4, CheckKind, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAX_LEVELS};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rayon::prelude::*;
@@ -85,14 +85,29 @@ pub struct BuildOptions {
     /// rows whose places fall in its window: each page is then written in one pass, and the rows
     /// are read as many times. The bytes are the same.
     pub window: usize,
-    /// Where rows lie in records (`records`), keep a CRC-32C of every unit of bytes a search reads
-    /// (`MAGIC_07`, see `check`): each search then checks what it reads and reports bytes that
-    /// changed since the build (`Scratch::damage`) instead of answering from them. On by default.
+    /// Where rows lie in records (`records`), keep a checksum of every unit of bytes a search reads
+    /// (`MAGIC_07`, see `check`; CRC-32Cs, or sums: `check_sums`): each search then checks what it
+    /// reads and reports bytes that changed since the build (`Scratch::damage`) instead of
+    /// answering from them. On by default. Folds of the segment and the reencoder of its model
+    /// keep its kind (`CheckKind`).
     pub checks: bool,
-    /// With `checks`: the rows, sketch blocks and centres get lane sums instead of CRCs (`check`),
-    /// which a search adds up 64 bytes an instruction for all the rows it reads of a level at once.
-    /// On by default: CRCs made searches about 45% slower on Cohere 1M, lane sums 1% to 7%.
+    /// With `checks`: the rows, sketch blocks and centres get sums instead of CRCs (`check`), which
+    /// a search adds up as it reads them, for all the rows it reads of a level at once. They catch
+    /// every error of one or two bits, and rows swapped, in what a search reads at once; a CRC
+    /// catches more (every 3-bit error in a unit). On by default: CRCs made searches about 45%
+    /// slower on Cohere 1M.
     pub check_sums: bool,
+}
+
+impl BuildOptions {
+    /// The read checks these options ask for (where rows lie in records).
+    pub fn check_kind(&self) -> CheckKind {
+        match (self.checks, self.check_sums) {
+            (false, _) => CheckKind::None,
+            (true, false) => CheckKind::Crc,
+            (true, true) => CheckKind::Sums,
+        }
+    }
 }
 
 impl Default for BuildOptions {
@@ -616,14 +631,16 @@ pub(crate) fn bytes_of<T>(v: &[T]) -> &[u8] {
 /// sections then say where row 0's codes and numbers are, and that there are `n` rows; the step
 /// from a row's to the next's is a record. The copies keep a section a level.
 ///
-/// With `checks` (and `records`), `MAGIC_07`: after those sections, the read checks' (`check`): the
-/// sections read whole, per list (four u32), per row and per copy (a u32 a level), which
-/// `check::seal` fills once the rest is written.
+/// With `checks` other than none (and `records`), `MAGIC_07`: after those sections, the read
+/// checks' (`check`): the sections read whole, per list (four u32 for CRCs, four u64 for sums), per
+/// row and per copy (a u32 a level for CRCs, a u64 for sums), which `check::seal` fills once the
+/// rest is written.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, records: bool, checks: bool) -> (Vec<u64>, usize) {
+pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, records: bool, kind: CheckKind) -> (Vec<u64>, usize) {
     let (d, dp, lists, cd, nl) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize, levels.len());
     let row = |i: usize| levels[i] * bits[i] / 8; // code bytes a row
-    let checks = checks && records;
+    let checks = kind != CheckKind::None && records;
+    let wide = if kind == CheckKind::Sums { 2 } else { 1 }; // (u64s, not u32s)
     let sections = 12 + 4 * nl + if checks { crate::check::SECTIONS } else { 0 };
     let mut words = vec![0u64; FIXED + 2 * sections];
     words[..8].copy_from_slice(&head);
@@ -673,9 +690,9 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
     put!(&mut words, sketch_bytes, sketch_bytes);
     if checks {
         put!(&mut words, 8 * crate::check::SMALL, crate::check::SMALL);
-        put!(&mut words, 16 * lists, lists);
-        put!(&mut words, 4 * n * nl, n * nl);
-        put!(&mut words, 4 * n2 * nl, n2 * nl);
+        put!(&mut words, 16 * wide * lists, lists);
+        put!(&mut words, 4 * wide * n * nl, n * nl);
+        put!(&mut words, 4 * wide * n2 * nl, n2 * nl);
     }
     assert_eq!(next, sections);
     (words, at)
@@ -703,7 +720,8 @@ pub fn build(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions) -> io::Re
 
 /// `build`, into a buffer the host makes: `make(len)` returns zeroed bytes, at least `len` of them
 /// (a map of a file, say, so the segment costs page cache rather than memory), of which the
-/// segment takes the first `len`.
+/// segment takes the first `len`. They must be aligned to 8 where the segment keeps read checks
+/// (`BuildOptions::checks`), which are made from a view of them: an error otherwise.
 pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions, make: impl FnOnce(usize) -> io::Result<B>) -> io::Result<B> {
     let n = ids.len();
     if d == 0 || n == 0 || vectors.len() != n * d {
@@ -883,7 +901,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     // The bytes are laid out before the rows are encoded, so each row is written once, where it stays.
     let nl = levels.len();
     let small: [&[u8]; 6] = [bytes_of(&mean), bytes_of(&basis), bytes_of(&step), bytes_of(&cent_codes), bytes_of(&cent_meta), bytes_of(&off)];
-    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes, o.records && sk > 0, o.checks);
+    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes, o.records && sk > 0, o.check_kind());
     let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
     let start = |section: usize| words[FIXED + 2 * section] as usize;
     let mut made = make(len)?;
@@ -910,7 +928,7 @@ pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &
     }
     coder.finish(n2, out)?;
     if words_magic(out) == MAGIC_07 {
-        crate::check::seal(out, o.checks && o.check_sums)?;
+        crate::check::seal(out, o.check_kind())?;
     }
     Ok(made)
 }

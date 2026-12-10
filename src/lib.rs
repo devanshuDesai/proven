@@ -40,14 +40,27 @@ const MAGIC_04: u64 = u64::from_le_bytes(*b"PROVEN04");
 /// are `MAGIC`'s. Builds with sketches write it.
 const MAGIC_06: u64 = u64::from_le_bytes(*b"PROVEN06");
 /// `MAGIC_06`'s layout with read checks: four more sections after its table's (`check`), holding
-/// a checksum for every unit of bytes a search reads (CRC-32C, or lane sums for the rows, sketch
-/// blocks and centres), which a search checks as it reads the unit.
+/// a checksum for every unit of bytes a search reads (CRC-32C, or sums for the rows, sketch blocks
+/// and centres: `CheckKind`), which a search checks as it reads the unit.
 /// Its first 12 + 4 levels sections are `MAGIC_06`'s, byte for byte: a reader of that format reads
 /// it as such if the magic says so (and checks nothing).
 const MAGIC_07: u64 = u64::from_le_bytes(*b"PROVEN07");
 /// Header words before the section table.
 const FIXED: usize = 24;
 const MAX_LEVELS: usize = 8;
+
+/// The read checks a segment keeps (`Segment::check_kind`), chosen at its build
+/// (`BuildOptions::checks`, `BuildOptions::check_sums`) and kept by its folds and by the
+/// reencoder of its model, so a segment made again has the build's format and length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckKind {
+    /// None: a segment of a format before `MAGIC_07`, or built without `checks`.
+    None,
+    /// A CRC-32C of every unit a search reads.
+    Crc,
+    /// Sums of the rows, sketch blocks and centres (see `check`), a CRC-32C of the rest.
+    Sums,
+}
 
 /// Bytes a search read that do not match their stored checksum (`Scratch::damage`): the search
 /// returned nothing (an empty list), and the host should treat the segment as damaged (as an
@@ -282,13 +295,16 @@ pub const HEAD_BYTES: usize = 8 * (FIXED + 14);
 /// bytes they cover: a host that builds with each row named by its place and writes its own ids in
 /// after (at `ids_at`) calls this next, or every search that reads a row's last level reports it
 /// damaged. Bytes it writes the checks over are trusted as they are. A segment without read checks
-/// is left as it is.
+/// is left as it is. The bytes must be aligned to 8 (an error otherwise), as for `from_bytes`.
 pub fn reseal(bytes: &mut [u8]) -> io::Result<()> {
     if bytes.get(..8) != Some(&MAGIC_07.to_le_bytes()[..]) {
         return Ok(());
     }
-    let sum = Segment::parse(bytes, false)?.checks.as_ref().is_none_or(|c| c.sum);
-    check::seal(bytes, sum)
+    if bytes.as_ptr() as usize % 8 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a segment is resealed in a buffer aligned to 8 bytes"));
+    }
+    let kind = Segment::parse(bytes, false)?.check_kind();
+    check::seal(bytes, kind)
 }
 
 impl<'a> Segment<'a> {
@@ -400,19 +416,27 @@ impl<'a> Segment<'a> {
         let empty = (0..lists).filter(|&i| off[i] == off[i + 1] && copies.off[i] == copies.off[i + 1]).map(|i| i as u32).collect();
         let checks = if h[0] == MAGIC_07 {
             let at = 12 + 4 * nlevels;
-            let mut c = check::Checks { small: view(bytes, t, at)?, lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)?, sum: false };
-            if c.small.len() != check::SMALL || c.lists.len() != lists || Some(c.rows.len()) != n.checked_mul(nlevels) || Some(c.copies.len()) != n2.checked_mul(nlevels) {
+            let small: &[u64] = view(bytes, t, at)?;
+            if small.len() != check::SMALL {
                 return Err(bad("the checksums do not fit the header"));
             }
-            if verify && check::crc(&[&bytes[..8 * (FIXED + 2 * sections)]]) as u64 != c.small[check::HEAD] {
+            if verify && check::crc(&[&bytes[..8 * (FIXED + 2 * sections)]]) as u64 != small[check::HEAD] {
                 return Err(bad("the header and section table do not match their checksum"));
             }
-            c.sum = match c.small[check::KIND] {
-                0 => false,
-                1 => true,
+            let stored = match small[check::KIND] {
+                check::KIND_CRC => check::Stored::Crc { lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)? },
+                check::KIND_SUMS => check::Stored::Sums { lists: view(bytes, t, at + 1)?, rows: view(bytes, t, at + 2)?, copies: view(bytes, t, at + 3)? },
+                1 => return Err(bad("the checksums are a draft's sums, which this reader no longer reads: build the segment again")),
                 _ => return Err(bad("the checksums are of a kind this reader does not know")),
             };
-            Some(c)
+            let (l, r, c) = match stored {
+                check::Stored::Crc { lists, rows, copies } => (lists.len(), rows.len(), copies.len()),
+                check::Stored::Sums { lists, rows, copies } => (lists.len(), rows.len(), copies.len()),
+            };
+            if l != lists || Some(r) != n.checked_mul(nlevels) || Some(c) != n2.checked_mul(nlevels) {
+                return Err(bad("the checksums do not fit the header"));
+            }
+            Some(check::Checks { small, stored })
         } else {
             None
         };

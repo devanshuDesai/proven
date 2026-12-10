@@ -6,7 +6,7 @@
 //! with exact distances). --save FILE writes the built segment, --load FILE reads one instead of
 //! building (no base.f32 is read unless queries or recall need it). --old views a segment with
 //! read checks (PROVEN07) as the format before (PROVEN06): the same bytes, no checks. A build
-//! keeps read checks by CRC-32C; --sums gives the rows, sketches and centres lane sums instead,
+//! keeps read checks by CRC-32C; --sums gives the rows, sketches and centres sums instead,
 //! --no-checks none. Each probe count's line says the bytes a search checked; built with the
 //! `pages` feature, also the bytes and 4 KiB pages of the segment each search read.
 use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};

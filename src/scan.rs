@@ -489,14 +489,14 @@ impl<'s, 'a> Guard<'s, 'a> {
     /// A section read whole (`check`'s slots).
     fn small(&self, slot: usize) -> bool {
         let Some(c) = self.checks else { return true };
-        if c.sum && (slot == check::CENT_CODES || slot == check::CENT_META) {
-            // (one lane sum of both, in the codes' slot)
+        if c.sums() && (slot == check::CENT_CODES || slot == check::CENT_META) {
+            // (the centres' sums, A and B, in these two slots)
             if slot == check::CENT_META {
                 return true;
             }
             let cent = &self.seg.cent;
             self.count(size_of_val(cent.codes) + size_of_val(cent.meta));
-            return check::lanes(cent, None, 0..cent.meta.len()) as u64 == c.small[slot] || self.fail(Damage::Section(check::SLOT_NAMES[slot]));
+            return self.centres(&check::centres(self.seg));
         }
         let b = self.seg.slot_bytes(slot);
         self.count(b.len());
@@ -508,7 +508,7 @@ impl<'s, 'a> Guard<'s, 'a> {
     fn dir(&self, list: usize) -> bool {
         let Some(c) = self.checks else { return true };
         self.count(48);
-        check::dir_unit(self.seg, list) == c.lists[list][0] || self.fail(Damage::List { list, sketches: false })
+        check::dir_unit(self.seg, list) == c.dir(list) || self.fail(Damage::List { list, sketches: false })
     }
 
     /// A list's sketch blocks.
@@ -517,79 +517,68 @@ impl<'s, 'a> Guard<'s, 'a> {
         let Some(c) = self.checks else { return true };
         let b = check::sketch_bytes(self.seg, list);
         self.count(b.len());
-        (if c.sum { check::sketch_lanes(self.seg, list) } else { check::crc(&[b]) }) == c.lists[list][1] || self.fail(Damage::List { list, sketches: true })
+        let ok = match c.stored {
+            check::Stored::Crc { lists, .. } => check::crc(&[b]) == lists[list][1],
+            check::Stored::Sums { lists, .. } => check::sketch_sums(self.seg, list) == check::Sums { a: lists[list][1], b: lists[list][2] },
+        };
+        ok || self.fail(Damage::List { list, sketches: true })
     }
 
     /// Row r of store `s` (0 the segment's rows, 1 their copies; the host's added rows are not
     /// checked) at level `li`: its numbers and codes, and at the last level its id.
     #[inline]
     fn row(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, r: usize) -> bool {
-        let Some(c) = self.checks else { return true };
-        let stored = match s {
-            0 => c.rows,
-            1 => c.copies,
-            _ => return true,
-        };
+        let Some(c) = self.checks.filter(|_| s < 2) else { return true };
         let (nl, l) = (levels.len(), &levels[li]);
         let last = li + 1 == nl;
         self.count(16 + l.bytes() + 8 * last as usize);
-        check::row_sum(c.sum, l, r, last.then(|| &ids[r])) == stored[r * nl + li] || self.fail(Damage::Row { row: r, level: li, copy: s == 1 })
+        check::row_sum(c.sums(), l, r, last.then(|| &ids[r])) == c.row(s, nl, li, r) || self.fail(Damage::Row { row: r, level: li, copy: s == 1 })
     }
 
-    /// Whether the segment's rows and centres have lane sums (`check::Lanes`), which kernels add
-    /// up as they read.
+    /// Whether the segment's rows and centres have sums (`check::Sums`), which kernels add up as
+    /// they read.
     #[inline(always)]
     fn sums(&self) -> bool {
-        self.checks.is_some_and(|c| c.sum)
+        self.checks.is_some_and(|c| c.sums())
     }
 
-    /// Lane sums to add store `s`'s rows to as they are read, if it has them.
+    /// Sums to add store `s`'s rows to as they are read, if it has them.
     #[inline(always)]
-    fn lanes(&self, s: usize) -> Option<check::Lanes> {
-        (self.sums() && s < 2).then(check::Lanes::new)
+    fn lanes(&self, s: usize) -> Option<check::Sums> {
+        (self.sums() && s < 2).then(check::Sums::default)
     }
 
-    /// The centres, by their lane sums added up as they were ranked.
-    fn centres(&self, lanes: &check::Lanes) -> bool {
+    /// The centres, by their sums added up as they were ranked (or after).
+    fn centres(&self, sums: &check::Sums) -> bool {
         let Some(c) = self.checks else { return true };
         let cent = &self.seg.cent;
         self.count(size_of_val(cent.codes) + size_of_val(cent.meta));
-        lanes.value() as u64 == c.small[check::CENT_CODES] || self.fail(Damage::Section(check::SLOT_NAMES[check::CENT_CODES]))
+        *sums == check::Sums { a: c.small[check::CENT_CODES], b: c.small[check::CENT_META] } || self.fail(Damage::Section(check::SLOT_NAMES[check::CENT_CODES]))
     }
 
-    /// `rows` of store `s` at level `li` (not the last), by their lane sums added up as they were
-    /// read (`lanes`); one by one only if they do not match, to say which.
-    fn summed<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], li: usize, rows: I, lanes: &check::Lanes) -> bool {
+    /// `rows` of store `s` at level `li` (not the last), by their sums added up as they were read
+    /// (`lanes`), against their stored sums added up the same way; one by one only if they do not
+    /// match, to say which.
+    fn summed<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], li: usize, rows: I, sums: &check::Sums) -> bool {
         let Some(c) = self.checks.filter(|_| s < 2) else { return true };
-        debug_assert!(c.sum && li + 1 < levels.len());
-        let (stored, nl, l) = (if s == 0 { c.rows } else { c.copies }, levels.len(), &levels[li]);
-        let (mut want, mut count) = (0u32, 0usize);
-        rows.clone().for_each(|r| (want, count) = (want.wrapping_add(stored[r * nl + li]), count + 1));
+        debug_assert!(c.sums() && li + 1 < levels.len());
+        let (nl, l) = (levels.len(), &levels[li]);
+        let (mut want, mut count) = (check::Sums::default(), 0usize);
+        for r in rows.clone() {
+            want.add(r, c.row(s, nl, li, r));
+            count += 1;
+        }
         self.count(count * (16 + l.bytes()));
-        lanes.value() == want || {
-            let bad = rows.clone().find(|&r| check::row_sum(true, l, r, None) != stored[r * nl + li]);
+        *sums == want || {
+            let bad = rows.clone().find(|&r| check::row_sum(true, l, r, None) != c.row(s, nl, li, r));
             self.fail(Damage::Row { row: bad.unwrap_or_else(|| rows.clone().next().unwrap_or(0)), level: li, copy: s == 1 })
         }
     }
 
-    /// `row` for several rows: with lane sums, all of them at once (and one by one only if they
-    /// do not match, to say which).
+    /// `row` for several rows.
     #[inline]
     fn rows<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, rows: impl IntoIterator<IntoIter = I>) -> bool {
-        let Some(c) = self.checks.filter(|_| s < 2) else { return true };
-        let rows = rows.into_iter();
-        if !c.sum {
-            return rows.into_iter().all(|r| self.row(s, levels, ids, li, r));
-        }
-        let (stored, nl, l) = (if s == 0 { c.rows } else { c.copies }, levels.len(), &levels[li]);
-        let last = li + 1 == nl;
-        let (mut want, mut count) = (0u32, 0usize);
-        rows.clone().for_each(|r| (want, count) = (want.wrapping_add(stored[r * nl + li]), count + 1));
-        self.count(count * (16 + l.bytes() + 8 * last as usize));
-        check::lanes(l, last.then_some(ids), rows.clone()) == want || {
-            let bad = rows.clone().find(|&r| check::row_sum(true, l, r, last.then(|| &ids[r])) != stored[r * nl + li]);
-            self.fail(Damage::Row { row: bad.unwrap_or_else(|| rows.clone().next().unwrap_or(0)), level: li, copy: s == 1 })
-        }
+        rows.into_iter().all(|r| self.row(s, levels, ids, li, r))
     }
 }
 
@@ -1295,7 +1284,7 @@ unsafe fn dots4<const P: usize>(rows: *const i8, w: &[std::arch::aarch64::int8x1
 /// from the centres' int8 codes, four at a time. Nothing else is done per centre: with a list for
 /// every 64 rows, ranking them is a sweep of its own.
 #[inline(always)]
-fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: &mut Option<&mut check::Lanes>) {
+fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: &mut Option<&mut check::Sums>) {
     assert!(w.len() == 16 * P && cent.codes.len() == cent.meta.len() * 16 * P && out.len() == cent.meta.len());
     #[allow(unused_mut)]
     let mut done = 0;
@@ -1324,9 +1313,9 @@ fn rank_c<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], s
     }
 }
 
-/// With `sum`, the centres' lane sums (`check::lanes`) are added to it: by the kernel as it reads
+/// With `sum`, the centres' sums (`check::Sums`) are added to it: by the kernel as it reads
 /// them where it can, else after.
-fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: Option<&mut check::Lanes>) {
+fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: Option<&mut check::Sums>) {
     let mut sum = sum;
     rank_any(cent, w, scale, out, &mut sum);
     if let Some(sum) = sum {
@@ -1334,7 +1323,7 @@ fn rank(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: Option<&mut ch
     }
 }
 
-fn rank_any(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: &mut Option<&mut check::Lanes>) {
+fn rank_any(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: &mut Option<&mut check::Sums>) {
     macro_rules! pick {
         ($($pieces:literal)*) => {
             match w.len() / 16 {
@@ -1415,7 +1404,7 @@ fn first_rows(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize
 /// row costs little beyond its sixteen-bytes-an-instruction dot product. A run's last few rows
 /// are done as its last four, the ones already reported left out.
 #[inline(always)]
-fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: &mut Option<&mut check::Lanes>) {
+fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: &mut Option<&mut check::Sums>) {
     assert!(q.w.len() == 16 * P && l.bytes() == 16 * P);
     #[cfg(target_arch = "x86_64")]
     if x86::first_level::<P>(x86::isa(), l, runs, q, cut, keep, sum) {
@@ -1464,9 +1453,9 @@ fn first_level_c<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, c
     }
 }
 
-/// With `sum`, the lane sums of the rows read (their codes and numbers: `check::add_rows`) are
+/// With `sum`, the sums of the rows read (their codes and numbers: `check::add_rows`) are
 /// added to it: by the kernel as it reads them where it can, else after.
-fn first_level(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: Option<&mut check::Lanes>) {
+fn first_level(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: Option<&mut check::Sums>) {
     let mut sum = sum;
     macro_rules! pick {
         ($($pieces:literal)*) => {
@@ -1723,6 +1712,10 @@ impl Segment<'_> {
     /// the segment's basis (computed in f64, rounded the safe way), and the list whose centre is
     /// nearest. `None` for a row the bounds cannot cover (not finite, zero under cosine, or more
     /// than 1e12 from the mean).
+    ///
+    /// It checks nothing it reads (the mean, the steps, the basis, the centres), even in a segment
+    /// with read checks: a host that must not encode from damaged bytes calls `check_model` first,
+    /// whose cost is the model's, not the rows'.
     pub fn encode(&self, vector: &[f32]) -> Option<Encoded> {
         let (norm2, a) = self.centred(vector)?;
         // Rotated in f32, as a query is (the build's f64 would cost an insert twenty times this). What
@@ -1739,7 +1732,7 @@ impl Segment<'_> {
     /// once for all of them (where `encode` reads it whole for each row), and so are the centres'
     /// leading coordinates (`Lead`). For a host adding many rows at once (a COPY, an INSERT ...
     /// SELECT): on Cohere's 1M rows at 768 dimensions, a row of 32 at a time took a third of
-    /// the time of one row alone.
+    /// the time of one row alone. Like `encode`, it checks nothing it reads (`check_model`).
     pub fn encode_many(&self, vectors: &[&[f32]]) -> Vec<Option<Encoded>> {
         let centred: Vec<Option<(f64, Vec<f32>)>> = vectors.iter().map(|v| self.centred(v)).collect();
         let rows: Vec<&[f32]> = centred.iter().flatten().map(|(_, a)| &a[..]).collect();
@@ -2064,7 +2057,7 @@ impl Segment<'_> {
 
         // The centres, which the lists are ranked by; and under a filter, the lists' offsets and the
         // copies' (read for many lists at once below).
-        // (with lane sums, as they are ranked, where all of them are)
+        // (with sums, as they are ranked, where all of them are)
         if radius.is_none() && !checks.sums() && (!checks.small(check::CENT_CODES) || !checks.small(check::CENT_META)) {
             return Vec::new();
         }
@@ -2879,7 +2872,7 @@ impl Segment<'_> {
                         });
                         (front, back_to, fronting) = (best, Some(start), true);
                     } else {
-                        // (with lane sums, as they are read; the last level's rows have their ids too)
+                        // (with sums, as they are read; the last level's rows have their ids too)
                         let mut lanes = checks.lanes(s).filter(|_| levels.len() > 1);
                         if !checks.ok() || (lanes.is_none() && !checks.rows(s, levels, ids, 0, runs.iter().flat_map(|rows| rows.clone()))) {
                             break 'scan;

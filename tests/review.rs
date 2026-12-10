@@ -296,7 +296,7 @@ fn a_fold_that_empties_lists_and_fills_others() {
     let extra = extra_of(&seg, &added, 1 << 40);
     let fold = seg.fold(Some(&keep), &[(&extra, None)]);
     let mut out = vec![0u8; fold.len()];
-    fold.write(&mut out);
+    fold.write(&mut out).unwrap();
     let words2 = aligned(&out);
     let seg2 = segment(&words2);
     let kept: Vec<(u64, Vec<f32>)> = (0..n).filter(|i| i % 6 != 0).map(|i| (i as u64, rows[i * d..][..d].to_vec())).chain(added.iter().enumerate().map(|(i, v)| ((1 << 40) + i as u64, v.clone()))).collect();
@@ -367,7 +367,7 @@ fn a_segment_with_every_list_empty_finds_rows_added_since() {
     let none = vec![0u64; n.div_ceil(64)];
     let fold = seg.fold(Some(&none), &[]);
     let mut out = vec![0u8; fold.len()];
-    fold.write(&mut out);
+    fold.write(&mut out).unwrap();
     let words2 = aligned(&out);
     let empty = segment(&words2);
     assert_eq!(empty.rows(), 0);

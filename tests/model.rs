@@ -159,7 +159,7 @@ fn folded(seg_words: &[u64], present: &[u64]) -> Vec<u64> {
     let seg = Segment::from_bytes(bytes(seg_words)).unwrap();
     let fold = seg.fold(Some(present), &[]);
     let mut out = vec![0u8; fold.len()];
-    fold.write(&mut out);
+    fold.write(&mut out).unwrap();
     aligned(&out)
 }
 

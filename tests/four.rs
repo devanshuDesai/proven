@@ -217,7 +217,7 @@ fn added_and_folded_rows_keep_codes_of_four_bits() {
         });
         let fold = seg.fold(None, &[(&extra, None)]);
         let mut out = vec![0u8; fold.len()];
-        fold.write(&mut out);
+        fold.write(&mut out).unwrap();
         let folded_words = aligned(&out);
         // (rows with sketches: a fold keeps them in records, each level's word with its bits, and
         // checksums of what a search reads)
@@ -245,7 +245,7 @@ fn added_and_folded_rows_keep_codes_of_four_bits() {
 /// level's word saying 8 bits): the same rows and bounds, bit for bit. A build with a level of 4
 /// bits writes PROVEN05, which readers of the format before refuse by its magic. (Builds with
 /// sketches keep rows in records, with checksums, PROVEN07, unless asked not to; so does a fold
-/// of rows with sketches, whatever it folds.)
+/// of rows with sketches, whatever it folds, with the read checks its segment had: none here.)
 #[test]
 fn a_segment_of_the_format_before_opens_and_searches_as_before() {
     let (n, d) = (3000, 64);
@@ -276,8 +276,8 @@ fn a_segment_of_the_format_before_opens_and_searches_as_before() {
     assert!(b.sketch_bytes() > 0);
     let fold = b.fold(None, &[]);
     let mut out = vec![0u8; fold.len()];
-    fold.write(&mut out);
-    assert_eq!(aligned(&out)[0], u64::from_le_bytes(*b"PROVEN07"));
+    fold.write(&mut out).unwrap();
+    assert_eq!(aligned(&out)[0], u64::from_le_bytes(*b"PROVEN06"), "a fold keeps records, and no read checks where there were none");
     let mut sections = options(Metric::Cosine, &[16, 16, 32], &[8, 8, 4]);
     sections.records = false;
     let four = aligned(&build(&rows, d, &ids, &sections).unwrap());

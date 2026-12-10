@@ -458,7 +458,7 @@ fn fuzz_case(seed: u64, dig: &mut u64, all8: bool) -> Result<String, String> {
         }
         let fold = bseg.fold(None, &[(&extra, None)]);
         let mut out = vec![0u8; fold.len()];
-        fold.write(&mut out);
+        fold.write(&mut out).unwrap();
         let fw = aligned(&out);
         if fw[0] != u64::from_le_bytes(magic) {
             return Err(format!("{what}: the fold's magic {:x}", fw[0]));
@@ -887,14 +887,14 @@ fn folds_of_folds_stay_exact() {
         (0..x1.rows()).filter(|&p| !gone(x1.ids()[p])).for_each(|p| kb[p / 64] |= 1 << (p % 64));
         let f1 = s0.fold(Some(&keep), &[(&x1, Some(&kb))]);
         let mut b1 = vec![0u8; f1.len()];
-        f1.write(&mut b1);
+        f1.write(&mut b1).unwrap();
         let w1 = aligned(&b1);
         let s1 = segment(&w1);
         let e2 = enc(&s1, mid, n);
         let x2 = proven::Extra::new(&s1, n - mid, |i| proven::Added { id: (mid + i) as u64, list: e2[i].list, norm: e2[i].norm, codes: &e2[i].codes, numbers: &e2[i].numbers, sketch: &e2[i].sketch, sketch_numbers: e2[i].sketch_numbers });
         let f2 = s1.fold(None, &[(&x2, None)]);
         let mut b2 = vec![0u8; f2.len()];
-        f2.write(&mut b2);
+        f2.write(&mut b2).unwrap();
         let w2 = aligned(&b2);
         let s2 = segment(&w2);
         let live = |id: u64| id >= mid as u64 || !gone(id);
@@ -962,7 +962,7 @@ fn search_survives(seg: &Segment, d: usize) -> Result<(), String> {
         let _ = seg.encode(&q);
         let fold = seg.fold(None, &[]);
         let mut out = vec![0u8; fold.len()];
-        fold.write(&mut out);
+        fold.write(&mut out).unwrap();
     }))
     .map_err(|p| format!("{:?}", p.downcast_ref::<String>().map(|s| s.as_str()).or(p.downcast_ref::<&str>().copied())))
 }
@@ -1137,7 +1137,7 @@ fn the_candidate_default_layout_is_exact() {
         let extra = proven::Extra::new(&seg, n - built, |i| proven::Added { id: (built + i) as u64, list: enc[i].list, norm: enc[i].norm, codes: &enc[i].codes, numbers: &enc[i].numbers, sketch: &enc[i].sketch, sketch_numbers: enc[i].sketch_numbers });
         let fold = seg.fold(None, &[(&extra, None)]);
         let mut out = vec![0u8; fold.len()];
-        fold.write(&mut out);
+        fold.write(&mut out).unwrap();
         let fw = aligned(&out);
         let folded = segment(&fw);
         check_all(&folded, &rows, d, metric, &qs, &[1, 10, 100], &mut dig, &mut Rng(5)).unwrap_or_else(|e| panic!("d {d} {metric:?}, folded: {e}"));

@@ -10,18 +10,22 @@
 //! header says (format, levels, metric), followed by a tail: a tag, the tail's version and length,
 //! the rows, and the real offsets of the lists and of their sketch blocks. A later version may
 //! add fields after these (`MODEL_VERSION`); a reader refuses a version it does not know.
+//! Version 2 adds one: the kind of read checks the segment keeps (`CheckKind`: 1 CRCs, 2 sums),
+//! which the reencoder makes again. A model of a segment without read checks is written as
+//! version 1, byte for byte as before; a version 1 model reads as one of no checks.
 //!
 //! Making the rows again is the build's own second pass (`build::Coder`), not a copy of it.
 
 use crate::build::{bytes_of, layout, Coder, Placed, Rows};
 use crate::scan::Encoded;
-use crate::{bad, Copies, Level, Metric, Segment, Sketch, FIXED, MAGIC};
+use crate::{bad, CheckKind, Copies, Level, Metric, Segment, Sketch, FIXED, MAGIC};
 use std::io;
 
 /// Begins a model's tail.
 const TAIL: u64 = u64::from_le_bytes(*b"PRVMODEL");
-/// The version of the model's tail this kernel writes (and the latest it reads).
-pub const MODEL_VERSION: u64 = 1;
+/// The latest version of the model's tail this kernel writes and reads (it writes version 1 for a
+/// segment without read checks, and reads both).
+pub const MODEL_VERSION: u64 = 2;
 /// Words of a version 1 tail before the lists' offsets: tag, version, the tail's bytes, rows.
 const TAIL_HEAD: usize = 4;
 
@@ -31,6 +35,17 @@ pub struct Model<'a> {
     seg: Segment<'a>,
     off: Vec<u64>,
     sk_off: Vec<u64>,
+    /// The segment's read checks, which the reencoder makes again.
+    kind: CheckKind,
+}
+
+/// The kind's word in a version 2 tail.
+fn kind_word(kind: CheckKind) -> u64 {
+    match kind {
+        CheckKind::None => 0,
+        CheckKind::Crc => 1,
+        CheckKind::Sums => 2,
+    }
 }
 
 /// The words of a segment of no rows with `seg`'s model, and that segment's length.
@@ -38,7 +53,7 @@ fn empty_layout(seg: &Segment) -> (Vec<u64>, usize) {
     let levels: Vec<usize> = seg.levels.iter().map(|l| l.hi - l.lo).collect();
     let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
     let dp = levels.iter().sum::<usize>() as u64;
-    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, false, false);
+    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, false, CheckKind::None);
     let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
     let units = seg.sketch.as_ref().map_or([0f32; 4], |s| s.units);
     (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), seg.bmax.to_bits(), 0, sk as u64);
@@ -49,7 +64,7 @@ fn empty_layout(seg: &Segment) -> (Vec<u64>, usize) {
 impl<'a> Segment<'a> {
     /// Bytes of this segment's model (`write_model`).
     pub fn model_len(&self) -> usize {
-        empty_layout(self).1 + 8 * TAIL_HEAD + 16 * (self.lists() + 1)
+        empty_layout(self).1 + tail_len(self.lists(), self.check_kind())
     }
 
     /// Writes this segment's model to `out` (`model_len` bytes, zeroed). An error for a segment
@@ -68,21 +83,26 @@ impl<'a> Segment<'a> {
         // (the lists' offsets, the copies' and the sketches' are all zeros in a segment of no rows)
         out[..8 * words.len()].copy_from_slice(bytes_of(&words));
         let sk_off: Vec<u64> = self.sketch.as_ref().map_or(vec![0u64; lists + 1], |s| s.off.to_vec());
-        let tail_len = 8 * TAIL_HEAD + 16 * (lists + 1);
+        let kind = self.check_kind();
+        let tail_len = tail_len(lists, kind);
+        let version = if kind == CheckKind::None { 1 } else { 2 };
         let tail = &mut out[len..];
-        for (i, w) in [TAIL, MODEL_VERSION, tail_len as u64, self.n as u64].into_iter().enumerate() {
+        for (i, w) in [TAIL, version, tail_len as u64, self.n as u64].into_iter().enumerate() {
             tail[8 * i..][..8].copy_from_slice(&w.to_ne_bytes());
         }
         let at = 8 * TAIL_HEAD;
         tail[at..][..8 * (lists + 1)].copy_from_slice(bytes_of(self.off));
         tail[at + 8 * (lists + 1)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
+        if version == 2 {
+            tail[at + 16 * (lists + 1)..][..8].copy_from_slice(&kind_word(kind).to_ne_bytes());
+        }
         Ok(())
     }
 
     /// This segment's model, viewed in its bytes.
     pub fn model(&self) -> Model<'a> {
         let sk_off: Vec<u64> = self.sketch.as_ref().map_or(vec![0u64; self.lists() + 1], |s| s.off.to_vec());
-        Model { seg: hollow(self, self.n, &[], self.off), off: self.off.to_vec(), sk_off }
+        Model { seg: hollow(self, self.n, &[], self.off), off: self.off.to_vec(), sk_off, kind: self.check_kind() }
     }
 
     /// This segment made again from its rows' vectors (row p, in `ids()` order, is `input.row(p)`):
@@ -114,6 +134,12 @@ impl<'a> Segment<'a> {
         out.push(("sketches".into(), o, l));
         out
     }
+}
+
+/// Bytes of a model's tail: its head, the lists' and sketch blocks' offsets, and in version 2 the
+/// kind of read checks (version 1, without it, where there are none).
+fn tail_len(lists: usize, kind: CheckKind) -> usize {
+    8 * TAIL_HEAD + 16 * (lists + 1) + if kind == CheckKind::None { 0 } else { 8 }
 }
 
 /// `seg`'s model as a segment of `n` rows whose row sections are empty, its lists' offsets `off`.
@@ -156,12 +182,20 @@ impl<'a> Model<'a> {
         if head_word(0) != TAIL {
             return Err(bad("a model's tail is damaged"));
         }
-        if head_word(1) != MODEL_VERSION {
-            return Err(bad(&format!("a model of version {} (this kernel reads version {MODEL_VERSION})", head_word(1))));
+        let version = head_word(1);
+        if version != 1 && version != 2 {
+            return Err(bad(&format!("a model of version {version} (this kernel reads versions 1 to {MODEL_VERSION})")));
         }
-        let tail = bytes.get(len..len + head_word(2) as usize).filter(|t| t.len() >= 8 * TAIL_HEAD + 16 * (lists + 1)).ok_or_else(|| bad("a model's tail is cut short"))?;
+        let fields = 8 * TAIL_HEAD + 16 * (lists + 1) + if version == 2 { 8 } else { 0 };
+        let tail = bytes.get(len..len.saturating_add(head_word(2) as usize)).filter(|t| t.len() >= fields).ok_or_else(|| bad("a model's tail is cut short"))?;
         let word = |i: usize| u64::from_ne_bytes(tail[8 * i..8 * i + 8].try_into().unwrap());
         let n = word(3) as usize;
+        let kind = match (version == 2).then(|| word(TAIL_HEAD + 2 * (lists + 1))) {
+            None | Some(0) => CheckKind::None,
+            Some(1) => CheckKind::Crc,
+            Some(2) => CheckKind::Sums,
+            Some(_) => return Err(bad("a model's kind of read checks is unknown")),
+        };
         let off: Vec<u64> = (0..=lists).map(|i| word(TAIL_HEAD + i)).collect();
         let sk_off: Vec<u64> = (0..=lists).map(|i| word(TAIL_HEAD + 1 + lists + i)).collect();
         let sk = empty.sketch.as_ref().map_or(0, |s| s.dims);
@@ -169,7 +203,7 @@ impl<'a> Model<'a> {
             return Err(bad("a model's lists do not fit its rows"));
         }
         // (the offsets are owned by the model: the segment's views of them are filled in below)
-        let mut model = Model { seg: hollow(&empty, n, &[], empty.off), off, sk_off };
+        let mut model = Model { seg: hollow(&empty, n, &[], empty.off), off, sk_off, kind };
         // SAFETY: the vectors live as long as the model and are never changed or moved (a Vec's
         // buffer stays where it is when the Vec is moved); the views are dropped with it.
         unsafe {
@@ -184,6 +218,10 @@ impl<'a> Model<'a> {
     /// Rows of the segment the model is of.
     pub fn rows(&self) -> usize {
         self.seg.n
+    }
+    /// The read checks of the segment the model is of, which `reencoder` makes again.
+    pub fn check_kind(&self) -> CheckKind {
+        self.kind
     }
     pub fn dims(&self) -> usize {
         self.seg.d
@@ -214,6 +252,7 @@ impl<'a> Model<'a> {
     }
 
     /// Encodes a row as `Segment::encode` does with the segment this is the model of, byte for byte.
+    /// A model's bytes keep no read checks: nothing is checked.
     pub fn encode(&self, vector: &[f32]) -> Option<Encoded> {
         self.seg.encode(vector)
     }
@@ -228,7 +267,7 @@ impl<'a> Model<'a> {
         let levels: Vec<usize> = self.seg.levels.iter().map(|l| l.hi - l.lo).collect();
         let bits: Vec<usize> = self.seg.levels.iter().map(|l| l.bits).collect();
         let sk = self.seg.sketch.as_ref().map_or(0, |s| s.dims);
-        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), sk > 0, true).1
+        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), sk > 0, self.kind).1
     }
 
     fn head(&self) -> [u64; 8] {
@@ -236,7 +275,8 @@ impl<'a> Model<'a> {
         [MAGIC, self.seg.n as u64, self.seg.d as u64, dp as u64, self.lists() as u64, self.seg.cd as u64, self.seg.levels.len() as u64, self.seg.metric as u64]
     }
 
-    /// Makes the segment again in `out` (zeroed, at least `segment_len` bytes), its rows named
+    /// Makes the segment again in `out` (zeroed, at least `segment_len` bytes, aligned to 8 where it
+    /// keeps read checks, `check_kind`, else `finish` is an error), its rows named
     /// `ids` (in place order): rows are given to `Reencoder::add` in any order and groups, then
     /// `finish` writes what depends on all of them. A row never given is written as zeros: the
     /// segment is then sound only once a fold leaves it out (`Reencoder::present`).
@@ -249,7 +289,7 @@ impl<'a> Model<'a> {
         let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
         let nl = levels.len();
         let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
-        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), sk > 0, true);
+        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), sk > 0, self.kind);
         let start = |section: usize| words[FIXED + 2 * section] as usize;
         let out = &mut out[..len];
         let small: [&[u8]; 6] = [bytes_of(seg.mean), bytes_of(seg.basis), bytes_of(seg.step), bytes_of(seg.cent.codes), bytes_of(seg.cent.meta), bytes_of(&self.off)];
@@ -268,7 +308,7 @@ impl<'a> Model<'a> {
         // The built segment's bmax, at least, whatever rows are given: every segment of the model
         // keeps one as large (`Model::bmax`). Given every row, it is what the build found.
         coder.bmax = seg.bmax;
-        Ok(Reencoder { coder, out, ids, list_of, present: vec![0u64; n.div_ceil(64)] })
+        Ok(Reencoder { coder, out, ids, list_of, present: vec![0u64; n.div_ceil(64)], kind: self.kind })
     }
 
     /// The whole segment again, row p (in place order) encoded from `input.row(p)`, named `ids[p]`.
@@ -290,6 +330,7 @@ pub struct Reencoder<'m> {
     ids: &'m [u64],
     list_of: Vec<u32>,
     present: Vec<u64>,
+    kind: CheckKind,
 }
 
 impl Reencoder<'_> {
@@ -323,11 +364,13 @@ impl Reencoder<'_> {
     }
 
     /// Writes what depends on every row (the sketches' units and numbers, the largest distance
-    /// from the mean) and the header. Rows never given count for nothing.
+    /// from the mean) and the header, and the read checks of the model's kind (`Model::check_kind`),
+    /// for which the buffer must be aligned to 8 bytes (an error otherwise). Rows never given
+    /// count for nothing.
     pub fn finish(self) -> io::Result<()> {
         self.coder.finish(0, self.out)?;
         if self.out[..8] == *b"PROVEN07" {
-            crate::check::seal(self.out, true)?; // (lane sums, as a build's by default)
+            crate::check::seal(self.out, self.kind)?;
         }
         Ok(())
     }

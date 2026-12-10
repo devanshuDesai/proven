@@ -477,9 +477,9 @@ fn a_fold_written_with_a_callback_is_the_same() {
     let seg = segment(&words);
     let fold = seg.fold(None, &[]);
     let (mut plain, mut with) = (vec![0u8; fold.len()], vec![0u8; fold.len()]);
-    fold.write(&mut plain);
+    fold.write(&mut plain).unwrap();
     let mut calls = 0;
-    fold.write_with(&mut with, || calls += 1);
+    fold.write_with(&mut with, || calls += 1).unwrap();
     assert!(plain == with, "the same bytes");
     // 17 for the rows; for the sketches, one per 8,192 lanes (each list's rows, padded to 16)
     assert!((33..=36).contains(&calls), "{calls} calls for {n} rows");
@@ -517,7 +517,7 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
         let (b1, b2) = (bits(&first), bits(&second));
         let fold = seg.fold(Some(&keep), &[(&first, Some(&b1)), (&second, Some(&b2))]);
         let mut bytes = vec![0u8; fold.len()];
-        fold.write(&mut bytes);
+        fold.write(&mut bytes).unwrap();
         let words2 = aligned(&bytes);
         let folded = segment(&words2);
         let live: Vec<u64> = ids.iter().copied().filter(|&id| !gone(id)).collect();
@@ -1051,12 +1051,13 @@ fn records_and_sections_give_the_same_answers() {
         let (n, built) = (6000, 4500);
         let rows = data(n, d, 57, 1.0);
         let ids: Vec<u64> = (0..n as u64).map(|i| 3 * i + 1).collect();
-        let segs: Vec<Vec<u64>> = [true, false].iter().map(|&records| {
+        // (records with read checks, as by default; sections, which keep none; records without)
+        let segs: Vec<Vec<u64>> = [(true, true), (false, true), (true, false)].iter().map(|&(records, checks)| {
             let mut o = BuildOptions::default();
-            (o.levels, o.four_bit_tail, o.records, o.metric) = (levels.clone(), four, records, Metric::Cosine);
+            (o.levels, o.four_bit_tail, o.records, o.metric, o.checks) = (levels.clone(), four, records, Metric::Cosine, checks);
             aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap())
         }).collect();
-        let (a, b) = (segment(&segs[0]), segment(&segs[1]));
+        let (a, b, c) = (segment(&segs[0]), segment(&segs[1]), segment(&segs[2]));
         assert!(a.sketch_bytes() > 0, "the default sketches at {d} dimensions");
         assert!(a.records().is_some() && b.records().is_none(), "records as asked");
         let rec = a.records().unwrap().len() / built;
@@ -1080,15 +1081,32 @@ fn records_and_sections_give_the_same_answers() {
         let fold = |s: &Segment| {
             let extra = proven::Extra::new(s, n - built, |i| added(&encoded[i], ids[built + i]));
             let f = s.fold(None, &[(&extra, None)]);
-            let mut bytes = vec![0u8; f.len()];
-            f.write(&mut bytes);
-            bytes
+            // (into words: a segment with read checks is written aligned to 8)
+            let mut words = vec![0u64; f.len().div_ceil(8)];
+            // SAFETY: the words' bytes, as many as there are, while the words live.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), f.len()) };
+            f.write(bytes).unwrap();
+            bytes.to_vec()
         };
-        let (fa, fb) = (fold(&a), fold(&b));
-        assert!(fa == fb, "a fold of records and one of sections differ ({d} dimensions)");
-        let folded = aligned(&fa);
-        let f = segment(&folded);
-        assert!(f.records().is_some() && f.rows() == n);
+        // (a fold keeps its segment's read checks: those of records without them and of sections are
+        // the same bytes, and the fold of records with them keeps them)
+        let (fa, fb, fc) = (fold(&a), fold(&b), fold(&c));
+        assert!(fc == fb, "a fold of records and one of sections differ ({d} dimensions)");
+        assert!(fa[..8] == *b"PROVEN07" && fb[..8] == *b"PROVEN06", "a fold keeps the read checks it had");
+        for bytes in [&fa, &fb] {
+            let folded = aligned(bytes);
+            let f = segment(&folded);
+            assert!(f.records().is_some() && f.rows() == n);
+            assert_eq!(f.check_kind(), if bytes == &fa { a.check_kind() } else { proven::CheckKind::None });
+        }
+        let (folded_a, folded_b) = (aligned(&fa), aligned(&fb));
+        let (f, g) = (segment(&folded_a), segment(&folded_b));
+        for q in rows.chunks_exact(d).step_by(691) {
+            let x = key(f.search(q, 10, f.lists() / 4, Tolerance::default(), None, &mut scratch));
+            assert!(scratch.damage().is_none());
+            let y = key(g.search(q, 10, g.lists() / 4, Tolerance::default(), None, &mut scratch));
+            assert_eq!(x, y, "folds with and without read checks answer the same ({d} dimensions)");
+        }
     }
 }
 
