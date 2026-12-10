@@ -373,9 +373,35 @@ fn lanes_into<'u, I: Iterator, const N: usize>(acc: &mut Lanes, units: I, unit: 
     }
 }
 
-/// The units `unit(i)` gives, their lane sums added up.
+/// The units `unit(i)` gives, their lane sums added up. (With AVX-512 each vector is multiplied
+/// as it is read and summed into one register: no sum a place to keep, nothing to do after.)
 #[inline(always)]
 fn lanes_of<'u, I: Iterator, const N: usize>(units: I, unit: impl Fn(I::Item) -> [&'u [u8]; N]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if wide() {
+        #[target_feature(enable = "avx512f,avx512bw")]
+        unsafe fn go<'u, I: Iterator, const N: usize>(units: I, unit: impl Fn(I::Item) -> [&'u [u8]; N]) -> u32 {
+            use std::arch::x86_64::*;
+            let mut s = _mm512_setzero_si512();
+            for u in units {
+                let mut v = 0;
+                for span in unit(u) {
+                    let (p, n) = (span.as_ptr(), span.len());
+                    let mut o = 0;
+                    while o < n {
+                        assert!(v < VECS, "a unit of at most {VECS} vectors");
+                        let left = n - o;
+                        let x = if left >= 64 { _mm512_loadu_si512(p.add(o).cast()) } else { _mm512_maskz_loadu_epi8((1u64 << left) - 1, p.add(o).cast()) };
+                        s = _mm512_add_epi32(s, _mm512_mullo_epi32(x, _mm512_loadu_si512(COEF[v].as_ptr().cast())));
+                        (o, v) = (o + 64, v + 1);
+                    }
+                }
+            }
+            _mm512_reduce_add_epi32(s) as u32
+        }
+        // SAFETY: the machine has AVX-512 F and BW (just asked).
+        return unsafe { go(units, unit) };
+    }
     let mut acc = Lanes::new();
     lanes_into(&mut acc, units, unit);
     acc.value()
@@ -394,9 +420,10 @@ pub(crate) fn add_rows(acc: &mut Lanes, l: &Level, ids: Option<&[u64]>, rows: im
 /// The lane sums of `rows` of level `l` (`add_rows`), added up.
 #[inline]
 pub(crate) fn lanes(l: &Level, ids: Option<&[u64]>, rows: impl Iterator<Item = usize>) -> u32 {
-    let mut acc = Lanes::new();
-    add_rows(&mut acc, l, ids, rows);
-    acc.value()
+    match ids {
+        None => lanes_of(rows, |r| [bytes(l.row(r)), bytes(std::slice::from_ref(l.num(r)))]),
+        Some(ids) => lanes_of(rows, |r| [bytes(l.row(r)), bytes(std::slice::from_ref(l.num(r))), bytes(std::slice::from_ref(&ids[r]))]),
+    }
 }
 
 /// The lane sums of a list's sketch blocks, added up.
