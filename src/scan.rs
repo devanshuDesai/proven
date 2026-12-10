@@ -3664,6 +3664,7 @@ impl Segment<'_> {
         // the rows the first block's bar ruled out.)
         let mut heap: BinaryHeap<Kept> = BinaryHeap::with_capacity(k + 1);
         let mut found: Vec<Hit> = Vec::new();
+        let mut found_at: Vec<(u32, u32)> = Vec::new(); // (each found row's store and row)
         // (a search that need not prove: the narrowed bounds' k-th top, which sets the bar, and
         // each found row's share, in `found`'s order)
         let (mut tops, mut shares) = (BinaryHeap::<Kept>::new(), Vec::<f64>::new());
@@ -3825,6 +3826,7 @@ impl Segment<'_> {
                     #[cfg(feature = "pages")]
                     touch(&ids[r..r + 1]);
                     found.push(Hit { id: ids[r], lower, upper });
+                    found_at.push((s as u32, r as u32));
                     heap.push(Kept(upper, ids[r]));
                     if heap.len() > k {
                         heap.pop();
@@ -3909,7 +3911,19 @@ impl Segment<'_> {
                 }
                 mid = keep;
             }
+            // (not a row found on the way: read on while the bar was lower, it can be one the
+            // first level rules out at the bar as it ends, and it comes back with its bounds, or
+            // as the first row past the k-th)
+            found_at.sort_unstable();
             let out = &mut kept[mid..];
+            let mut fresh = 0;
+            for i in 0..out.len() {
+                if found_at.binary_search(&(out[i].3, out[i].2)).is_err() {
+                    out.swap(fresh, i);
+                    fresh += 1;
+                }
+            }
+            let out = &mut out[..fresh];
             let few = out.len().min(CLOSING_TRIES);
             if few < out.len() {
                 out.select_nth_unstable_by(few - 1, |a, b| a.0.total_cmp(&b.0));
