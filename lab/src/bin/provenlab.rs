@@ -14,11 +14,14 @@
 //! number, then each hit's id, lower and upper bounds (as f64 bits), for comparing two segments'
 //! answers bit for bit.
 //!
+//! `--fold N` folds the segment with no rows added N times, each into a new buffer (as a host
+//! writes a fold into a new file), and says the least time and the fold's bytes a row and magic.
+//!
 //! With `--dims N` the rows and queries are cut to their first N coordinates and scaled to unit
 //! length (a prefix of the embedding, as an index that codes fewer coordinates sees it), and
 //! `--gt FILE` gives their true neighbours (i32, gt_k per query, as gt.i32).
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--half-basis 0|1] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--order 1] [--records 1] [--save FILE | --load FILE] [--unchecked] [--hits FILE]
+//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--half-basis 0|1] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--order 1] [--records 1] [--save FILE | --load FILE] [--unchecked] [--hits FILE] [--fold N]
 
 use memmap2::Mmap;
 use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
@@ -111,6 +114,21 @@ fn main() {
     println!("built n={n} d={d} lists={} bytes_per_row={:.0} build_s={build_s:.1}", seg.lists(), bytes.len() as f64 / n as f64);
     if let Some(i) = args.iter().position(|a| a == "--save") {
         std::fs::write(&args[i + 1], &bytes).unwrap(); // for seglab (with --trailer 0)
+    }
+    if let Some(i) = args.iter().position(|a| a == "--fold") {
+        let (mut best, mut len, mut magic) = (f64::INFINITY, 0, [0u8; 8]);
+        for _ in 0..args[i + 1].parse::<usize>().unwrap() {
+            let t = Instant::now();
+            let fold = seg.fold(None, &[]);
+            // (into words: a segment with read checks is written aligned to 8)
+            let mut words = vec![0u64; fold.len().div_ceil(8)];
+            // SAFETY: the words' bytes, as many as the fold writes, while the words live.
+            let out = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), fold.len()) };
+            fold.write(out).unwrap();
+            best = best.min(t.elapsed().as_secs_f64());
+            (len, magic) = (fold.len(), out[..8].try_into().unwrap());
+        }
+        println!("folded bytes_per_row={:.0} magic={} fold_s={best:.2}", len as f64 / n as f64, String::from_utf8_lossy(&magic));
     }
 
     let mut scratch = Scratch::default();

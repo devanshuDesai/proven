@@ -219,8 +219,8 @@ fn added_and_folded_rows_keep_codes_of_four_bits() {
         let mut out = vec![0u8; fold.len()];
         fold.write(&mut out).unwrap();
         let folded_words = aligned(&out);
-        // (rows with sketches: a fold keeps their levels after the first in records, each level's
-        // word with its bits, and checksums of what a search reads)
+        // (rows with sketches: a fold keeps them in records, the first level again in sections of
+        // its own, each level's word with its bits, and checksums of what a search reads)
         assert_eq!(folded_words[0], u64::from_le_bytes(*b"PROVEN09"), "a fold keeps records");
         assert_eq!(folded_words[8..11].iter().map(|w| (w & 0xffff_ffff, w >> 32)).collect::<Vec<_>>(), [(16, 8), (32, 4), (32, 4)], "a fold keeps the levels of 4 bits");
         let folded = segment(&folded_words);
@@ -244,9 +244,9 @@ fn added_and_folded_rows_keep_codes_of_four_bits() {
 /// format read it; and it searches as the same segment said in the new format (PROVEN05, every
 /// level's word saying 8 bits): the same rows and bounds, bit for bit. A build with a level of 4
 /// bits writes PROVEN05, which readers of the format before refuse by its magic. (Builds with
-/// sketches keep rows' levels after the first in records, with checksums, PROVEN09, unless asked
-/// not to; so does a fold of rows with sketches, whatever it folds, with the read checks its
-/// segment had: none here, PROVEN08.)
+/// sketches keep rows in records, the first level again in sections of its own, with checksums,
+/// PROVEN09, unless asked not to; so does a fold of rows with sketches, whatever it folds, with the
+/// read checks its segment had: none here, PROVEN08.)
 #[test]
 fn a_segment_of_the_format_before_opens_and_searches_as_before() {
     let (n, d) = (3000, 64);

@@ -1,10 +1,10 @@
 //! Segments of the same rows in different layouts searched in turn in one process (records,
-//! sections, the first level apart; with read checks or the same bytes without them), so that
-//! a slow spell of a shared machine falls on all of them: each round times a pass of every query
-//! on each segment, in one order and then the other (A B C C B A), `--rounds` times. A pass's time
-//! is its mean per query. Each case first checks that every segment returns the same hits, bit for
-//! bit, as the first, and says the first's recall at k (against the dataset's true neighbours, the
-//! returned rows scored with exact distances).
+//! sections, records with the first level again in sections; with read checks or the same bytes
+//! without them), so that a slow spell of a shared machine falls on all of them: each round times
+//! a pass of every query on each segment, in one order and then the other (A B C C B A),
+//! `--rounds` times. A pass's time is its mean per query. Each case first checks that every
+//! segment returns the same hits, bit for bit, as the first, and says the first's recall at k
+//! (against the dataset's true neighbours, the returned rows scored with exact distances).
 //!
 //! Usage: layoutbench <dataset dir> --segs NAME=FILE[:unchecked],... [--cases 0:1,64:0.5,256:1]
 //!        [--nq 200] [--k 10] [--rounds 5]
@@ -68,10 +68,13 @@ fn main() {
     let loaded: Vec<(Vec<u64>, usize)> = specs.iter().map(|(_, f, u)| load(f, *u)).collect();
     // SAFETY: the words' bytes, as many as the file had.
     let segs: Vec<Segment> = loaded.iter().map(|(w, len)| Segment::from_bytes(unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), *len) }).unwrap()).collect();
-    for ((name, file, _), seg) in specs.iter().zip(&segs) {
-        // (records: bytes of a row's record, 0 where rows lie in sections; the first level in a
-        // section of its own: in sections, and where records hold the levels after it)
-        println!("segment {name} {file} lists={} checked={} records={} first_level_in_section={}", seg.lists(), seg.checked(), seg.records().map_or(0, |r| r.len() / seg.rows()), !seg.first_level_past_sketches().is_empty());
+    for (((name, file, _), seg), (w, len)) in specs.iter().zip(&segs).zip(&loaded) {
+        // (records: bytes of a row's record, 0 where rows lie in sections; the first level in
+        // sections of its own: in sections, and where it is kept there besides the records)
+        // SAFETY: the words' bytes, as many as the file had.
+        let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), *len) };
+        let in_section = Segment::row_sections(bytes).iter().any(|s| s.0 == "codes0");
+        println!("segment {name} {file} lists={} checked={} records={} first_level_in_section={in_section}", seg.lists(), seg.checked(), seg.records().map_or(0, |r| r.len() / seg.rows()));
     }
 
     let q = |i: usize| &queries[i * d..][..d];

@@ -117,19 +117,32 @@ impl<'a> Segment<'a> {
         self.model_len()
     }
 
-    /// The byte ranges of the per-row sections (ids, each level's codes and numbers, sketches), by name.
+    /// The byte ranges of the per-row sections (ids, each level's codes and numbers, sketches), by
+    /// name: where rows lie in records, the records as one range, and in `MAGIC_08` the first
+    /// level's own codes and numbers.
     pub fn row_sections(bytes: &[u8]) -> Vec<(String, usize, usize)> {
         let h = |i: usize| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()) as usize;
-        let nl = h(6);
+        let (n, nl, laid) = (h(1), h(6), Layout::of(h(0) as u64));
         let t = |s: usize| (h(FIXED + 2 * s), h(FIXED + 2 * s + 1));
         let mut out = Vec::new();
         let (off, len) = t(6);
         out.push(("ids".into(), off, 8 * len));
-        for i in 0..nl {
-            let (o, l) = t(7 + 2 * i);
-            out.push((format!("codes{i}"), o, l));
-            let (o, l) = t(8 + 2 * i);
-            out.push((format!("numbers{i}"), o, 16 * l));
+        if laid.records() {
+            // (level 0's numbers open the first record; a level's word is its width and its bits)
+            let rec = crate::record_bytes((0..nl).map(|i| (h(8 + i) & 0xffff_ffff) * (h(8 + i) >> 32) / 8));
+            out.push(("records".into(), t(8).0, n * rec));
+            if laid == Layout::FirstTwice {
+                let at = laid.sections(nl) - 2;
+                out.push(("codes0".into(), t(at).0, t(at).1));
+                out.push(("numbers0".into(), t(at + 1).0, 16 * t(at + 1).1));
+            }
+        } else {
+            for i in 0..nl {
+                let (o, l) = t(7 + 2 * i);
+                out.push((format!("codes{i}"), o, l));
+                let (o, l) = t(8 + 2 * i);
+                out.push((format!("numbers{i}"), o, 16 * l));
+            }
         }
         let (o, l) = t(10 + 4 * nl + 1);
         out.push(("sketches".into(), o, l));
@@ -138,10 +151,10 @@ impl<'a> Segment<'a> {
 }
 
 /// How the segment a model makes again lays its rows out (`sk` bits of sketch a row): as a build
-/// does, the first level apart and the levels after it in records where there are sketches,
+/// does, in records with the first level again in sections of its own where there are sketches,
 /// whatever layout the segment the model was written from had (a model does not say).
 fn laid(sk: usize) -> Layout {
-    if sk > 0 { Layout::FirstApart } else { Layout::Sections }
+    if sk > 0 { Layout::FirstTwice } else { Layout::Sections }
 }
 
 /// Bytes of a model's tail: its head, the lists' and sketch blocks' offsets, and in version 2 the
@@ -161,6 +174,7 @@ fn hollow<'a>(seg: &Segment<'a>, n: usize, sk_off: &'a [u64], off: &'a [u64]) ->
         kappa: seg.kappa,
         bmax: seg.bmax,
         levels: seg.levels.iter().map(level).collect(),
+        swept: seg.levels.iter().map(level).collect(),
         mean: seg.mean,
         basis: seg.basis,
         step: seg.step,

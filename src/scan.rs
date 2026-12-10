@@ -142,7 +142,7 @@ const BATCH: usize = 512;
 /// times k of its rows (at least `FRONT_LEAST`), those its sketches allow most, to every level: the
 /// list's front rows. The bar they set then rules out the rest of the list by its sketches, as it
 /// does in the lists after it. Without this the first list's first level is read whole: in a
-/// segment whose records hold the first level (`MAGIC_06`), the whole list, 160 pages of the 10M Cohere index's lists of
+/// segment of records (`MAGIC_06`), the whole list, 160 pages of the 10M Cohere index's lists of
 /// 790 rows when not in memory. (The share each round may let through, `SEED_PAST_SHARE`, does not
 /// count the first list, as before.)
 const FRONT_PER_K: usize = 2;
@@ -2806,7 +2806,7 @@ impl Segment<'_> {
                     batch_lean.push((at, k));
                 }
             }
-            if probes < lists && !sparse && set(&heap) && sketch.as_ref().map_or(self.levels[0].codes.len(), |(s, _)| s.blocks.len()) > READ_AHEAD_FROM {
+            if probes < lists && !sparse && set(&heap) && sketch.as_ref().map_or(self.swept[0].codes.len(), |(s, _)| s.blocks.len()) > READ_AHEAD_FROM {
                 // The lists of a partial search lie scattered through a segment too large to sit in
                 // cache, and nothing tells the machine where the scan goes next: ask now for the
                 // rows of the batch after this one. (1M rows, 512 lists: 0.31 ms without, 0.26 with.
@@ -2821,7 +2821,7 @@ impl Segment<'_> {
                     for (i, (levels, off, ..)) in stores.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i, s))) {
                         match &sketch {
                             Some((s, _)) if i == 0 => prefetch_span(&s.blocks[s.off[list] as usize * s.block_bytes()..s.off[list + 1] as usize * s.block_bytes()]),
-                            _ => prefetch_rows(&levels[0], off[list] as usize..off[list + 1] as usize),
+                            _ => prefetch_rows(if i == 0 { &self.swept[0] } else { &levels[0] }, off[list] as usize..off[list + 1] as usize),
                         }
                     }
                 }
@@ -2830,7 +2830,10 @@ impl Segment<'_> {
                 if this_again && s != 0 {
                     continue; // (the other stores read this list whole with the front)
                 }
+                // (the first level where rows are read one by one, and where a sweep reads whole
+                // lists: the segment's own sections of it, where it keeps them besides the records)
                 let first = &levels[0];
+                let by_list = if s == 0 { &self.swept[..] } else { levels };
                 let mut fronting = false; // (whether this batch reads the first list's front)
                 // (only the segment's rows and their copies lie in its bytes; rows added since are the host's)
                 let mapped_advice = (*advise).filter(|_| s < 2);
@@ -3086,16 +3089,19 @@ impl Segment<'_> {
                         }
                         (front, back_to, fronting) = (best, Some(start), true);
                     } else {
+                        // The lists whole: their first level as a sweep reads it (`by_list`).
+                        let first = &by_list[0];
                         // (with sums, as they are read; the last level's rows have their ids too)
                         let mut lanes = checks.lanes(s).filter(|_| levels.len() > 1);
-                        if !checks.ok() || (lanes.is_none() && !checks.rows(s, levels, ids, 0, runs.iter().flat_map(|rows| rows.clone()))) {
+                        if !checks.ok() || (lanes.is_none() && !checks.rows(s, by_list, ids, 0, runs.iter().flat_map(|rows| rows.clone()))) {
                             break 'scan;
                         }
                         runs.iter().for_each(|rows| rows.clone().for_each(|r| touch_row(first, r)));
-                        if let Some(advise) = mapped_advice.filter(|_| s == 0 && self.sketch.is_some()) {
-                            // (the first level, read row by row where rows have sketches: these lists whole)
+                        if let Some(advise) = mapped_advice.filter(|_| s == 0 && self.sketch.is_some() && !self.first_twice()) {
+                            // (the first level, read row by row where rows have sketches: these lists
+                            // whole; not its own sections of `MAGIC_08`, which only sweeps read)
                             for rows in runs.iter().filter(|rows| !rows.is_empty()) {
-                                // (first level in records, as before `MAGIC_08`: the records whole)
+                                // (rows in records: the records whole, which hold the first level)
                                 let last = rows.end - 1;
                                 advise(crate::build::bytes_of(&first.codes[rows.start * first.stride..last * first.stride + first.bytes()]));
                                 advise(crate::build::bytes_of(&first.meta[rows.start * first.mstride..=last * first.mstride]));
@@ -3138,7 +3144,7 @@ impl Segment<'_> {
                             }
                             first_level(first, &plain, q0, cut, &mut keep, lanes.as_mut().map(|l| (l, at)));
                         }
-                        if lanes.is_some_and(|l| !checks.summed(s, levels, off, order[start..next].iter().map(|o| o.1), runs.iter().flat_map(|rows| rows.clone()), &l)) {
+                        if lanes.is_some_and(|l| !checks.summed(s, by_list, off, order[start..next].iter().map(|o| o.1), runs.iter().flat_map(|rows| rows.clone()), &l)) {
                             break 'scan;
                         }
                         if beyond.is_none() && cut > f32::NEG_INFINITY {

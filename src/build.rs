@@ -70,24 +70,23 @@ pub struct BuildOptions {
     /// set the build returns an error of kind `Interrupted`, whether it has called `make` or not.
     /// The eigendecomposition of the covariance is the one step not divided.
     pub cancel: Option<Arc<AtomicBool>>,
-    /// Where rows have sketches, keep each row's levels after the first together in a record, and
-    /// the first level in a section of its own, its rows side by side (`MAGIC_08`), rather than a
-    /// section a level. A search reads the levels of a row past its first level together, so such a
-    /// row costs one page for them, not one a level, when the segment is not all in memory; a
-    /// search that sweeps the first level of whole lists (one that proves) reads it as densely as
-    /// in sections. The arithmetic and the answers are the same. On by default; a fold, and a
-    /// segment made again from its model, always keep this layout where there are sketches.
+    /// Where rows have sketches, keep each row's levels together in a record, rather than a section
+    /// a level, and its first level a second time in sections of their own, the rows side by side
+    /// (`MAGIC_08`). A search reads the levels of a row read past its sketch together, from its
+    /// record, so such a row costs one page, not one a level, when the segment is not all in
+    /// memory; a search that reads the first level of whole lists (an exact one, one that proves)
+    /// reads it from its own sections, as densely as in sections. The arithmetic and the answers
+    /// are the same; the first level is kept twice (Cohere 1M: 777 bytes a row, 633 with it in
+    /// the records only, 608 in sections). On by default; a fold, and a segment made again from its
+    /// model, always keep this layout where there are sketches.
     ///
-    /// Builds before it kept every level in the record, the first too (`MAGIC_06`); such segments
-    /// are read as before, and folded into this layout. Against them, on Cohere 1M in memory
-    /// (15,627 lists, read checks on both, the segments searched in turn in one process): an exact
-    /// search takes 0.46 of the time, a search of 256 or 1,024 lists that proves 0.82 and 0.69,
-    /// one of 64 to 4,096 lists at a share of 0.5 1.04 to 1.08 (a row read past its sketch is read
-    /// from two places, not one). Not all in memory (1,000 lists, 256-bit sketches, 40 to 320
-    /// lists at a share of 0.5), a search reads 1.57 to 1.68 times their 4 KiB pages of row data,
-    /// 0.86 to 0.88 times those of a section a level: a row read past its sketch costs a page of
-    /// the first level too, where few rows of a list pass. At a share of 1 it reads 0.48 to 0.73
-    /// times their pages.
+    /// Builds before it kept the first level in the records only (`MAGIC_06`); such segments are
+    /// read as before, and folded into this layout. Against them, on Cohere 1M in memory (15,627
+    /// lists, read checks on both, the segments searched in turn in one process): an exact search
+    /// takes 0.42 of the time, a search of 256 or 1,024 lists that proves 0.86 and 0.70, one of
+    /// 64 to 4,096 lists at a share of 0.5 0.98 to 1.01 (the median round of 16). Not all in
+    /// memory (1,000 lists, 256-bit sketches, 40 to 320 lists), a search at a share of 0.5 reads
+    /// as many 4 KiB pages of row data as theirs, and one at a share of 1 0.53 to 0.86 times them.
     pub records: bool,
     /// The most bytes of the segment one pass of the encoding writes into (0: no limit). The
     /// encoding writes each row at its place, in list order, so one pass over the rows in the
@@ -643,12 +642,13 @@ pub(crate) enum Layout {
     /// A section a level, its rows side by side (`MAGIC_04`, `MAGIC`).
     Sections,
     /// Every level of a row in the row's record (`MAGIC_06`, `MAGIC_07`): what builds with
-    /// sketches wrote before `FirstApart`. Read as before; written now only by tests, as a segment
+    /// sketches wrote before `FirstTwice`. Read as before; written now only by tests, as a segment
     /// of that format.
     Records,
-    /// The first level in a section of its own, its rows side by side, and the levels after it in
-    /// records (`MAGIC_08`, `MAGIC_09`): what builds with sketches write.
-    FirstApart,
+    /// Every level of a row in the row's record, as `Records`, and the rows' first level once more
+    /// in a section of codes and one of numbers of its own, its rows side by side (`MAGIC_08`,
+    /// `MAGIC_09`): what builds with sketches write.
+    FirstTwice,
 }
 
 impl Layout {
@@ -656,18 +656,20 @@ impl Layout {
     pub(crate) fn of(magic: u64) -> Layout {
         match magic {
             MAGIC_06 | MAGIC_07 => Layout::Records,
-            MAGIC_08 | MAGIC_09 => Layout::FirstApart,
+            MAGIC_08 | MAGIC_09 => Layout::FirstTwice,
             _ => Layout::Sections,
         }
     }
 
-    /// The first of `nl` levels that lies in records: 0, 1, or `nl` (none).
-    pub(crate) fn records_from(self, nl: usize) -> usize {
-        match self {
-            Layout::Sections => nl,
-            Layout::Records => 0,
-            Layout::FirstApart => 1.min(nl),
-        }
+    /// Whether rows lie in records.
+    pub(crate) fn records(self) -> bool {
+        self != Layout::Sections
+    }
+
+    /// Sections of the table before the read checks' (`check::SECTIONS`, where the segment keeps
+    /// them), for `nl` levels: 12 + 4 nl, and in `FirstTwice` the first level's own two after them.
+    pub(crate) fn sections(self, nl: usize) -> usize {
+        12 + 4 * nl + if self == Layout::FirstTwice { 2 } else { 0 }
     }
 
     /// Its magic, with read checks or without.
@@ -676,8 +678,8 @@ impl Layout {
             (Layout::Sections, _) => if four { MAGIC } else { MAGIC_04 },
             (Layout::Records, false) => MAGIC_06,
             (Layout::Records, true) => MAGIC_07,
-            (Layout::FirstApart, false) => MAGIC_08,
-            (Layout::FirstApart, true) => MAGIC_09,
+            (Layout::FirstTwice, false) => MAGIC_08,
+            (Layout::FirstTwice, true) => MAGIC_09,
         }
     }
 }
@@ -691,26 +693,27 @@ impl Layout {
 /// `MAGIC_04`. Outside `MAGIC_04` a level's word is its width with its bits above bit 32; in
 /// `MAGIC_04` its width alone, as before 4-bit levels. Words 16 to 23 are the caller's to fill.
 ///
-/// Where rows lie in records, the levels from the first in records on (`Layout::records_from`: all
-/// of them in `Layout::Records`, those after the first in `Layout::FirstApart`) lie in one run of
-/// records, a row's after the row before's (see `record_bytes`): its numbers for each of those
-/// levels, then its codes for each. Each such level's two sections then say where row 0's codes
-/// and numbers are, and that there are `n` rows; the step from a row's to the next's is a record.
-/// The levels before them keep a section of codes and one of numbers each, as in sections. The
-/// copies keep a section a level.
+/// Where rows lie in records (`Layout::records`), the rows' levels lie in one run of records, a
+/// row's after the row before's (see `record_bytes`): its numbers for every level, then its codes
+/// for every level. Each level's two sections then say where row 0's codes and numbers are, and
+/// that there are `n` rows; the step from a row's to the next's is a record. The copies keep a
+/// section a level. In `Layout::FirstTwice` two more sections follow the sketches': the rows'
+/// first level again, its codes and its numbers, row after row as in a section a level
+/// (`first_at`).
 ///
 /// With `checks` other than none (and rows in records), `MAGIC_07` or `MAGIC_09`: after those
 /// sections, the read checks' (`check`): the sections read whole, per list (four u32 for CRCs,
 /// eight u64 for sums), per row and per copy (a u32 a level for CRCs, a u64 for sums), which
-/// `check::seal` fills once the rest is written.
+/// `check::seal` fills once the rest is written. A row's first level has one checksum for both of
+/// its places, which hold the same bytes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, laid: Layout, kind: CheckKind) -> (Vec<u64>, usize) {
     let (d, dp, lists, cd, nl) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize, levels.len());
     let row = |i: usize| levels[i] * bits[i] / 8; // code bytes a row
-    let checks = kind != CheckKind::None && laid != Layout::Sections;
+    let checks = kind != CheckKind::None && laid.records();
     // (per list four u32 for CRCs, eight u64 for sums: `check::Stored`; per row and level a u32 or a u64)
     let (list_bytes, unit_bytes) = if kind == CheckKind::Sums { (64, 8) } else { (16, 4) };
-    let sections = 12 + 4 * nl + if checks { crate::check::SECTIONS } else { 0 };
+    let sections = laid.sections(nl) + if checks { crate::check::SECTIONS } else { 0 };
     let mut words = vec![0u64; FIXED + 2 * sections];
     words[..8].copy_from_slice(&head);
     let four = bits.iter().any(|&b| b != 8);
@@ -732,21 +735,21 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
     for (bytes, len) in [(4 * d, d), (4 * dp * d, dp * d), (4 * dp, dp), (lists * cd, lists * cd), (16 * lists, lists), (8 * (lists + 1), lists + 1), (8 * n, n)] {
         put!(&mut words, bytes, len);
     }
-    let from = Layout::of(words[0]).records_from(nl);
-    (0..from).for_each(|i| {
-        put!(&mut words, n * row(i), n * row(i)); // codes
-        put!(&mut words, 16 * n, n); // the rows' four numbers
-    });
-    if from < nl {
-        let (region, rec) = (at, crate::record_bytes((from..nl).map(row)));
-        let mut code_at = region + 16 * (nl - from);
-        for i in from..nl {
+    if laid.records() {
+        let (region, rec) = (at, crate::record_bytes((0..nl).map(row)));
+        let mut code_at = region + 16 * nl;
+        for i in 0..nl {
             (words[FIXED + 2 * (7 + 2 * i)], words[FIXED + 2 * (7 + 2 * i) + 1]) = (code_at as u64, n as u64);
-            (words[FIXED + 2 * (8 + 2 * i)], words[FIXED + 2 * (8 + 2 * i) + 1]) = ((region + 16 * (i - from)) as u64, n as u64);
+            (words[FIXED + 2 * (8 + 2 * i)], words[FIXED + 2 * (8 + 2 * i) + 1]) = ((region + 16 * i) as u64, n as u64);
             code_at += row(i);
         }
         at = (region + n * rec).next_multiple_of(64);
-        next += 2 * (nl - from);
+        next += 2 * nl;
+    } else {
+        (0..nl).for_each(|i| {
+            put!(&mut words, n * row(i), n * row(i)); // codes
+            put!(&mut words, 16 * n, n); // the rows' four numbers
+        });
     }
     for (bytes, len) in [(8 * (lists + 1), lists + 1), (8 * n2, n2), (4 * n2, n2)] {
         put!(&mut words, bytes, len);
@@ -757,6 +760,10 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
     });
     put!(&mut words, 8 * (lists + 1), lists + 1);
     put!(&mut words, sketch_bytes, sketch_bytes);
+    if laid == Layout::FirstTwice {
+        put!(&mut words, n * row(0), n * row(0)); // the first level's codes again
+        put!(&mut words, 16 * n, n); // and its numbers
+    }
     if checks {
         put!(&mut words, 8 * crate::check::SMALL, crate::check::SMALL);
         put!(&mut words, list_bytes * lists, lists);
@@ -773,14 +780,26 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
 pub(crate) fn row_at(words: &[u64], li: usize, p: usize) -> (usize, usize) {
     let nl = words[6] as usize;
     let (codes, numbers) = (words[FIXED + 2 * (7 + 2 * li)] as usize, words[FIXED + 2 * (8 + 2 * li)] as usize);
-    let from = Layout::of(words[0]).records_from(nl);
-    if li >= from {
-        let rec = crate::record_bytes((from..nl).map(|i| ((words[8 + i] & 0xffff_ffff) * (words[8 + i] >> 32) / 8) as usize));
+    if Layout::of(words[0]).records() {
+        let rec = crate::record_bytes((0..nl).map(|i| ((words[8 + i] & 0xffff_ffff) * (words[8 + i] >> 32) / 8) as usize));
         (codes + p * rec, numbers + p * rec)
     } else {
         let w = (words[8 + li] & 0xffff_ffff) as usize * if words[0] == MAGIC_04 { 8 } else { (words[8 + li] >> 32) as usize } / 8;
         (codes + p * w, numbers + 16 * p)
     }
+}
+
+/// Where a segment laid out by `layout` keeps row p's codes and numbers of level `li` a second
+/// time, if it does: the first level's own sections in `Layout::FirstTwice`. Byte offsets in its
+/// bytes; what is written at `row_at` is written here too.
+#[inline(always)]
+pub(crate) fn first_at(words: &[u64], li: usize, p: usize) -> Option<(usize, usize)> {
+    let nl = words[6] as usize;
+    (li == 0 && Layout::of(words[0]) == Layout::FirstTwice).then(|| {
+        let at = Layout::FirstTwice.sections(nl) - 2;
+        let w = (words[8] & 0xffff_ffff) as usize; // (int8 codes: the first level's)
+        (words[FIXED + 2 * at] as usize + p * w, words[FIXED + 2 * (at + 1)] as usize + 16 * p)
+    })
 }
 
 /// Builds a segment over `vectors` (`ids.len()` rows of `d` floats, row-major); row i is named `ids[i]`.
@@ -804,7 +823,7 @@ pub fn build_to<B: AsMut<[u8]>>(vectors: &[f32], d: usize, ids: &[u64], o: &Buil
 /// byte, as `build_to` makes of the same floats in a slice. Rows that are not all finite are
 /// refused (as soon as one is read, before `make` is called).
 pub fn build_rows<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64], o: &BuildOptions, make: impl FnOnce(usize) -> io::Result<B>) -> io::Result<B> {
-    build_laid(input, ids, o, make, Layout::FirstApart)
+    build_laid(input, ids, o, make, Layout::FirstTwice)
 }
 
 /// `build`, its rows laid out as `laid` says where they lie in records: a segment of the format
@@ -1213,9 +1232,10 @@ impl<'m> Coder<'m> {
                             out[at..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
                         }
                     };
-                    let (codes_at, numbers_at) = row_at(&self.words, li, p);
-                    put(out, codes_at);
-                    out[numbers_at..][..16].copy_from_slice(bytes_of(&numbers));
+                    for (codes_at, numbers_at) in std::iter::once(row_at(&self.words, li, p)).chain(first_at(&self.words, li, p)) {
+                        put(out, codes_at);
+                        out[numbers_at..][..16].copy_from_slice(bytes_of(&numbers));
+                    }
                     if let Some(p2) = pl.copy {
                         put(out, self.start(copies_at + 3 + 2 * li) + p2 * row);
                         out[self.start(copies_at + 4 + 2 * li) + 16 * p2..][..16].copy_from_slice(bytes_of(&numbers));

@@ -3,7 +3,7 @@
 //! the new segment bounds every row exactly as the old one and the added rows did; the added rows
 //! gain what only a segment gives them (sketches, and one store to read).
 
-use crate::build::{bytes_of, layout, row_at, Layout};
+use crate::build::{bytes_of, first_at, layout, row_at, Layout};
 use crate::scan::Extra;
 use crate::{Segment, FIXED};
 
@@ -51,10 +51,11 @@ impl<'s> Segment<'s> {
         let bits: Vec<usize> = self.levels.iter().map(|l| l.bits).collect();
         let dp = widths.iter().sum::<usize>() as u64;
         let head = [0, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
-        // (rows in records where there are sketches, as the build lays them out, the first level
-        // apart: a segment of the format before, every level in records, is folded into this one;
-        // read checks of the segment's kind, so a fold keeps its format: PROVEN08 stays PROVEN08)
-        let laid = if sk > 0 { Layout::FirstApart } else { Layout::Sections };
+        // (rows in records where there are sketches, the first level again in sections of its own,
+        // as the build lays them out: a segment of the format before, without them, is folded into
+        // this one; read checks of the segment's kind, so a fold keeps its format: PROVEN08 stays
+        // PROVEN08)
+        let laid = if sk > 0 { Layout::FirstTwice } else { Layout::Sections };
         let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), laid, self.check_kind());
         Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len }
     }
@@ -124,9 +125,10 @@ impl Fold<'_> {
             for (li, l) in seg.levels.iter().enumerate() {
                 let w = l.bytes(); // (packed as the segment packs them, the added rows' too)
                 let (codes, meta) = if b == 0 { (l.row(r), *l.num(r)) } else { let e = self.added[b as usize - 1]; (&e.codes[li][r * w..][..w], e.meta[li][r]) };
-                let (codes_at, numbers_at) = row_at(&self.words, li, p);
-                out[codes_at..][..w].copy_from_slice(bytes_of(codes));
-                out[numbers_at..][..16].copy_from_slice(bytes_of(&meta));
+                for (codes_at, numbers_at) in std::iter::once(row_at(&self.words, li, p)).chain(first_at(&self.words, li, p)) {
+                    out[codes_at..][..w].copy_from_slice(bytes_of(codes));
+                    out[numbers_at..][..16].copy_from_slice(bytes_of(&meta));
+                }
             }
         }
         let mut units = [0f64; 4];

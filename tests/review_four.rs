@@ -1036,10 +1036,10 @@ fn nibbles_of_minus_eight_are_read_without_a_panic() {
     let n = seg.rows();
     let nl = words[6] as usize;
     let mut bad = words.clone();
-    // (the levels after the first in records, PROVEN08 or 09: a row's codes of a level every
-    // record; else a section a level)
+    // (rows in records, PROVEN08 or 09: a row's codes of a level every record; else a section a
+    // level. The first level's own sections of PROVEN08 hold int8 codes only.)
     let records = words[0] == u64::from_le_bytes(*b"PROVEN08") || words[0] == u64::from_le_bytes(*b"PROVEN09");
-    let rec: usize = (1..nl).map(|i| 16 + ((words[8 + i] & 0xffff_ffff) * (words[8 + i] >> 32) / 8) as usize).sum::<usize>().next_multiple_of(16);
+    let rec: usize = (0..nl).map(|i| 16 + ((words[8 + i] & 0xffff_ffff) * (words[8 + i] >> 32) / 8) as usize).sum();
     for i in 1..nl {
         let (at, len) = (words[24 + 2 * (7 + 2 * i)] as usize, words[24 + 2 * (7 + 2 * i) + 1] as usize);
         assert_eq!(len, if records { n } else { n * 16 }, "a 4-bit level of 32 coordinates keeps 16 bytes a row");
@@ -1128,7 +1128,8 @@ fn the_candidate_default_layout_is_exact() {
         let o = options(metric, &[128, 192, 192], &[8, 8, 4]);
         let built = 3500;
         let words = aligned(&build(&rows[..built * d], d, &(0..built as u64).collect::<Vec<_>>(), &o).unwrap());
-        // (rows with sketches: the levels after the first in records, with checksums)
+        // (rows with sketches: in records, the first level again in sections of its own, with
+        // checksums)
         assert_eq!(words[0], u64::from_le_bytes(*b"PROVEN09"));
         let seg = segment(&words);
         let qs = queries_of(&mut rng, &rows[..built * d], d, 0, 12);

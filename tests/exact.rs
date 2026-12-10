@@ -39,6 +39,11 @@ fn segment(words: &[u64]) -> Segment<'_> {
     Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap()
 }
 
+fn as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: the words' bytes.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }
+}
+
 fn aligned(bytes: &[u8]) -> Vec<u64> {
     let mut words = vec![0u64; bytes.len().div_ceil(8)];
     // SAFETY: the words hold at least bytes.len() bytes.
@@ -1026,12 +1031,11 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
         let levels = seg.shape().0;
         assert!(d == 64 || levels == 4, "{d} dimensions: {levels} levels, not the four asked for");
         if seg.records().is_some() {
-            // (rows with sketches keep their levels after the first in records: the ids, the copies'
-            // ids, the records; and their first level apart, its codes and its numbers)
-            let first = by_row.len() - 2;
-            assert!(seg.sketch_bytes() > 0 && seg.first_level_past_sketches().len() == 2 && first == 3 + 2 * (levels - 1));
+            // (rows with sketches keep their levels in records: the ids, the copies' ids, the
+            // records; their first level again in sections of its own, which only sweeps of whole
+            // lists read, is not named)
+            assert!(seg.sketch_bytes() > 0 && seg.first_level_past_sketches().is_empty() && by_row.len() == 3 + 2 * (levels - 1));
             assert!(into(0) && into(2), "rows in records, and none was asked for ahead, or its id");
-            assert!(into(first) && into(first + 1), "rows have sketches, and none was asked for ahead at the first level");
         } else {
             if levels >= 4 {
                 assert!(into(0) && into(6) && into(7), "with {levels} levels, no row was asked for ahead at the fourth, or for its id");
@@ -1044,10 +1048,11 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
     }
 }
 
-/// Rows kept in records (a row's levels after the first together, the first level in a section of
-/// its own) and in sections (a level's rows together) give the same answers, bit for bit, at every
+/// Rows kept in records (a row's levels together, and the first level again in sections of its
+/// own) and in sections (a level's rows together) give the same answers, bit for bit, at every
 /// setting: exact, some lists, a share below 1, a filter, rows added since the build, and once
-/// folded. A fold keeps the layout. The records' bytes are the sections' bytes, moved.
+/// folded. A fold keeps the layout. The records' bytes are the sections' bytes, moved; the first
+/// level's own sections are the sections' first level, byte for byte.
 #[test]
 fn records_and_sections_give_the_same_answers() {
     for (d, levels, four) in [(64, vec![], false), (256, vec![64; 4], false), (256, vec![64, 64, 128], true)] {
@@ -1064,13 +1069,18 @@ fn records_and_sections_give_the_same_answers() {
         assert!(a.sketch_bytes() > 0, "the default sketches at {d} dimensions");
         assert!(a.records().is_some() && b.records().is_none(), "records as asked");
         let rec = a.records().unwrap().len() / built;
-        // (the first level apart: its codes and its numbers, row after row, outside the records)
-        let first = a.first_level_past_sketches();
-        let w = first[0].len() / built;
-        assert!(first.len() == 2 && w % 16 == 0 && first[0].len() == built * w && first[1].len() == 16 * built, "the first level in a section of its own");
-        let (r0, r1) = (a.records().unwrap().as_ptr() as usize, a.records().unwrap().as_ptr() as usize + rec * built);
-        assert!(first.iter().all(|s| s.as_ptr() as usize + s.len() <= r0 || s.as_ptr() as usize >= r1), "the first level outside the records");
-        assert!(rec * built == a.records().unwrap().len() && rec % 16 == 0 && rec >= 16 * (a.shape().0 - 1) + (a.shape().1 - w) / 2, "a record a row ({rec} bytes)");
+        assert!(rec * built == a.records().unwrap().len() && rec % 16 == 0 && rec >= 16 * a.shape().0 + a.shape().1 / 2, "a record a row ({rec} bytes)");
+        // (the first level again, its codes and its numbers, outside the records: the sections'
+        // first level, byte for byte)
+        let (bytes_a, bytes_b) = (as_bytes(&segs[0]), as_bytes(&segs[1]));
+        let (sa, sb) = (Segment::row_sections(bytes_a), Segment::row_sections(bytes_b));
+        let named = |s: &[(String, usize, usize)], name: &str| s.iter().find(|x| x.0 == name).map(|x| x.1..x.1 + x.2).unwrap();
+        let records = named(&sa, "records");
+        assert!(records.start == a.records().unwrap().as_ptr() as usize - bytes_a.as_ptr() as usize && records.len() == rec * built);
+        for name in ["codes0", "numbers0"] {
+            let (x, y) = (named(&sa, name), named(&sb, name));
+            assert!(bytes_a[x.clone()] == bytes_b[y] && (x.end <= records.start || x.start >= records.end), "{name}: not the sections' first level, outside the records");
+        }
         let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| a.encode(v).unwrap()).collect();
         let extra = proven::Extra::new(&a, n - built, |i| added(&encoded[i], ids[built + i]));
         let also = [(&extra, None)];
@@ -1105,7 +1115,7 @@ fn records_and_sections_give_the_same_answers() {
         for bytes in [&fa, &fb] {
             let folded = aligned(bytes);
             let f = segment(&folded);
-            assert!(f.records().is_some() && f.first_level_past_sketches().len() == 2 && f.rows() == n, "a fold keeps the first level apart, the rest in records");
+            assert!(f.records().is_some() && Segment::row_sections(bytes).iter().any(|s| s.0 == "codes0") && f.rows() == n, "a fold keeps records, and the first level again in sections of its own");
             assert_eq!(f.check_kind(), if bytes == &fa { a.check_kind() } else { proven::CheckKind::None });
         }
         let (folded_a, folded_b) = (aligned(&fa), aligned(&fb));
