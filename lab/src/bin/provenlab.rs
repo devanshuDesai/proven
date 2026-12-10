@@ -3,13 +3,22 @@
 //!
 //! With the `pages` feature, `--pages FILE` writes the segment's 8 KiB pages each query of the
 //! first pass read, a line a query: probes, query number, pages. `--page-bytes 4096` counts the
-//! pages of a map of the segment's file instead.
+//! pages of a map of the segment's file instead. Each probe count's line is then followed by one
+//! of the pages a query read in the first pass: all of them, and those of row data (the rows'
+//! codes and numbers at every level, in sections or in records), their mean and p95.
+//!
+//! `--unchecked` reads a segment with read checks as the same layout without them (the same
+//! bytes, nothing checked), for what the checks cost.
+//!
+//! `--hits FILE` writes what each query of the first pass returned, a line a query: probes, query
+//! number, then each hit's id, lower and upper bounds (as f64 bits), for comparing two segments'
+//! answers bit for bit.
 //!
 //! With `--dims N` the rows and queries are cut to their first N coordinates and scaled to unit
 //! length (a prefix of the embedding, as an index that codes fewer coordinates sees it), and
 //! `--gt FILE` gives their true neighbours (i32, gt_k per query, as gt.i32).
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--half-basis 0|1] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--order 1] [--save FILE | --load FILE]
+//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--half-basis 0|1] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--order 1] [--records 1] [--save FILE | --load FILE] [--unchecked] [--hits FILE]
 
 use memmap2::Mmap;
 use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
@@ -81,11 +90,21 @@ fn main() {
     o.bits = opt("--bits", "").split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     let ids: Vec<u64> = (0..n as u64).collect();
     let t = Instant::now();
-    let bytes = match args.iter().position(|a| a == "--load") {
+    let mut bytes = match args.iter().position(|a| a == "--load") {
         Some(i) => fs::read(&args[i + 1]).unwrap(), // a segment `--save` wrote, of these rows and options
         None => build(base, d, &ids, &o).unwrap(),
     };
     let build_s = t.elapsed().as_secs_f64();
+    if args.iter().any(|a| a == "--unchecked") {
+        // The same bytes read without their read checks: under the magic of the same layout
+        // without them (and saved so by `--save`).
+        let unchecked: &[u8; 8] = match &bytes[..8] {
+            b"PROVEN09" => b"PROVEN08",
+            b"PROVEN07" => b"PROVEN06",
+            _ => panic!("--unchecked: the segment keeps no read checks"),
+        };
+        bytes[..8].copy_from_slice(unchecked);
+    }
     // The allocator's large blocks are 16-aligned; a second copy of a segment this size would not fit beside it.
     assert!(bytes.as_ptr() as usize % 8 == 0, "the segment's bytes are not 8-aligned");
     let seg = Segment::from_bytes(&bytes).unwrap();
@@ -124,6 +143,7 @@ fn main() {
     // (--rows FILE: per query and level, the rows whose codes the search read: probes, query, level, rows)
     #[cfg(feature = "pages")]
     let mut row_file = args.iter().position(|a| a == "--rows").map(|i| std::io::BufWriter::new(File::create(&args[i + 1]).unwrap()));
+    let mut hit_file = args.iter().position(|a| a == "--hits").map(|i| std::io::BufWriter::new(File::create(&args[i + 1]).unwrap()));
     let passes: usize = opt("--passes", "1").parse().unwrap();
     for probes in opt("--probes", "0").split(',').map(|s| s.parse::<usize>().unwrap()) {
         let (mut ms, mut found, mut same, mut fetched, mut work) = (vec![f64::INFINITY; nq], 0, 0, 0, (0u64, 0u64));
@@ -133,6 +153,9 @@ fn main() {
         // (--perq FILE: a line a query: probes, query, best ms, fewest cycles, then what its search
         // did: rows swept, passed their sketch, outlasted the first level, finished, hits)
         let mut perq = vec![[0u64; 5]; nq];
+        // (pages a query of the first pass read: all, and of row data)
+        #[cfg(feature = "pages")]
+        let mut page_counts: Vec<(usize, usize)> = Vec::with_capacity(nq);
         for pass in 0..=passes {
             scratch = Scratch::default();
             // the first pass warms the caches and is not counted; of the others each query keeps
@@ -146,35 +169,52 @@ fn main() {
                 let hits = seg.search_with(q, k, probes, Tolerance::default(), None, Tail { share: tail, hedge, half_basis }, &mut scratch);
                 let took = t.elapsed().as_secs_f64() * 1e3;
                 let after = counters();
+                if let (0, Some(f)) = (pass, hit_file.as_mut()) {
+                    use std::io::Write;
+                    writeln!(f, "{probes} {qi} {}", hits.iter().map(|h| format!("{}:{:016x}:{:016x}", h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>().join(" ")).unwrap();
+                }
                 #[cfg(feature = "pages")]
                 {
                     // the segment's pages (8 KiB, or --page-bytes) this search read (with --pages, written out a line a query)
                     let (base_at, len) = (bytes.as_ptr() as usize, bytes.len());
                     let pb: usize = opt("--page-bytes", "8192").parse().unwrap();
                     let touched = proven::touched();
-                    if let (0, Some(f), Some(rec)) = (pass, row_file.as_mut(), seg.records()) {
-                        // In records: a line a query, "probes query R record_bytes" then the offset in the
-                        // records of each range the search read there (a row's place is offset / record_bytes,
-                        // the level the offset within the record).
+                    let level_bytes = seg.level_bytes();
+                    // (the levels in sections of their own; then, where rows lie in records, the records)
+                    let sections = level_bytes.len() - seg.records().is_some() as usize;
+                    if let (0, Some(f)) = (pass, row_file.as_mut()) {
+                        // A line a query and level in a section of its own, "probes query level" then
+                        // the rows the search read there.
                         use std::io::Write;
-                        let at = rec.as_ptr() as usize;
-                        let mut offs: Vec<usize> = touched.iter().filter(|&&(a, _)| a >= at && a < at + rec.len()).map(|&(a, _)| a - at).collect();
-                        offs.sort_unstable();
-                        offs.dedup();
-                        writeln!(f, "{probes} {qi} R {} {} {}", rec.len() / n, at - bytes.as_ptr() as usize, offs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
-                    } else if let (0, Some(f)) = (pass, row_file.as_mut()) {
-                        use std::io::Write;
-                        for (l, (codes, _)) in seg.level_bytes().iter().enumerate() {
+                        for (l, (codes, _)) in level_bytes[..sections].iter().enumerate() {
                             let (at, w) = (codes.as_ptr() as usize, codes.len() / n);
                             let mut rows: Vec<usize> = touched.iter().filter(|&&(a, _)| a >= at && a < at + codes.len()).map(|&(a, _)| (a - at) / w).collect();
                             rows.sort_unstable();
                             rows.dedup();
                             writeln!(f, "{probes} {qi} {l} {}", rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
                         }
+                        if let Some(rec) = seg.records() {
+                            // In records: a line a query, "probes query R record_bytes records_offset"
+                            // then the offset in the records of each range the search read there (a
+                            // row's place is offset / record_bytes, the level the offset within the
+                            // record, counted from the first level in records: the levels in
+                            // sections come before it).
+                            let at = rec.as_ptr() as usize;
+                            let mut offs: Vec<usize> = touched.iter().filter(|&&(a, _)| a >= at && a < at + rec.len()).map(|&(a, _)| a - at).collect();
+                            offs.sort_unstable();
+                            offs.dedup();
+                            writeln!(f, "{probes} {qi} R {} {} {}", rec.len() / n, at - bytes.as_ptr() as usize, offs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+                        }
                     }
                     let mut pages: Vec<usize> = touched.into_iter().filter(|&(a, _)| a >= base_at && a < base_at + len).flat_map(|(a, l)| (a - base_at) / pb..=(a - base_at + l.max(1) - 1) / pb).collect();
                     pages.sort_unstable();
                     pages.dedup();
+                    if pass == 0 {
+                        // (row data: the pages of the levels' codes and numbers, and of the records)
+                        let ranges: Vec<(usize, usize)> = level_bytes.iter().flat_map(|&(c, m)| [c, m]).filter(|s| !s.is_empty()).map(|s| (s.as_ptr() as usize - base_at, s.as_ptr() as usize - base_at + s.len())).collect();
+                        let of_rows = pages.iter().filter(|&&p| ranges.iter().any(|&(a, b)| p * pb < b && a < (p + 1) * pb)).count();
+                        page_counts.push((pages.len(), of_rows));
+                    }
                     if let (0, Some(f)) = (pass, page_file.as_mut()) {
                         use std::io::Write;
                         writeln!(f, "{probes} {qi} {}", pages.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
@@ -236,5 +276,14 @@ fn main() {
             scratch.outlasted as f64 / nq as f64,
             scratch.finished as f64 / nq as f64
         );
+        #[cfg(feature = "pages")]
+        {
+            let pb: usize = opt("--page-bytes", "8192").parse().unwrap();
+            let (mut all, mut rows): (Vec<usize>, Vec<usize>) = page_counts.iter().copied().unzip();
+            all.sort_unstable();
+            rows.sort_unstable();
+            let mean = |v: &[usize]| v.iter().sum::<usize>() as f64 / v.len() as f64;
+            println!("pages probes={probes} page_bytes={pb} all_mean={:.1} all_p95={} rows_mean={:.1} rows_p95={}", mean(&all), all[nq * 95 / 100], mean(&rows), rows[nq * 95 / 100]);
+        }
     }
 }

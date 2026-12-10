@@ -5,7 +5,7 @@
 //! scored against gt.i32 once per probe count, outside the timed passes (the returned rows rescored
 //! with exact distances). --save FILE writes the built segment, --load FILE reads one instead of
 //! building (no base.f32 is read unless queries or recall need it). --old views a segment with
-//! read checks (PROVEN07) as the format before (PROVEN06): the same bytes, no checks. A build
+//! read checks (PROVEN09, PROVEN07) as without them (PROVEN08, PROVEN06): the same bytes. A build
 //! keeps read checks by CRC-32C; --sums gives the rows, sketches and centres sums instead,
 //! --no-checks none. Each probe count's line says the bytes a search checked; built with the
 //! `pages` feature, also the bytes and 4 KiB pages of the segment each search read.
@@ -57,8 +57,13 @@ fn main() {
         f.read_exact(unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) }).unwrap();
         words
     };
-    if flag("--old") && words[0] == u64::from_le_bytes(*b"PROVEN07") {
-        words[0] = u64::from_le_bytes(*b"PROVEN06");
+    if flag("--old") {
+        // (the same layout without read checks: PROVEN09's is PROVEN08, PROVEN07's PROVEN06)
+        if words[0] == u64::from_le_bytes(*b"PROVEN09") {
+            words[0] = u64::from_le_bytes(*b"PROVEN08");
+        } else if words[0] == u64::from_le_bytes(*b"PROVEN07") {
+            words[0] = u64::from_le_bytes(*b"PROVEN06");
+        }
     }
     let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
     let n = seg.rows();
