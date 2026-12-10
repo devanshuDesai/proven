@@ -1525,6 +1525,14 @@ mod tests {
         damage_is_reported(true, Layout::FirstApart);
     }
 
+    /// In a segment of the format before (PROVEN07: the first level in records too), as in the
+    /// new one: every unit's damage reported, of either kind.
+    #[test]
+    fn a_damaged_byte_in_the_format_before_is_reported() {
+        damage_is_reported(false, Layout::Records);
+        damage_is_reported(true, Layout::Records);
+    }
+
     /// The magic of the same bytes read without read checks: PROVEN07's is PROVEN06, PROVEN09's
     /// PROVEN08.
     fn unchecked_magic(magic: u64) -> u64 {
@@ -2048,6 +2056,147 @@ mod tests {
             let hits = folded.search(&rows[7 * d..][..d], 3, 0, Tolerance::default(), None, &mut sc);
             assert!(sc.damage().is_none() && hits[0].id == 57, "{kind:?}: the fold searches");
         }
+    }
+
+    /// A segment of the format before (PROVEN06, PROVEN07: every level of a row in its record),
+    /// as caches written before hold it, is read as it is: it answers as the same rows built now
+    /// (PROVEN08, PROVEN09: the first level apart), bit for bit, exact or not, under a filter, with
+    /// rows added; its stored checks are the new one's (a unit is the same bytes wherever it lies),
+    /// its damage reported (`a_damaged_byte_in_the_format_before_is_reported`); resealed, it is
+    /// the same bytes. Folded, or made again from its model, it is written in the new format, the
+    /// same bytes as the new one's, its check kind kept.
+    #[test]
+    fn a_segment_of_the_format_before_is_read_and_folded_into_the_new() {
+        let (n, built, d) = (5000, 4200, 160);
+        let rows = data(n, d, 31);
+        let ids: Vec<u64> = (0..n as u64).map(|i| 9 + 2 * i).collect();
+        for (kind, copies) in [CheckKind::None, CheckKind::Crc, CheckKind::Sums].into_iter().flat_map(|k| [(k, 0.0), (k, 0.1)]) {
+            let mut o = BuildOptions::default();
+            (o.metric, o.copies, o.lists, o.sketch, o.checks, o.check_sums) = (Metric::Cosine, copies, 50, Some(32), kind != CheckKind::None, kind == CheckKind::Sums);
+            let (old, new) = (words(&build::build_as(&rows[..built * d], d, &ids[..built], &o, Layout::Records).unwrap()), words(&build(&rows[..built * d], d, &ids[..built], &o).unwrap()));
+            let magic: [&[u8]; 2] = if kind == CheckKind::None { [b"PROVEN06", b"PROVEN08"] } else { [b"PROVEN07", b"PROVEN09"] };
+            assert!(view(&old)[..8] == *magic[0] && view(&new)[..8] == *magic[1], "{kind:?}");
+            let (a, b) = (Segment::from_bytes(view(&old)).unwrap(), Segment::from_bytes(view(&new)).unwrap());
+            assert!(a.check_kind() == kind && b.check_kind() == kind);
+            // (before: every level in the records, nothing apart; now: the first level apart)
+            assert!(!a.levels[0].dense_rows() && a.first_level_past_sketches().is_empty() && a.records().unwrap().len() == built * a.levels[0].stride);
+            assert!(b.levels[0].dense_rows() && b.first_level_past_sketches().len() == 2 && b.records().unwrap().len() == built * b.levels[1].stride);
+            assert!([&a, &b].iter().all(|s| s.read_by_row().len() == 3 + 2 * (s.levels.len() - 1) && s.read_by_row()[2].as_ptr() == s.records().unwrap().as_ptr()), "the ids, the copies' ids, the records, the copies' levels past the first");
+            assert!(a.copies.ids.is_empty() == (copies == 0.0) && a.copies.levels.iter().all(|l| l.dense_rows()), "the copies keep a section a level");
+            if let (Some(x), Some(y)) = (&a.checks, &b.checks) {
+                let same = match (x.stored, y.stored) {
+                    (Stored::Crc { lists, rows, copies }, Stored::Crc { lists: l, rows: r, copies: c }) => lists == l && rows == r && copies == c,
+                    (Stored::Sums { lists, rows, copies }, Stored::Sums { lists: l, rows: r, copies: c }) => lists == l && rows == r && copies == c,
+                    _ => false,
+                };
+                assert!(same && (0..SMALL).all(|i| i == HEAD || x.small[i] == y.small[i]), "{kind:?}: the stored checks differ");
+            }
+            // the same answers, bit for bit
+            let encoded: Vec<crate::Encoded> = rows[built * d..].chunks_exact(d).map(|v| b.encode(v).unwrap()).collect();
+            let added = |i: usize| {
+                let e = &encoded[i];
+                crate::Added { id: ids[built + i], list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
+            };
+            let filter: Vec<u64> = (0..built.div_ceil(64)).map(|i| 0x3333_3333_3333_3333u64.rotate_left(i as u32)).collect();
+            let key = |hits: Vec<crate::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+            let answers = |s: &Segment| {
+                let extra = crate::Extra::new(s, n - built, added);
+                let mut sc = Scratch::default();
+                let mut out = Vec::new();
+                for q in rows.chunks_exact(d).step_by(211) {
+                    for (probes, tail) in [(0, 1.0), (3, 1.0), (12, 1.0), (3, 0.5), (12, 0.35)] {
+                        for f in [None, Some(&filter[..])] {
+                            out.push(key(s.search_also(q, 10, probes, Tolerance::default(), f, tail, &[(&extra, None)], &mut sc)));
+                            assert!(sc.damage().is_none());
+                        }
+                    }
+                }
+                out
+            };
+            let want = answers(&b);
+            assert!(want.iter().all(|h| !h.is_empty()));
+            assert!(answers(&a) == want, "{kind:?}, copies {copies}: the format before answers otherwise");
+            // resealed: the same bytes
+            let mut again = old.clone();
+            if kind != CheckKind::None {
+                crate::reseal(view_mut(&mut again)).unwrap();
+            }
+            assert!(again == old, "{kind:?}: resealed, other bytes");
+            // folded, or made again from its model: the new format, the new one's bytes
+            let folded = |s: &Segment| {
+                let fold = s.fold(None, &[]);
+                let mut out = vec![0u64; fold.len().div_ceil(8)];
+                fold.write(&mut view_mut(&mut out)[..fold.len()]).unwrap();
+                view(&out)[..fold.len()].to_vec()
+            };
+            let fa = folded(&a);
+            assert!(fa[..8] == *magic[1] && fa == folded(&b), "{kind:?}: folded, not the new format's bytes");
+            struct Words(Vec<u64>, usize);
+            impl AsMut<[u8]> for Words {
+                fn as_mut(&mut self) -> &mut [u8] {
+                    &mut view_mut(&mut self.0)[..self.1]
+                }
+            }
+            if copies == 0.0 {
+                // (a segment with copies has no model)
+                let m = model_of(&a);
+                let model = crate::Model::from_bytes(&view(&m)[..a.model_len()]).unwrap();
+                assert!(model.check_kind() == kind);
+                let input = Placed(&rows, d, a.ids.iter().map(|&id| ((id - 9) / 2) as usize).collect());
+                let remade = model.reencode_to(a.ids, &input, |len| Ok(Words(vec![0u64; len.div_ceil(8)], len))).unwrap();
+                assert!(view(&remade.0)[..remade.1] == view(&new)[..remade.1] && remade.1 <= view(&new).len(), "{kind:?}: made again from its model, not the new format's bytes");
+            }
+            // (with the rows added since: the same bytes as the new one's fold of them)
+            let folded = |s: &Segment| {
+                let extra = crate::Extra::new(s, n - built, added);
+                let fold = s.fold(None, &[(&extra, None)]);
+                let mut out = vec![0u64; fold.len().div_ceil(8)];
+                fold.write(&mut view_mut(&mut out)[..fold.len()]).unwrap();
+                (out, fold.len())
+            };
+            let (out, len) = folded(&a);
+            assert!(view(&out)[..len] == view(&folded(&b).0)[..len], "{kind:?}: folded with rows added, not the new format's bytes");
+            let f = Segment::from_bytes(&view(&out)[..len]).unwrap();
+            assert!(view(&out)[..8] == *magic[1] && f.check_kind() == kind && f.rows() == n && f.levels[0].dense_rows() && !f.levels[1].dense_rows());
+            let mut sc = Scratch::default();
+            for (i, q) in rows.chunks_exact(d).enumerate().step_by(397) {
+                let hits = f.search(q, 3, 0, Tolerance::default(), None, &mut sc);
+                assert!(sc.damage().is_none() && hits.iter().any(|h| h.id == ids[i]), "{kind:?}: the fold misses row {i}");
+            }
+        }
+    }
+
+    /// One level (16 coordinates) with sketches: the first level apart and nothing in records, the
+    /// magic PROVEN09 all the same. It searches, folds as PROVEN09, and damage to a row's first
+    /// level is reported.
+    #[test]
+    fn one_level_with_sketches_lies_in_no_records() {
+        let (n, d) = (3000, 16);
+        let rows = data(n, d, 5);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        (o.lists, o.sketch) = (20, Some(16));
+        let built = words(&build(&rows, d, &ids, &o).unwrap());
+        let seg = Segment::from_bytes(view(&built)).unwrap();
+        assert!(view(&built)[..8] == *b"PROVEN09" && seg.levels.len() == 1 && seg.levels[0].dense_rows() && seg.sketch.is_some() && seg.records().is_none() && seg.first_level_past_sketches().len() == 2);
+        let q = &rows[77 * d..][..d];
+        let mut sc = Scratch::default();
+        for (probes, tail) in [(0, 1.0), (5, 0.5)] {
+            let hits = seg.search_with(q, 3, probes, Tolerance::default(), None, Tail::from(tail), &mut sc);
+            assert!(sc.damage().is_none() && hits.iter().any(|h| h.id == 77), "{probes} lists");
+        }
+        let fold = seg.fold(None, &[]);
+        let mut out = vec![0u64; fold.len().div_ceil(8)];
+        fold.write(&mut view_mut(&mut out)[..fold.len()]).unwrap();
+        let f = Segment::from_bytes(&view(&out)[..fold.len()]).unwrap();
+        assert!(view(&out)[..8] == *b"PROVEN09" && f.records().is_none());
+        assert!(f.search(q, 3, 0, Tolerance::default(), None, &mut sc).iter().any(|h| h.id == 77) && sc.damage().is_none());
+        let p = seg.ids.iter().position(|&id| id == 77).unwrap();
+        let mut damaged = built.clone();
+        view_mut(&mut damaged)[at(view(&built), seg.levels[0].row(p).as_ptr()) + 3] ^= 4;
+        let bad = rebase(&seg, view(&built), view(&damaged));
+        let hits = bad.search(q, 3, 0, Tolerance::default(), None, &mut sc);
+        assert!(hits.is_empty() && sc.damage() == Some(Damage::Row { row: p, level: 0, copy: false }), "{:?}", sc.damage());
     }
 
     /// A buffer for a segment with read checks that is not aligned to 8: an error, never a panic.
