@@ -441,6 +441,11 @@ pub struct Scratch {
     seq: Vec<(f32, f32, u32, u32)>,  // ... and those rows in the order they go on
     asked: Vec<bool>,                // ... (under a filter) the lists asked for, as the search reads on past them
     rest: Vec<(f32, usize)>,         // ... and the lists past them
+    /// The lists a search reads, as (how near, list) (`scan_checked`). Kept here, not made anew:
+    /// it grows to every list (250 KB at 15,627 lists), and a buffer that size made and freed by
+    /// each search was given back to the system and faulted in again, page by page, in each search
+    /// (35 page faults a search on Cohere 1M under a filter of 1 in 100, 6% of its time).
+    order: Vec<(f32, usize)>,
     /// If set, a search hands it each row of the segment (or a copy) it is about to read past the
     /// row's first level, a level at a time (the row's codes, then its numbers), all of a list's
     /// rows in doubt before it reads the first of them; never rows added since (`Extra`), which
@@ -2255,6 +2260,20 @@ impl Segment<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn scan_checked(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
+        let mut order = std::mem::take(&mut scratch.order);
+        order.clear();
+        let hits = self.scan_checked_in(&mut order, query, k, probes, tol, include, tail, radius, also, scratch, checks);
+        // (a search made within this one, `scan` of every list, may have left its own there)
+        if order.capacity() >= scratch.order.capacity() {
+            order.clear();
+            scratch.order = order;
+        }
+        hits
+    }
+
+    /// `scan_checked`, with the buffer for the lists it reads.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_checked_in(&self, order: &mut Vec<(f32, usize)>, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
         scratch.used_some = false; // (until it is known which lists it reads: `lists_used`)
         scratch.every_kept = false;
         let asked = tail;
@@ -2451,7 +2470,7 @@ impl Segment<'_> {
         // (a search of every list under a sparse filter: see below)
         let every = sparse && probes == lists;
         let nearer = |a: &(f32, usize), b: &(f32, usize)| a.partial_cmp(b).unwrap();
-        let mut order: Vec<(f32, usize)> = Vec::with_capacity(if every { 0 } else { 2 * probes + 8 });
+        order.reserve(if every { 0 } else { 2 * probes + 8 });
         (included.clear(), picked.clear(), held.clear(), holders.clear());
         if every {
             // Under a sparse filter, a search of every list need read only the lists that hold a row
@@ -2525,7 +2544,7 @@ impl Segment<'_> {
                     if checks.sums() && !checks.small(check::CENT_CODES) {
                         return Vec::new();
                     }
-                    rank_some(&self.cent, &route, t as f32, &mut order);
+                    rank_some(&self.cent, &route, t as f32, order);
                 }
                 if order.iter().any(|o| o.0.is_nan()) {
                     order.iter_mut().for_each(|o| o.0 = 0.0); // a score that is not a number: no ranking (as below)
@@ -2583,9 +2602,9 @@ impl Segment<'_> {
             // cut is made below among the few that pass; if too few pass (a sample can be unlucky),
             // the cut is made the plain way.
             let sampled = lists >= 4096 && probes * 4 <= lists;
-            pass(if probes == lists { f32::NEG_INFINITY } else if sampled { select(8, probes * 3 / 16 + 8) } else { select(1, probes - 1) }, &mut order);
+            pass(if probes == lists { f32::NEG_INFINITY } else if sampled { select(8, probes * 3 / 16 + 8) } else { select(1, probes - 1) }, order);
             if sampled && order.len() < probes {
-                pass(select(1, probes - 1), &mut order);
+                pass(select(1, probes - 1), order);
             }
             if order.len() < probes {
                 // a score that is not a number: no ranking, and every list is still read
@@ -2603,7 +2622,7 @@ impl Segment<'_> {
             *keys.select_nth_unstable(rank).1
         };
         if order.len() > probes {
-            let edge = nth(&order, probes - 1);
+            let edge = nth(order, probes - 1);
             let mut spare = order.iter().filter(|o| key(o.0) <= edge).count() - probes; // ties at the edge
             order.retain(|o| key(o.0) < edge || (key(o.0) == edge && (spare == 0 || { spare -= 1; false })));
         }
@@ -2710,8 +2729,17 @@ impl Segment<'_> {
                         }
                     }
                 }
+                // (every list is written where the next one read goes, and the place moves on only
+                // if it is read: as `pass` does)
                 order.clear();
-                order.extend(reach.iter().enumerate().filter(|&(_, &x)| x >= edge && x > f32::NEG_INFINITY).map(|(list, &x)| (-x, list)));
+                order.reserve(lists + 1);
+                let mut read = 0;
+                for (list, &x) in reach.iter().enumerate() {
+                    // SAFETY: read <= list < lists, within the capacity reserved; set_len covers only what was written.
+                    unsafe { order.as_mut_ptr().add(read).write((-x, list)) };
+                    read += (x >= edge && x > f32::NEG_INFINITY) as usize;
+                }
+                unsafe { order.set_len(read) };
                 probes = order.len();
             }
         }
@@ -2736,7 +2764,7 @@ impl Segment<'_> {
         let seeds = if radius.is_some() { 0 } else { (to_read / SEED_SHARE).max(8).min(to_read) };
         let mut seeded = 0; // (the lists that go first: more than `seeds` where some tie at the edge)
         if seeds > 0 {
-            let edge = if seeds < to_read { nth(&order, seeds - 1) } else { i32::MAX };
+            let edge = if seeds < to_read { nth(order, seeds - 1) } else { i32::MAX };
             let mut first: Vec<(f32, usize)> = Vec::with_capacity(seeds + 8);
             order.retain(|o| key(o.0) > edge || { first.push(*o); false });
             first.sort_unstable_by(nearer);
