@@ -175,6 +175,21 @@ const CLOSING_TRIES: usize = 16;
 /// ... and how many buckets of their upper bounds the rows go on in, once the first `KEPT_FIRST`
 /// (or 2 k) have set the bar: buckets, not a sort, as most of them outlast the first level.
 const KEPT_BUCKETS: usize = 64;
+/// A search of some lists under a sparse filter (`reads_every_kept`), in centres ranked (the
+/// centres keep at most 128 coordinates, `KM_DIMS`, so this does not grow with the dimensions):
+/// what it costs to read a kept row (its first level, and its share of the later levels), to find
+/// and count the kept rows of a list it chooses, and to pass over a word of the filter's bits.
+/// Measured on Cohere 1M (15,627 lists, x86 with VNNI) from the time of each path under filters
+/// that keep one row in 10 to one in 10,000, at 1,024 to 4,096 lists: about 14 ns a centre, 50 a
+/// row (26 at one row in 10, where the rows lie closer together; 64 at one in 1,000), 30 a list,
+/// 1.5 a word. There, every kept row was read in 0.24 to 0.42 of the time at one row in 1,000 and
+/// 10,000 (recall 1.0, from 0.37 to 0.97); at one in 100, in 1.06 to 1.59 of the time (recall 1.0,
+/// from 0.93 to 0.995), and at one in 10, 2.2 to 4.8 times. So at one in 100 and 4,096 lists, the
+/// closest, the lists are still read: every kept row is read where a filter keeps fewer than about
+/// one row in 120 at 4,096 lists, one in 170 at 2,048 and one in 210 at 1,024.
+const KEPT_ROW: f64 = 3.6;
+const KEPT_LIST: f64 = 2.0;
+const KEPT_WORD: f64 = 0.1;
 /// A search of some lists under a filter that reads on past them (see `scan_checked`): how many
 /// lists it ranks first.
 const READ_ON_FIRST: usize = 64;
@@ -439,6 +454,8 @@ pub struct Scratch {
     /// The lists the last search's answer depends on, if it read some of them (`lists_used`).
     used: Vec<u32>,
     used_some: bool,
+    /// Whether the last search, of some lists under a sparse filter, read every kept row (`read_every_kept`).
+    every_kept: bool,
     /// Bytes the searches made with these buffers checked against their stored checksums (in a
     /// segment with read checks), summed as `swept` is.
     pub checked: u64,
@@ -464,6 +481,15 @@ impl Scratch {
     /// `Model::bmax`, the least `Segment::bmax` of its segments) in place of the whole index.
     pub fn lists_used(&self) -> Option<&[u32]> {
         self.used_some.then_some(&self.used[..])
+    }
+
+    /// Whether the last search made with these buffers, of some lists under a sparse filter, read
+    /// every row the filter keeps instead of the kept rows of the lists it would have read: where
+    /// that is less work (`Segment::search_with`). It returned what a search of that many lists
+    /// returns (with tail 1, what a search of every list does), from every kept row; asked for more
+    /// lists, it reads the same rows.
+    pub fn read_every_kept(&self) -> bool {
+        self.every_kept
     }
 
     /// Bytes the last search made with these buffers read that do not match their stored checksum
@@ -1890,6 +1916,12 @@ fn prefetch_rows(l: &Level, rows: Range<usize>) {
     }
 }
 
+/// The bits set among the first `rows` of `bits`.
+fn ones_below(bits: &[u64], rows: usize) -> usize {
+    let words = rows / 64;
+    bits[..words].iter().map(|w| w.count_ones() as usize).sum::<usize>() + if rows % 64 == 0 { 0 } else { (bits[words] & (u64::MAX >> (64 - rows % 64))).count_ones() as usize }
+}
+
 /// The rows lo..hi whose bits are set, in order, onto `out`.
 #[inline]
 fn push_set(bits: &[u64], lo: usize, hi: usize, out: &mut Vec<usize>) {
@@ -2113,7 +2145,10 @@ impl Segment<'_> {
     /// lower bound reaches its k-th exact distance needs such a row to know it can stop.
     ///
     /// `include`, if given, has a bit per row in the segment's row order (the order of `ids()`):
-    /// only rows whose bit is set are considered, so the result is the top k of those rows.
+    /// only rows whose bit is set are considered, so the result is the top k of those rows. Where
+    /// it keeps few rows (fewer than one in eight), a search of some lists may read every row it
+    /// keeps instead, where that is less work than ranking the lists (`Scratch::read_every_kept`):
+    /// it then answers as a search of that many lists would, from every kept row.
     pub fn search(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, scratch: &mut Scratch) -> Vec<Hit> {
         self.search_with(query, k, probes, tol, include, 1.0, scratch)
     }
@@ -2197,6 +2232,7 @@ impl Segment<'_> {
     #[allow(clippy::too_many_arguments)]
     fn scan_checked(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
         scratch.used_some = false; // (until it is known which lists it reads: `lists_used`)
+        scratch.every_kept = false;
         let asked = tail;
         let Tail { share: tail, hedge, half_basis } = tail;
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
@@ -2347,6 +2383,24 @@ impl Segment<'_> {
         if let Some(bits) = include.filter(|_| kept_path() && sparse && radius.is_none() && (probes == 0 || probes >= self.lists())) {
             if self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize) {
                 return self.scan_kept(k, bits, None, false, also, &bounder, None, scratch, checks);
+            }
+        }
+
+        // A search of some lists under a sparse filter reads the kept rows of the lists it reads,
+        // and finds those lists by ranking every centre. Where the filter keeps few rows, reading
+        // every kept row is less work than that (`reads_every_kept`): the search then does so, with
+        // the bar and tail of a search of `probes` lists (its rows' bounds hold as such a search's
+        // do; with tail 1 it is the search of every list). It reads no centre and no offsets, and
+        // names no lists (`lists_used`, as any search under a filter). Not where the host asks for
+        // the rows ahead (`advise`: its segment is not all in memory, and every row read may be a
+        // wait on the disk), nor where the lists would have been read otherwise (`leans`, copies).
+        let fits = self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize);
+        if let Some(bits) = include.filter(|_| kept_path() && sparse && fits && radius.is_none() && !leans && self.copies.ids.is_empty() && probes > 0 && probes < self.lists() && scratch.advise.is_none()) {
+            let also_kept: usize = also.iter().map(|&(extra, bits)| bits.map_or(extra.rows(), |b| ones_below(b, extra.rows()))).sum();
+            if reads_every_kept(kept_rows + also_kept, read, probes, self.n, self.lists()) {
+                scratch.every_kept = true;
+                let narrowing = (tail < 1.0).then_some(Narrow { noise: &noise, hedge, basis_var });
+                return self.scan_kept(k, bits, None, false, also, &bounder, narrowing.as_ref(), scratch, checks);
             }
         }
 
@@ -3992,6 +4046,18 @@ thread_local! {
     pub(crate) static NO_KEPT: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether a search of `probes` lists (`read`: their share of the lists with rows) under a sparse
+/// filter that keeps `kept` rows (of a segment's `rows` in `lists` lists, and of rows added since)
+/// reads every kept row instead (see `scan_checked`): where that is less work, counted in centres
+/// ranked (`KEPT_ROW` and the rest). Through the lists it ranks every centre and reads the kept
+/// rows of the lists it chooses, about `read` of them, finding them list by list; reading every
+/// kept row reads the rest of them too, finding them all in one pass over the filter's bits.
+fn reads_every_kept(kept: usize, read: f64, probes: usize, rows: usize, lists: usize) -> bool {
+    let every = kept as f64 * (1.0 - read).max(0.0) * KEPT_ROW + rows.div_ceil(64) as f64 * KEPT_WORD;
+    let ranked = lists as f64 + probes as f64 * KEPT_LIST;
+    every < ranked
+}
+
 /// Whether k rows are bounded (there is a bar).
 #[inline(always)]
 fn set_of(heap: &BinaryHeap<Kept>, k: usize) -> bool {
@@ -4945,6 +5011,9 @@ mod tests {
         let (mut searches, mut kept_path_used) = (0usize, 0usize);
         let (mut found_new, mut found_old, mut asked) = (0usize, 0usize, 0usize); // (true neighbours among the rows a search that need not prove returns)
         let (mut closed_new, mut closed_old) = (0usize, 0usize); // (and such searches that end with a closing row)
+        // (searches of some lists that read every kept row instead, `reads_every_kept`; and of
+        // those that need not prove, the true neighbours returned, by them and through the lists)
+        let (mut every_kept, mut every_asked, mut every_new, mut every_old) = (0usize, 0usize, 0usize, 0usize);
         for (ci, (name, o)) in configs.iter().enumerate() {
             // (built from the first n rows; the rest are added)
             let rows = cluster_rows(n + added, d, 0x9e37_79b9 + ci as u64);
@@ -4997,6 +5066,15 @@ mod tests {
                                 let how = format!("{name}, {fname}, {aname}, query {qi}, k {k}, {probes} lists, share {tail}");
                                 let mut sc = Scratch::default();
                                 let new = seg.search_also(q, k, probes, Tolerance::default(), Some(&bits), Tail::from(tail), also, &mut sc);
+                                let all_kept = sc.read_every_kept();
+                                every_kept += all_kept as usize;
+                                if all_kept && (probes == 0 || probes >= lists) {
+                                    bad.push(format!("{how}: a search of every list took the rule for some"));
+                                }
+                                // (a search under a filter names no lists: the host takes it to depend on all)
+                                if sc.lists_used().is_some() {
+                                    bad.push(format!("{how}: names the lists it used"));
+                                }
                                 NO_KEPT.with(|c| c.set(true));
                                 let mut sc2 = Scratch::default();
                                 let old = seg.search_also(q, k, probes, Tolerance::default(), Some(&bits), Tail::from(tail), also, &mut sc2);
@@ -5015,6 +5093,11 @@ mod tests {
                                     found_old += top.iter().filter(|t| old.iter().any(|h| h.id == t.1)).count();
                                     closed_new += new.iter().any(|h| !h.upper.is_finite()) as usize;
                                     closed_old += old.iter().any(|h| !h.upper.is_finite()) as usize;
+                                    if all_kept {
+                                        every_asked += top.len();
+                                        every_new += top.iter().filter(|t| new.iter().any(|h| h.id == t.1)).count();
+                                        every_old += top.iter().filter(|t| old.iter().any(|h| h.id == t.1)).count();
+                                    }
                                 }
                                 // the contract, of the new search
                                 let mut ids: Vec<u64> = new.iter().map(|h| h.id).collect();
@@ -5035,7 +5118,8 @@ mod tests {
                                         bad.push(format!("{how}: row {} bounds {}..{} miss {t}", h.id, h.lower, h.upper));
                                     }
                                 }
-                                if probes == 0 {
+                                // (a search that proves and reads every kept row: as one of every list)
+                                if probes == 0 || (all_kept && proves) {
                                     let mut scored: Vec<(f64, u64)> = new.iter().map(|h| (dist(q, h.id), h.id)).collect();
                                     scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
                                     scored.truncate(k);
@@ -5054,6 +5138,13 @@ mod tests {
                                         c
                                     };
                                     let closing = |hits: &[Hit]| hits.iter().filter(|h| !h.upper.is_finite()).map(|h| h.lower).collect::<Vec<_>>();
+                                    // (one of some lists that read every kept row: as the search of every list)
+                                    let old = if all_kept {
+                                        let mut sc3 = Scratch::default();
+                                        seg.search_also(q, k, 0, Tolerance::default(), Some(&bits), Tail::from(tail), also, &mut sc3)
+                                    } else {
+                                        old
+                                    };
                                     if core(&new) != core(&old) {
                                         bad.push(format!("{how}: rows with bounds differ:\n  new {new:?}\n  old {old:?}"));
                                     } else if closing(&new).len() != closing(&old).len() || closing(&new).iter().zip(closing(&old)).any(|(a, b)| a.to_bits() != b.to_bits()) {
@@ -5066,11 +5157,31 @@ mod tests {
                 }
             }
         }
-        eprintln!("{searches} searches, {kept_path_used} with answers that differ from the lists' in some way; {} faults; searches that need not prove returned {found_new} of {asked} true neighbours, through the lists {found_old}; {closed_new} of them closed with a row ruled out, through the lists {closed_old}", bad.len());
+        eprintln!("{searches} searches, {kept_path_used} with answers that differ from the lists' in some way; {} faults; searches that need not prove returned {found_new} of {asked} true neighbours, through the lists {found_old}; {closed_new} of them closed with a row ruled out, through the lists {closed_old}; {every_kept} searches of some lists read every kept row, and of those that need not prove found {every_new} of {every_asked} true neighbours, through the lists {every_old}", bad.len());
         for b in bad.iter().take(30) {
             eprintln!("{b}");
         }
         assert!(bad.is_empty(), "{} faults, first: {}", bad.len(), bad[0]);
+        assert!(every_kept > 0 && every_asked > 0, "the rule chose every kept row somewhere");
+        assert!(every_new >= every_old, "reading every kept row found fewer true neighbours than the lists did");
+    }
+
+    /// The rule that sends a search of some lists under a sparse filter to every kept row, on
+    /// Cohere 1M's shape (1M rows in 15,627 lists): the lists at one row in 10 and one in 100 (where
+    /// they were less work, measured), every kept row at one in 1,000 and one in 10,000, and where
+    /// the lists hold every kept row anyway.
+    #[test]
+    fn every_kept_row_where_that_is_less_work() {
+        let (rows, lists) = (1_000_000, 15_627);
+        for probes in [1024, 2048, 4096] {
+            let read = probes as f64 / lists as f64;
+            for (every, kept, all) in [(10, 100_000, false), (100, 10_000, false), (1000, 1_000, true), (10_000, 100, true), (0, 0, true)] {
+                assert_eq!(reads_every_kept(kept, read, probes, rows, lists), all, "one row in {every}, {probes} lists");
+            }
+        }
+        assert!(reads_every_kept(10_000, 1.0, 15_000, rows, lists), "every list with rows");
+        assert!(reads_every_kept(1_000, 0.001, 16, rows, lists), "few lists, few rows kept");
+        assert!(!reads_every_kept(2_000, 0.1, 10, 100_000, 1_563), "few lists to rank");
     }
 
     /// The row that closes a search under a sparse filter is one it ruled out, never one it also

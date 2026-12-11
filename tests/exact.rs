@@ -334,10 +334,13 @@ fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
 /// whether they hold such rows or not, as an unfiltered search does: as many as it was asked for,
 /// or more, nearest first, until they hold as many kept rows as that many lists do on average; and
 /// every list where the lists asked for hold fewer than that by more than chance explains (three
-/// standard deviations of the count, or half of it if that is more). Either way every bound
-/// holds, only rows the filter keeps come back, a search of every list scores to the true top k of
-/// the rows kept, and a proving search of some lists to the top k of the rows kept in the lists
-/// that an unfiltered search of that many lists reads. Filters that keep
+/// standard deviations of the count, or half of it if that is more); or every kept row, where
+/// that is less work than ranking the lists (`Scratch::read_every_kept`: here under the filter
+/// that keeps one row in 1,000, and the one that keeps none). Either way every bound
+/// holds, only rows the filter keeps come back, a search of every list (or a proving one of every
+/// kept row) scores to the true top k of the rows kept, and a proving search of some lists to the
+/// top k of the rows kept in the lists that an unfiltered search of that many lists reads. Filters
+/// that keep
 /// one row in 100 and one in 1,000, none, and the rows of three lists only; alone, and with rows
 /// added since the build, kept by bits of their own or all of them.
 #[test]
@@ -366,6 +369,7 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
     let mut scratch = Scratch::default();
     let (mut read_on, mut read_all) = (0, 0); // (searches that read past the lists asked for, and every list)
     let (mut random, mut random_all) = (0, 0); // (searches under a filter that keeps rows at random; of those, of every list)
+    let mut every_kept: std::collections::HashMap<&str, usize> = std::collections::HashMap::new(); // (searches of some lists that read every kept row, by filter)
     for (name, keeps) in &filters {
         let mut bits = vec![0u64; built.div_ceil(64)];
         seg.ids().iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
@@ -375,6 +379,7 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
         // (no rows added; added rows, all of them kept; added rows, those the filter keeps)
         for (also, added_kept) in [(&[][..], 0), (&[(&extra, None)][..], 1), (&[(&extra, Some(&extra_bits[..]))][..], 2)] {
             let kept = |id: u64| if (id as usize) < built { keeps(id) } else { added_kept == 1 || (added_kept == 2 && keeps(id)) };
+            let kept_rows = (0..n as u64).filter(|&id| (added_kept > 0 || (id as usize) < built) && kept(id)).count() as u64;
             let what = format!("{name}, added rows {}", ["none", "all kept", "filtered"][added_kept]);
             for (i, q) in (0..12).map(|i| (i, &rows[(i * 2711) % n * d..][..d])) {
                 let truth = |read: &dyn Fn(usize) -> bool| {
@@ -414,6 +419,22 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
                 // The built rows the filter keeps in a set of lists; the lists with no rows to read.
                 let held = |read: &std::collections::HashSet<usize>| (0..built).filter(|&id| keeps(id as u64) && read.contains(&list_of[id])).count();
                 for probes in [1, 2, lists / 4] {
+                    // (or every kept row: as a search of every list, and a proof only at share 1)
+                    let mut all_kept = false;
+                    for tail in [1.0, 0.5] {
+                        let swept = scratch.swept;
+                        let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
+                        if scratch.read_every_kept() {
+                            assert_eq!(scratch.swept - swept, kept_rows, "every kept row read ({what}, query {i}, {probes} lists, share {tail})");
+                            assert_eq!(scratch.lists_used(), None, "lists named ({what}, query {i}, {probes} lists)");
+                            check(&hits, &|_| true, tail == 1.0, &format!("{what}, query {i}, {probes} lists read as every kept row, share {tail}"));
+                            all_kept = true;
+                        }
+                    }
+                    if all_kept {
+                        *every_kept.entry(*name).or_default() += 1;
+                        continue;
+                    }
                     let asked = lists_read(probes, &mut scratch);
                     assert!(!asked.is_empty() && asked.len() <= probes, "{probes} lists read as {} ({what}, query {i})", asked.len());
                     // As many as were asked for, or the fewest nearest that hold as many kept rows as
@@ -452,6 +473,10 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
         }
     }
     assert!(read_on > 0 && read_all > 0, "searches that read past the lists asked for: {read_on}; every list: {read_all}");
+    // (every kept row where a filter keeps few rows, one in 1,000 or none; never at one row in
+    // 100, where the lists are less work)
+    assert!(every_kept.get("one row in 1,000").is_some_and(|&c| c > 0) && every_kept.get("no row").is_some_and(|&c| c > 0), "every kept row read: {every_kept:?}");
+    assert!(!every_kept.contains_key("one row in 100"), "every kept row read: {every_kept:?}");
     // A filter that keeps rows at random seldom looks far from the query (three standard deviations
     // short: about one search in 700).
     assert!(random_all * 50 <= random, "of {random} searches under filters that keep rows at random, {random_all} read every list");
