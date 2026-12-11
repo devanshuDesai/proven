@@ -505,6 +505,18 @@ impl Scratch {
     pub fn damage(&self) -> Option<Damage> {
         self.damage
     }
+
+    /// The bytes its buffers hold (their capacity). A host can keep one `Scratch` from search to
+    /// search, so that no search makes and frees the buffers (a buffer that size, freed, goes back
+    /// to the system and is faulted in again page by page); with this it can drop one that a large
+    /// search left large. What a search returns does not depend on what the buffers held before.
+    pub fn bytes(&self) -> usize {
+        fn b<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        b(&self.past) + b(&self.seen) + b(&self.alive) + b(&self.reach) + b(&self.keys) + b(&self.rows) + b(&self.picked) + b(&self.held)
+            + b(&self.holders) + b(&self.kept) + b(&self.seq) + b(&self.asked) + b(&self.rest) + b(&self.order) + b(&self.used)
+    }
 }
 
 /// A search's read checks (`check`): each unit is checked where the search reads it, before its

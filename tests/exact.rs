@@ -344,6 +344,47 @@ fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
 /// one row in 100 and one in 1,000, none, and the rows of three lists only; alone, and with rows
 /// added since the build, kept by bits of their own or all of them.
 #[test]
+fn one_scratch_kept_from_search_to_search_answers_as_a_new_one() {
+    // A host may keep one Scratch for every search it makes (pg_proven keeps one a backend): what
+    // a search returns must not depend on the segment, filter or list count of the searches before.
+    let d = 32;
+    let built: Vec<(Vec<u64>, usize)> = [(3_000, 1u64, 16), (9_000, 2, 64)]
+        .iter()
+        .map(|&(n, seed, lists)| {
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let mut o = BuildOptions::default();
+            o.lists = lists;
+            (aligned(&build(&data(n, d, seed, 1.0), d, &ids, &o).unwrap()), n)
+        })
+        .collect();
+    let queries = data(6, d, 77, 1.0);
+    let hash = |id: u64| id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
+    let mut kept = Scratch::default();
+    assert_eq!(kept.bytes(), 0);
+    let (mut searches, mut most) = (0, 0);
+    for which in [1, 0, 1, 1, 0, 0] {
+        let (words, n) = &built[which];
+        let seg = segment(words);
+        for one_in in [0u64, 3, 100] {
+            let mut bits = vec![0u64; n.div_ceil(64)];
+            seg.ids().iter().enumerate().filter(|(_, &id)| one_in > 0 && hash(id) % one_in == 0).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
+            let include = (one_in > 0).then_some(&bits[..]);
+            for probes in [0, 1, 4, seg.lists() / 2] {
+                for (q, k) in queries.chunks_exact(d).zip([1, 10, 10, 1, 10, 37]) {
+                    let fresh = seg.search(q, k, probes, Tolerance::default(), include, &mut Scratch::default());
+                    let again = seg.search(q, k, probes, Tolerance::default(), include, &mut kept);
+                    let key = |h: &[proven::Hit]| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+                    assert_eq!(key(&again), key(&fresh), "segment {which}, 1 in {one_in}, probes {probes}, k {k}");
+                    searches += 1;
+                    most = most.max(kept.bytes());
+                }
+            }
+        }
+    }
+    assert!(searches > 0 && most > 0 && kept.bytes() <= most);
+}
+
+#[test]
 fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
     let (n, built, d) = (24_000, 20_000, 48);
     let rows = data(n, d, 41, 1.0);
