@@ -1922,14 +1922,18 @@ fn ones_below(bits: &[u64], rows: usize) -> usize {
     bits[..words].iter().map(|w| w.count_ones() as usize).sum::<usize>() + if rows % 64 == 0 { 0 } else { (bits[words] & (u64::MAX >> (64 - rows % 64))).count_ones() as usize }
 }
 
-/// The rows lo..hi whose bits are set, in order, onto `out`.
+/// The rows lo..hi whose bits are set, in order, onto `out`. The words between the first and the
+/// last go 8 at a time, and 8 with no bit set are passed over at once: under a filter that keeps
+/// one row in 10,000 nearly every word is empty, and a pass over 1M rows' bits a word at a time
+/// took 12% of a search in Postgres (57 µs). At one row in 100 nearly every 8 words hold a row, and
+/// the test of the 8 is one more instruction for each 8.
 #[inline]
 fn push_set(bits: &[u64], lo: usize, hi: usize, out: &mut Vec<usize>) {
     if lo >= hi {
         return;
     }
     let (first, last) = (lo / 64, (hi - 1) / 64);
-    for w in first..=last {
+    let edge = |w: usize| {
         let mut word = bits[w];
         if w == first {
             word &= u64::MAX << (lo % 64);
@@ -1937,8 +1941,28 @@ fn push_set(bits: &[u64], lo: usize, hi: usize, out: &mut Vec<usize>) {
         if w == last {
             word &= u64::MAX >> (63 - (hi - 1) % 64);
         }
-        push_word(out, w * 64, word);
+        word
+    };
+    push_word(out, first * 64, edge(first));
+    if last == first {
+        return;
     }
+    let inner = &bits[first + 1..last];
+    let mut chunks = inner.chunks_exact(8);
+    let mut at = (first + 1) * 64;
+    for chunk in &mut chunks {
+        if chunk.iter().fold(0, |a, &w| a | w) != 0 {
+            for (i, &word) in chunk.iter().enumerate() {
+                push_word(out, at + i * 64, word);
+            }
+        }
+        at += 8 * 64;
+    }
+    for &word in chunks.remainder() {
+        push_word(out, at, word);
+        at += 64;
+    }
+    push_word(out, last * 64, edge(last));
 }
 
 /// The rows `at + i` for each bit i set in `word`, in order, onto `out`. (Two are written whatever
@@ -4067,6 +4091,37 @@ fn set_of(heap: &BinaryHeap<Kept>, k: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `push_set` finds the rows a bit at a time does: bits from none set to all set, sparse runs
+    /// either side of 8 words, and every kind of range (within a word, across two, starting and
+    /// ending inside or on a word's edge, past runs of empty words).
+    #[test]
+    fn push_set_finds_every_set_row_in_range() {
+        let mut next = rng(0x2545_f491_4f6c_dd1d);
+        for density in [0u64, 1, 3, 64, 1000, 1 << 20, u64::MAX] {
+            let words = 64;
+            let bits: Vec<u64> = (0..words).map(|_| (0..64).fold(0u64, |w, i| w | ((next() % 1_000_000 < density.min(1_000_000)) as u64) << i)).collect();
+            let mut bits = bits;
+            if density == u64::MAX {
+                bits.iter_mut().for_each(|w| *w = !0);
+            }
+            // (a run of 20 empty words, and one word set alone after it)
+            bits[30..50].iter_mut().for_each(|w| *w = 0);
+            bits[51] = 1 << 17;
+            let n = words * 64;
+            let mut ranges = vec![(0, n), (0, 0), (5, 5), (3, 60), (60, 70), (64, 128), (63, 129), (100, 3000), (1, n - 1)];
+            ranges.extend((0..200).map(|_| {
+                let (a, b) = ((next() % (n as u64 + 1)) as usize, (next() % (n as u64 + 1)) as usize);
+                (a.min(b), a.max(b))
+            }));
+            for (lo, hi) in ranges {
+                let mut got = vec![usize::MAX];
+                push_set(&bits, lo, hi, &mut got);
+                let want: Vec<usize> = std::iter::once(usize::MAX).chain((lo..hi).filter(|&r| bits[r / 64] >> (r % 64) & 1 == 1)).collect();
+                assert_eq!(got, want, "density {density}, rows {lo}..{hi}");
+            }
+        }
+    }
 
     /// The hand-written sweep keeps exactly the rows the plain one keeps: sketches of every width
     /// its loops take apart differently (a multiple of four eight-coordinate pieces or not, either
