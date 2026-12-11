@@ -39,6 +39,11 @@ fn segment(words: &[u64]) -> Segment<'_> {
     Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap()
 }
 
+fn as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: the words' bytes.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }
+}
+
 fn aligned(bytes: &[u8]) -> Vec<u64> {
     let mut words = vec![0u64; bytes.len().div_ceil(8)];
     // SAFETY: the words hold at least bytes.len() bytes.
@@ -324,6 +329,200 @@ fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
     }
 }
 
+/// Under a sparse filter (fewer than one row in eight kept) a search of every list reads only the
+/// lists that hold a row it keeps, and a search of some lists reads the nearest of all lists,
+/// whether they hold such rows or not, as an unfiltered search does: as many as it was asked for,
+/// or more, nearest first, until they hold as many kept rows as that many lists do on average; and
+/// every list where the lists asked for hold fewer than that by more than chance explains (three
+/// standard deviations of the count, or half of it if that is more); or every kept row, where
+/// that is less work than ranking the lists (`Scratch::read_every_kept`: here under the filter
+/// that keeps one row in 1,000, and the one that keeps none). Either way every bound
+/// holds, only rows the filter keeps come back, a search of every list (or a proving one of every
+/// kept row) scores to the true top k of the rows kept, and a proving search of some lists to the
+/// top k of the rows kept in the lists that an unfiltered search of that many lists reads. Filters
+/// that keep
+/// one row in 100 and one in 1,000, none, and the rows of three lists only; alone, and with rows
+/// added since the build, kept by bits of their own or all of them.
+#[test]
+fn one_scratch_kept_from_search_to_search_answers_as_a_new_one() {
+    // A host may keep one Scratch for every search it makes (pg_proven keeps one a backend): what
+    // a search returns must not depend on the segment, filter or list count of the searches before.
+    let d = 32;
+    let built: Vec<(Vec<u64>, usize)> = [(3_000, 1u64, 16), (9_000, 2, 64)]
+        .iter()
+        .map(|&(n, seed, lists)| {
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let mut o = BuildOptions::default();
+            o.lists = lists;
+            (aligned(&build(&data(n, d, seed, 1.0), d, &ids, &o).unwrap()), n)
+        })
+        .collect();
+    let queries = data(6, d, 77, 1.0);
+    let hash = |id: u64| id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
+    let mut kept = Scratch::default();
+    assert_eq!(kept.bytes(), 0);
+    let (mut searches, mut most) = (0, 0);
+    for which in [1, 0, 1, 1, 0, 0] {
+        let (words, n) = &built[which];
+        let seg = segment(words);
+        for one_in in [0u64, 3, 100] {
+            let mut bits = vec![0u64; n.div_ceil(64)];
+            seg.ids().iter().enumerate().filter(|(_, &id)| one_in > 0 && hash(id) % one_in == 0).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
+            let include = (one_in > 0).then_some(&bits[..]);
+            for probes in [0, 1, 4, seg.lists() / 2] {
+                for (q, k) in queries.chunks_exact(d).zip([1, 10, 10, 1, 10, 37]) {
+                    let fresh = seg.search(q, k, probes, Tolerance::default(), include, &mut Scratch::default());
+                    let again = seg.search(q, k, probes, Tolerance::default(), include, &mut kept);
+                    let key = |h: &[proven::Hit]| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+                    assert_eq!(key(&again), key(&fresh), "segment {which}, 1 in {one_in}, probes {probes}, k {k}");
+                    searches += 1;
+                    most = most.max(kept.bytes());
+                }
+            }
+        }
+    }
+    assert!(searches > 0 && most > 0 && kept.bytes() <= most);
+}
+
+#[test]
+fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
+    let (n, built, d) = (24_000, 20_000, 48);
+    let rows = data(n, d, 41, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows[..built * d], d, &ids[..built], &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let lists = seg.lists();
+    // (each row's list: a built row's from where the segment keeps it, an added row's as encoded)
+    let off = seg.model().off().to_vec();
+    let mut list_of = vec![0usize; n];
+    seg.ids().iter().enumerate().for_each(|(p, &id)| list_of[id as usize] = off.partition_point(|&o| o <= p as u64) - 1);
+    let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+    encoded.iter().enumerate().for_each(|(i, e)| list_of[built + i] = e.list as usize);
+    let extra = proven::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
+    let hash = |id: u64| id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
+    let few = [3, lists / 2, lists - 1];
+    let filters: [(&str, Box<dyn Fn(u64) -> bool + '_>); 4] = [
+        ("one row in 100", Box::new(|id| hash(id) % 100 == 0)),
+        ("one row in 1,000", Box::new(|id| hash(id) % 1000 == 0)),
+        ("no row", Box::new(|_| false)),
+        ("three lists", Box::new(|id| few.contains(&list_of[id as usize]))),
+    ];
+    let mut scratch = Scratch::default();
+    let (mut read_on, mut read_all) = (0, 0); // (searches that read past the lists asked for, and every list)
+    let (mut random, mut random_all) = (0, 0); // (searches under a filter that keeps rows at random; of those, of every list)
+    let mut every_kept: std::collections::HashMap<&str, usize> = std::collections::HashMap::new(); // (searches of some lists that read every kept row, by filter)
+    for (name, keeps) in &filters {
+        let mut bits = vec![0u64; built.div_ceil(64)];
+        seg.ids().iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
+        let mut extra_bits = vec![0u64; (n - built).div_ceil(64)];
+        (0..n - built).filter(|&i| keeps(ids[built + i])).for_each(|i| extra_bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
+        assert!(bits.iter().map(|w| w.count_ones() as usize).sum::<usize>() * 8 < built, "{name}: a sparse filter");
+        // (no rows added; added rows, all of them kept; added rows, those the filter keeps)
+        for (also, added_kept) in [(&[][..], 0), (&[(&extra, None)][..], 1), (&[(&extra, Some(&extra_bits[..]))][..], 2)] {
+            let kept = |id: u64| if (id as usize) < built { keeps(id) } else { added_kept == 1 || (added_kept == 2 && keeps(id)) };
+            let kept_rows = (0..n as u64).filter(|&id| (added_kept > 0 || (id as usize) < built) && kept(id)).count() as u64;
+            let what = format!("{name}, added rows {}", ["none", "all kept", "filtered"][added_kept]);
+            for (i, q) in (0..12).map(|i| (i, &rows[(i * 2711) % n * d..][..d])) {
+                let truth = |read: &dyn Fn(usize) -> bool| {
+                    let mut t: Vec<(f64, u64)> = (0..n as u64).filter(|&id| (added_kept > 0 || (id as usize) < built) && kept(id) && read(list_of[id as usize])).map(|id| (dist2(q, &rows[id as usize * d..][..d], Metric::L2), id)).collect();
+                    t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    t
+                };
+                let check = |hits: &[proven::Hit], read: &dyn Fn(usize) -> bool, proves: bool, how: &str| {
+                    assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower), "nearest lower bound first ({how})");
+                    let mut scored: Vec<(f64, u64)> = Vec::new();
+                    for h in hits {
+                        assert!(kept(h.id) && read(list_of[h.id as usize]), "row {} comes back, not kept or of no list read ({how})", h.id);
+                        let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
+                        assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} of row {} ({how})", h.lower, h.upper, h.id);
+                        scored.push((true_d, h.id));
+                    }
+                    if proves {
+                        let t = truth(read);
+                        scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        scored.truncate(10);
+                        assert_eq!(scored, t[..t.len().min(10)], "top 10 ({how})");
+                        assert!(hits.len() == t.len() || hits.iter().any(|h| h.lower >= t[9].0), "nothing tells the host it has the top 10 ({how})");
+                    }
+                };
+                // Every list: a proof, whatever the share asked for.
+                for (probes, tail) in [(0, 1.0), (lists, 1.0), (0, 0.5)] {
+                    let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
+                    check(&hits, &|_| true, true, &format!("{what}, query {i}, {probes} lists, share {tail}"));
+                }
+                // Some lists: those an unfiltered search of as many reads (asked for every row, it
+                // returns each row of each list it reads).
+                let every_row = [(&extra, None)];
+                let lists_read = |probes: usize, scratch: &mut Scratch| -> std::collections::HashSet<usize> {
+                    let unfiltered = seg.search_also(q, n, probes, Tolerance::default(), None, 1.0, if also.is_empty() { &[] } else { &every_row }, scratch);
+                    unfiltered.iter().map(|h| list_of[h.id as usize]).collect()
+                };
+                // The built rows the filter keeps in a set of lists; the lists with no rows to read.
+                let held = |read: &std::collections::HashSet<usize>| (0..built).filter(|&id| keeps(id as u64) && read.contains(&list_of[id])).count();
+                for probes in [1, 2, lists / 4] {
+                    // (or every kept row: as a search of every list, and a proof only at share 1)
+                    let mut all_kept = false;
+                    for tail in [1.0, 0.5] {
+                        let swept = scratch.swept;
+                        let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
+                        if scratch.read_every_kept() {
+                            assert_eq!(scratch.swept - swept, kept_rows, "every kept row read ({what}, query {i}, {probes} lists, share {tail})");
+                            assert_eq!(scratch.lists_used(), None, "lists named ({what}, query {i}, {probes} lists)");
+                            check(&hits, &|_| true, tail == 1.0, &format!("{what}, query {i}, {probes} lists read as every kept row, share {tail}"));
+                            all_kept = true;
+                        }
+                    }
+                    if all_kept {
+                        *every_kept.entry(*name).or_default() += 1;
+                        continue;
+                    }
+                    let asked = lists_read(probes, &mut scratch);
+                    assert!(!asked.is_empty() && asked.len() <= probes, "{probes} lists read as {} ({what}, query {i})", asked.len());
+                    // As many as were asked for, or the fewest nearest that hold as many kept rows as
+                    // a filter that kept rows at random would leave in them: their rows times the
+                    // share kept.
+                    let in_asked = (0..built).filter(|&id| asked.contains(&list_of[id])).count();
+                    let want = (in_asked as f64 * held(&(0..lists).collect()) as f64 / built as f64).ceil() as usize;
+                    let have = held(&asked);
+                    random += (*name == "one row in 100" || *name == "one row in 1,000") as usize;
+                    if (have as f64) < want as f64 - 3.0 * (want as f64).sqrt() {
+                        read_all += 1;
+                        random_all += (*name == "one row in 100" || *name == "one row in 1,000") as usize;
+                        for tail in [1.0, 0.5] {
+                            let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
+                            check(&hits, &|_| true, true, &format!("{what}, query {i}, {probes} lists read as every list, share {tail}"));
+                        }
+                        continue;
+                    }
+                    let read = if have >= want {
+                        asked
+                    } else {
+                        read_on += 1;
+                        let (mut lo, mut hi) = (probes, lists); // held(lists_read(lo)) < want <= held(lists_read(hi))
+                        while hi - lo > 1 {
+                            let mid = (lo + hi) / 2;
+                            if held(&lists_read(mid, &mut scratch)) >= want { hi = mid } else { lo = mid }
+                        }
+                        lists_read(hi, &mut scratch)
+                    };
+                    for tail in [1.0, 0.5] {
+                        let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), tail, also, &mut scratch);
+                        check(&hits, &|list| read.contains(&list), tail == 1.0, &format!("{what}, query {i}, {probes} lists, share {tail}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(read_on > 0 && read_all > 0, "searches that read past the lists asked for: {read_on}; every list: {read_all}");
+    // (every kept row where a filter keeps few rows, one in 1,000 or none; never at one row in
+    // 100, where the lists are less work)
+    assert!(every_kept.get("one row in 1,000").is_some_and(|&c| c > 0) && every_kept.get("no row").is_some_and(|&c| c > 0), "every kept row read: {every_kept:?}");
+    assert!(!every_kept.contains_key("one row in 100"), "every kept row read: {every_kept:?}");
+    // A filter that keeps rows at random seldom looks far from the query (three standard deviations
+    // short: about one search in 700).
+    assert!(random_all * 50 <= random, "of {random} searches under filters that keep rows at random, {random_all} read every list");
+}
+
 #[test]
 fn refuses_what_is_not_a_segment() {
     assert!(Segment::from_bytes(&[]).is_err());
@@ -336,6 +535,25 @@ fn refuses_what_is_not_a_segment() {
     // SAFETY: the words' bytes, 8-aligned.
     assert!(Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).is_err());
     assert!(build(&rows, 16, &[1, 2, 3], &BuildOptions::default()).is_err());
+}
+
+/// `write_with` writes what `write` does, and calls back after each 8,192 rows (and each 8,192
+/// sketch lanes, where the segment has them): where a host checks for a cancel.
+#[test]
+fn a_fold_written_with_a_callback_is_the_same() {
+    let (n, d) = (140_000, 64);
+    let rows = data(n, d, 43, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let fold = seg.fold(None, &[]);
+    let (mut plain, mut with) = (vec![0u8; fold.len()], vec![0u8; fold.len()]);
+    fold.write(&mut plain).unwrap();
+    let mut calls = 0;
+    fold.write_with(&mut with, || calls += 1).unwrap();
+    assert!(plain == with, "the same bytes");
+    // 17 for the rows; for the sketches, one per 8,192 lanes (each list's rows, padded to 16)
+    assert!((33..=36).contains(&calls), "{calls} calls for {n} rows");
 }
 
 /// Rows added after the build, folded into a segment of their own with some old and some added
@@ -370,7 +588,7 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
         let (b1, b2) = (bits(&first), bits(&second));
         let fold = seg.fold(Some(&keep), &[(&first, Some(&b1)), (&second, Some(&b2))]);
         let mut bytes = vec![0u8; fold.len()];
-        fold.write(&mut bytes);
+        fold.write(&mut bytes).unwrap();
         let words2 = aligned(&bytes);
         let folded = segment(&words2);
         let live: Vec<u64> = ids.iter().copied().filter(|&id| !gone(id)).collect();
@@ -378,6 +596,13 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
         let mut got: Vec<u64> = folded.ids().to_vec();
         got.sort();
         assert_eq!(got, live, "the folded segment holds exactly the rows kept");
+        assert_eq!(fold.off(), folded.off(), "the planned lists are the written segment's");
+        assert_eq!(seg.off().len(), folded.off().len(), "the same lists");
+        for l in 0..seg.lists() {
+            let added = |e: &proven::Extra, b: &[u64]| (0..e.rows()).filter(|&p| b[p / 64] >> (p % 64) & 1 == 1 && seg.encode(&rows[row_of(e.ids()[p]) * d..][..d]).unwrap().list == l as u32).count() as u64;
+            let kept = (seg.off()[l]..seg.off()[l + 1]).filter(|&r| !gone(seg.ids()[r as usize])).count() as u64;
+            assert_eq!(folded.off()[l + 1] - folded.off()[l], kept + added(&first, &b1) + added(&second, &b2), "list {l}'s rows");
+        }
         for i in 0..folded.rows() {
             let id = match fold.source(i) {
                 proven::Source::Built(r) => seg.ids()[r],
@@ -560,6 +785,36 @@ fn a_nan_tail_proves_and_does_not_drop_every_row() {
 }
 
 #[test]
+fn the_half_basis_switch_changes_no_proof_and_keeps_bounds_true() {
+    // On a machine with an f16 kernel, a search of some lists rotates with the f16 copy of the
+    // basis unless told not to; a proof never does. Either way each row handed back holds its
+    // true distance, and recall moves by little.
+    let (n, d) = (6000, 96);
+    let rows = data(n, d, 61, 1.0);
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
+    let seg = segment(&words);
+    let mut scratch = Scratch::default();
+    let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+    let (mut with, mut without) = (0usize, 0usize);
+    for q in rows.chunks_exact(d).step_by(89) {
+        let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
+        truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for (half_basis, found) in [(true, &mut with), (false, &mut without)] {
+            let hits = seg.search_with(q, 10, seg.lists() / 4, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4, half_basis }, &mut scratch);
+            for h in &hits {
+                let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
+                assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} (half_basis {half_basis})", h.lower, h.upper);
+            }
+            *found += truth[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
+            let proof = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge: 0.4, half_basis }, &mut scratch);
+            assert_eq!(key(&proof), key(&seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch)), "a proof with half_basis {half_basis}");
+        }
+    }
+    assert!(with.abs_diff(without) * 100 <= without.max(1), "the f16 basis moved recall from {without} to {with} neighbours");
+}
+
+#[test]
 fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
     let (n, d) = (6000, 64);
     let rows = data(n, d, 47, 1.0);
@@ -577,7 +832,7 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
         let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
         truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for (&hedge, (handed, found)) in hedges.iter().zip(&mut tally) {
-            let hits = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge }, &mut scratch);
+            let hits = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge, half_basis: true }, &mut scratch);
             assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower));
             for h in &hits {
                 let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
@@ -588,14 +843,14 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
         }
         // An f64 is the default hedge; a NaN hedge is the widest; a proof does not use the hedge.
         let plain = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, 0.5, &mut scratch);
-        let default = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4 }, &mut scratch);
+        let default = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4, half_basis: true }, &mut scratch);
         assert_eq!(key(&plain), key(&default), "an f64 tail hedges at 0.4");
-        let nan = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: f64::NAN }, &mut scratch);
-        let whole = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 1.0 }, &mut scratch);
+        let nan = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: f64::NAN, half_basis: true }, &mut scratch);
+        let whole = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 1.0, half_basis: true }, &mut scratch);
         assert_eq!(key(&nan), key(&whole), "a NaN hedge is searched as 1");
         let proving = seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch);
         for hedge in [0.0, 0.6, f64::NAN] {
-            let hedged = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge }, &mut scratch);
+            let hedged = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge, half_basis: true }, &mut scratch);
             assert_eq!(key(&hedged), key(&proving), "a proof with hedge {hedge}");
         }
     }
@@ -640,7 +895,7 @@ fn approximate_recall_rises_with_the_lists_read() {
             }
             let proof = seg.search(query, 11, 0, Tolerance::default(), None, &mut scratch);
             for probes in [0, lists] {
-                let all = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.0 }, &mut scratch);
+                let all = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.0, half_basis: true }, &mut scratch);
                 assert_eq!(key(&all), key(&proof), "a search of all {lists} lists at tail 0.5 is the proof ({n} rows, probes {probes})");
             }
         }
@@ -791,3 +1046,152 @@ fn a_far_query_of_few_lists_still_finds_k_rows() {
         assert_eq!(short, 0, "{short} searches of a few lists found fewer than 10 rows ({metric:?})");
     }
 }
+
+thread_local! {
+    /// What `note` was handed: (address, length) of each range a search asked for ahead.
+    static ADVISED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note(bytes: &[u8]) {
+    ADVISED.with(|a| a.borrow_mut().push((bytes.as_ptr() as usize, bytes.len())));
+}
+
+/// A host that asks the system for the rows a search reads next (`Scratch::advise`) gets the same
+/// answers as one that does not, and is handed only bytes of the sections `read_by_row` names,
+/// which lie inside the segment: never rows added since the build, which the host holds. With four
+/// levels, the rows that pass the third are asked for at the fourth, and for their ids, ahead.
+#[test]
+fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
+    // (the default levels at 64 dimensions; then four, as 768 dimensions have by default)
+    for (d, levels) in [(64, vec![]), (256, vec![64; 4])] {
+        let (n, built) = (6000, 4500);
+        let rows = data(n, d, 33, 1.0);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        o.levels = levels;
+        let words = aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap());
+        let seg = segment(&words);
+        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let extra = proven::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
+        let also = [(&extra, None)];
+        let (start, end) = (words.as_ptr() as usize, words.as_ptr() as usize + words.len() * 8);
+        // (read_by_row: the ids, the copies' ids, then each level past the first: its codes, its
+        // numbers; then, where rows have sketches, the first level's codes and numbers)
+        let by_row: Vec<(usize, usize)> = seg.read_by_row().iter().chain(&seg.first_level_past_sketches()).map(|s| (s.as_ptr() as usize, s.as_ptr() as usize + s.len())).collect();
+        assert!(by_row.len() >= 2 && by_row.iter().all(|&(a, b)| start <= a && a <= b && b <= end), "a section outside the segment");
+        let (mut plain, mut advised) = (Scratch::default(), Scratch::default());
+        advised.advise = Some(note);
+        let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        for (i, q) in rows.chunks_exact(d).enumerate().step_by(131) {
+            for (probes, tail) in [(2, 1.0), (seg.lists() / 4, 1.0), (0, 1.0), (2, 0.5), (seg.lists() / 4, 0.5)] {
+                let a = key(seg.search_also(q, 10, probes, Tolerance::default(), None, tail, &also, &mut plain));
+                let b = key(seg.search_also(q, 10, probes, Tolerance::default(), None, tail, &also, &mut advised));
+                assert_eq!(a, b, "advice changed the answer at {probes} lists, share {tail} ({d} dimensions)");
+                assert!(i < built || probes > 0 || a.iter().any(|h| h.0 == i as u64), "an exact search misses row {i}, added since the build");
+            }
+        }
+        let asked = ADVISED.with(|a| a.take());
+        assert!(!asked.is_empty(), "no search asked for a row ahead");
+        assert!(asked.iter().all(|&(p, len)| len > 0 && by_row.iter().any(|&(a, b)| a <= p && p + len <= b)), "advice for bytes not read row by row");
+        let into = |s: usize| asked.iter().any(|&(p, _)| by_row[s].0 <= p && p < by_row[s].1);
+        let levels = seg.shape().0;
+        assert!(d == 64 || levels == 4, "{d} dimensions: {levels} levels, not the four asked for");
+        if seg.records().is_some() {
+            // (rows with sketches keep their levels in records: the ids, the copies' ids, the
+            // records; their first level again in sections of its own, which only sweeps of whole
+            // lists read, is not named)
+            assert!(seg.sketch_bytes() > 0 && seg.first_level_past_sketches().is_empty() && by_row.len() == 3 + 2 * (levels - 1));
+            assert!(into(0) && into(2), "rows in records, and none was asked for ahead, or its id");
+        } else {
+            if levels >= 4 {
+                assert!(into(0) && into(6) && into(7), "with {levels} levels, no row was asked for ahead at the fourth, or for its id");
+            }
+            if seg.sketch_bytes() > 0 {
+                let first = by_row.len() - 2;
+                assert!(into(first) && into(first + 1), "rows have sketches, and none was asked for ahead at the first level");
+            }
+        }
+    }
+}
+
+/// Rows kept in records (a row's levels together, and the first level again in sections of its
+/// own) and in sections (a level's rows together) give the same answers, bit for bit, at every
+/// setting: exact, some lists, a share below 1, a filter, rows added since the build, and once
+/// folded. A fold keeps the layout. The records' bytes are the sections' bytes, moved; the first
+/// level's own sections are the sections' first level, byte for byte.
+#[test]
+fn records_and_sections_give_the_same_answers() {
+    for (d, levels, four) in [(64, vec![], false), (256, vec![64; 4], false), (256, vec![64, 64, 128], true)] {
+        let (n, built) = (6000, 4500);
+        let rows = data(n, d, 57, 1.0);
+        let ids: Vec<u64> = (0..n as u64).map(|i| 3 * i + 1).collect();
+        // (records with read checks, as by default; sections, which keep none; records without)
+        let segs: Vec<Vec<u64>> = [(true, true), (false, true), (true, false)].iter().map(|&(records, checks)| {
+            let mut o = BuildOptions::default();
+            (o.levels, o.four_bit_tail, o.records, o.metric, o.checks) = (levels.clone(), four, records, Metric::Cosine, checks);
+            aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap())
+        }).collect();
+        let (a, b, c) = (segment(&segs[0]), segment(&segs[1]), segment(&segs[2]));
+        assert!(a.sketch_bytes() > 0, "the default sketches at {d} dimensions");
+        assert!(a.records().is_some() && b.records().is_none(), "records as asked");
+        let rec = a.records().unwrap().len() / built;
+        assert!(rec * built == a.records().unwrap().len() && rec % 16 == 0 && rec >= 16 * a.shape().0 + a.shape().1 / 2, "a record a row ({rec} bytes)");
+        // (the first level again, its codes and its numbers, outside the records: the sections'
+        // first level, byte for byte)
+        let (bytes_a, bytes_b) = (as_bytes(&segs[0]), as_bytes(&segs[1]));
+        let (sa, sb) = (Segment::row_sections(bytes_a), Segment::row_sections(bytes_b));
+        let named = |s: &[(String, usize, usize)], name: &str| s.iter().find(|x| x.0 == name).map(|x| x.1..x.1 + x.2).unwrap();
+        let records = named(&sa, "records");
+        assert!(records.start == a.records().unwrap().as_ptr() as usize - bytes_a.as_ptr() as usize && records.len() == rec * built);
+        for name in ["codes0", "numbers0"] {
+            let (x, y) = (named(&sa, name), named(&sb, name));
+            assert!(bytes_a[x.clone()] == bytes_b[y] && (x.end <= records.start || x.start >= records.end), "{name}: not the sections' first level, outside the records");
+        }
+        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| a.encode(v).unwrap()).collect();
+        let extra = proven::Extra::new(&a, n - built, |i| added(&encoded[i], ids[built + i]));
+        let also = [(&extra, None)];
+        let filter: Vec<u64> = (0..built.div_ceil(64)).map(|i| 0x5555_5555_5555_5555u64.rotate_left(i as u32)).collect();
+        let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let mut scratch = Scratch::default();
+        for q in rows.chunks_exact(d).step_by(173) {
+            for (probes, tail) in [(0, 1.0), (2, 1.0), (a.lists() / 4, 1.0), (2, 0.5), (a.lists() / 4, 0.35)] {
+                for f in [None, Some(&filter[..])] {
+                    let x = key(a.search_also(q, 10, probes, Tolerance::default(), f, tail, &also, &mut scratch));
+                    let y = key(b.search_also(q, 10, probes, Tolerance::default(), f, tail, &also, &mut scratch));
+                    assert_eq!(x, y, "records and sections differ at {probes} lists, share {tail}, filter {} ({d} dimensions)", f.is_some());
+                }
+            }
+        }
+        // folded, each with the added rows: both into records, the same bytes
+        let fold = |s: &Segment| {
+            let extra = proven::Extra::new(s, n - built, |i| added(&encoded[i], ids[built + i]));
+            let f = s.fold(None, &[(&extra, None)]);
+            // (into words: a segment with read checks is written aligned to 8)
+            let mut words = vec![0u64; f.len().div_ceil(8)];
+            // SAFETY: the words' bytes, as many as there are, while the words live.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), f.len()) };
+            f.write(bytes).unwrap();
+            bytes.to_vec()
+        };
+        // (a fold keeps its segment's read checks: those of records without them and of sections are
+        // the same bytes, and the fold of records with them keeps them)
+        let (fa, fb, fc) = (fold(&a), fold(&b), fold(&c));
+        assert!(fc == fb, "a fold of records and one of sections differ ({d} dimensions)");
+        assert!(fa[..8] == *b"PROVEN09" && fb[..8] == *b"PROVEN08", "a fold keeps the read checks it had");
+        for bytes in [&fa, &fb] {
+            let folded = aligned(bytes);
+            let f = segment(&folded);
+            assert!(f.records().is_some() && Segment::row_sections(bytes).iter().any(|s| s.0 == "codes0") && f.rows() == n, "a fold keeps records, and the first level again in sections of its own");
+            assert_eq!(f.check_kind(), if bytes == &fa { a.check_kind() } else { proven::CheckKind::None });
+        }
+        let (folded_a, folded_b) = (aligned(&fa), aligned(&fb));
+        let (f, g) = (segment(&folded_a), segment(&folded_b));
+        for q in rows.chunks_exact(d).step_by(691) {
+            let x = key(f.search(q, 10, f.lists() / 4, Tolerance::default(), None, &mut scratch));
+            assert!(scratch.damage().is_none());
+            let y = key(g.search(q, 10, g.lists() / 4, Tolerance::default(), None, &mut scratch));
+            assert_eq!(x, y, "folds with and without read checks answer the same ({d} dimensions)");
+        }
+    }
+}
+

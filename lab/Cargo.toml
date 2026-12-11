@@ -9,6 +9,7 @@ pages = ["proven/pages"]
 
 [dependencies]
 memmap2 = "0.9"
+rayon = "1.10"
 proven = { path = ".." }
 
 [profile.release]

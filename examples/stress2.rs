@@ -80,7 +80,7 @@ fn main() {
                 let query = &qv[qi][..];
                 let kk = if perturb >= 0.0 { k } else { k + 1 };
                 let mut count = |share: f64, hedge: f64, s: &mut Scratch| -> (usize, usize) {
-                    let t = Tail { share, hedge };
+                    let t = Tail { share, hedge, half_basis: true };
                     let hits = if nb < n { seg.search_also(query, kk, pr, Tolerance::default(), include, t, &[(&extra, None)], s) } else { seg.search_with(query, kk, pr, Tolerance::default(), include, t, s) };
                     for h in &hits {
                         let td = dist(&rows[h.id as usize * d..][..d], query);

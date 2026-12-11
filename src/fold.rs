@@ -3,9 +3,9 @@
 //! the new segment bounds every row exactly as the old one and the added rows did; the added rows
 //! gain what only a segment gives them (sketches, and one store to read).
 
-use crate::build::{bytes_of, layout};
+use crate::build::{bytes_of, first_at, layout, row_at, Layout};
 use crate::scan::Extra;
-use crate::{Segment, FIXED, MAGIC};
+use crate::{Segment, FIXED};
 
 /// Where a row of a folded segment came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,9 +48,15 @@ impl<'s> Segment<'s> {
         let mut sk_off = vec![0u64; lists + 1];
         (0..lists).for_each(|l| sk_off[l + 1] = sk_off[l] + if sk > 0 { (off[l + 1] - off[l]).div_ceil(16) } else { 0 });
         let widths: Vec<usize> = self.levels.iter().map(|l| l.hi - l.lo).collect();
+        let bits: Vec<usize> = self.levels.iter().map(|l| l.bits).collect();
         let dp = widths.iter().sum::<usize>() as u64;
-        let head = [MAGIC, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
-        let (words, len) = layout(head, &widths, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128));
+        let head = [0, rows.len() as u64, self.d as u64, dp, lists as u64, self.cd as u64, widths.len() as u64, self.metric as u64];
+        // (rows in records where there are sketches, the first level again in sections of its own,
+        // as the build lays them out: a segment of the format before, without them, is folded into
+        // this one; read checks of the segment's kind, so a fold keeps its format: PROVEN08 stays
+        // PROVEN08)
+        let laid = if sk > 0 { Layout::FirstTwice } else { Layout::Sections };
+        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), laid, self.check_kind());
         Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len }
     }
 }
@@ -67,6 +73,10 @@ impl Fold<'_> {
     pub fn rows(&self) -> usize {
         self.rows.len()
     }
+    /// As `Segment::off`, for the segment planned: its rows of list i at places off[i]..off[i + 1].
+    pub fn off(&self) -> &[u64] {
+        &self.off
+    }
     pub fn source(&self, i: usize) -> Source {
         match self.rows[i] {
             (0, r) => Source::Built(r as usize),
@@ -74,9 +84,27 @@ impl Fold<'_> {
         }
     }
 
-    /// Writes the segment into `out`, which is `len()` bytes, zeroed.
-    pub fn write(&self, out: &mut [u8]) {
+    /// The read checks the new segment keeps: the old one's (`Segment::check_kind`).
+    pub fn check_kind(&self) -> crate::CheckKind {
+        self.seg.check_kind()
+    }
+
+    /// Writes the segment into `out`, which is `len()` bytes, zeroed. Where the segment keeps read
+    /// checks (`check_kind`), `out` must be aligned to 8 bytes, as they are made from a view of it:
+    /// an error (of kind `InvalidInput`) otherwise, with nothing written.
+    pub fn write(&self, out: &mut [u8]) -> std::io::Result<()> {
+        self.write_with(out, || {})
+    }
+
+    /// `write`, calling `every` after each 8,192 rows written (and each 8,192 sketch lanes): a
+    /// host that must answer a cancel or a termination in time checks for it there. If `every`
+    /// does not return (it unwinds), `out` holds part of a segment, to be thrown away.
+    pub fn write_with(&self, out: &mut [u8], mut every: impl FnMut()) -> std::io::Result<()> {
+        const EVERY: usize = 1 << 13;
         assert_eq!(out.len(), self.len, "the planned length");
+        if crate::checked_magic(self.words[0]) && out.as_ptr() as usize % 8 != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a segment with read checks is written to a buffer aligned to 8 bytes (its checks are made from a view of it)"));
+        }
         let (seg, nl, lists) = (self.seg, self.seg.levels.len(), self.seg.lists());
         let start = |section: usize| self.words[FIXED + 2 * section] as usize;
         let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
@@ -88,14 +116,19 @@ impl Fold<'_> {
         out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&self.sk_off));
         let bmax = self.added.iter().fold(seg.bmax, |m, e| m.max(e.bmax));
         for (p, &(b, r)) in self.rows.iter().enumerate() {
+            if p % EVERY == EVERY - 1 {
+                every();
+            }
             let r = r as usize;
             let id = if b == 0 { seg.ids[r] } else { self.added[b as usize - 1].ids[r] };
             out[start(6) + 8 * p..][..8].copy_from_slice(&id.to_ne_bytes());
             for (li, l) in seg.levels.iter().enumerate() {
-                let w = l.hi - l.lo;
-                let (codes, meta) = if b == 0 { (&l.codes[r * w..][..w], l.meta[r]) } else { let e = self.added[b as usize - 1]; (&e.codes[li][r * w..][..w], e.meta[li][r]) };
-                out[start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(codes));
-                out[start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&meta));
+                let w = l.bytes(); // (packed as the segment packs them, the added rows' too)
+                let (codes, meta) = if b == 0 { (l.row(r), *l.num(r)) } else { let e = self.added[b as usize - 1]; (&e.codes[li][r * w..][..w], e.meta[li][r]) };
+                for (codes_at, numbers_at) in std::iter::once(row_at(&self.words, li, p)).chain(first_at(&self.words, li, p)) {
+                    out[codes_at..][..w].copy_from_slice(bytes_of(codes));
+                    out[numbers_at..][..16].copy_from_slice(bytes_of(&meta));
+                }
             }
         }
         let mut units = [0f64; 4];
@@ -116,10 +149,14 @@ impl Fold<'_> {
             let numbers: Vec<[f64; 4]> = self.rows.iter().map(|&(b, r)| if b == 0 { old_numbers(r as usize) } else { self.added[b as usize - 1].sketch_numbers[r as usize].map(|x| x as f64) }).collect();
             let top = |k: usize| numbers.iter().fold(0f64, |m, v| m.max(v[k].abs())).max(f32::MIN_POSITIVE as f64);
             units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
-            let blocks = start(sketch_at + 1);
+            let (blocks, mut lanes) = (start(sketch_at + 1), 0usize);
             for l in 0..lists {
                 let len = (self.off[l + 1] - self.off[l]) as usize;
                 for at in 0..len.div_ceil(16) * 16 {
+                    lanes += 1;
+                    if lanes % EVERY == 0 {
+                        every();
+                    }
                     let block = blocks + (self.sk_off[l] as usize + at / 16) * block_bytes;
                     let raw = if at < len {
                         let p = self.off[l] as usize + at;
@@ -146,5 +183,11 @@ impl Fold<'_> {
         (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), bmax.to_bits(), 0, seg.sketch.as_ref().map_or(0, |s| s.dims as u64));
         (0..4).for_each(|k| words[20 + k] = units[k].to_bits());
         out[..8 * words.len()].copy_from_slice(bytes_of(&words));
+        if crate::checks_at(out) {
+            // ponytail: the rows copied from the old segment are not checked as they are read here,
+            // so bytes damaged there would be sealed with fresh checksums; check them first.
+            crate::check::seal(out, seg.check_kind())?;
+        }
+        Ok(())
     }
 }

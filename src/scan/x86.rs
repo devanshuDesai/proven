@@ -8,7 +8,8 @@
 //! rounds it), so every bound and every kept row is bit for bit what the plain code gives.
 
 use super::{grow, Level, QLevel, QSketch};
-use crate::Sketch;
+use crate::check::{self, Sums};
+use crate::{Sketch, NIBBLE};
 use std::arch::x86_64::*;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -69,12 +70,46 @@ unsafe fn fma16(a: __m512, b: __m512, c: __m512) -> __m512 {
 }
 
 /// A query's int8 weights (16 P of them, none -128) made ready for one kind of kernel, and
-/// <w, row> for four rows of 16 P bytes at once.
+/// <w, row> for four rows of `ROW` bytes at once (16 P int8 codes, or 16 P codes of 4 bits).
 trait Dots<const P: usize> {
+    /// Bytes of a row's codes.
+    const ROW: usize;
     unsafe fn new(w: &[i8]) -> Self;
     /// # Safety
-    /// Each pointer is to 16 P readable bytes.
+    /// Each pointer is to `ROW` readable bytes.
     unsafe fn dots4(&self, rows: [*const i8; 4]) -> __m128i;
+}
+
+/// Four rows' sixteen 32-bit sums each, folded into one sum a row.
+#[inline(always)]
+unsafe fn fold4(a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __m128i {
+    // Fold the four rows' sixteen sums into a 128-bit lane each, then each lane into one sum.
+    let ab = _mm512_add_epi32(_mm512_shuffle_i64x2::<0b01_00_01_00>(a, b), _mm512_shuffle_i64x2::<0b11_10_11_10>(a, b));
+    let cd = _mm512_add_epi32(_mm512_shuffle_i64x2::<0b01_00_01_00>(c, d), _mm512_shuffle_i64x2::<0b11_10_11_10>(c, d));
+    let v = _mm512_add_epi32(_mm512_shuffle_i64x2::<0b10_00_10_00>(ab, cd), _mm512_shuffle_i64x2::<0b11_01_11_01>(ab, cd));
+    let v = _mm512_add_epi32(v, _mm512_shuffle_epi32::<0b01_00_11_10>(v));
+    let v = _mm512_add_epi32(v, _mm512_shuffle_epi32::<0b10_11_00_01>(v));
+    _mm512_castsi512_si128(_mm512_permutexvar_epi32(_mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), v))
+}
+
+/// `len` weights from `p` as 64-byte vectors, the last masked to them (zeros past the last), then
+/// vectors of zeros: as a kernel takes a query's weights, made where it starts (a search under a
+/// sparse filter starts one for every few rows). (Loaded in a loop: built by `array::from_fn`
+/// from a zero-padded copy, it was a call a vector where the kernels add sums as they read.)
+///
+/// # Safety
+/// AVX-512 F and BW; `len` bytes readable from p, `len` at most 64 V.
+#[inline(always)]
+unsafe fn vectors<const V: usize>(p: *const i8, len: usize) -> [__m512i; V] {
+    debug_assert!(len <= 64 * V);
+    let mut v = [_mm512_setzero_si512(); V];
+    let mut c = 0;
+    while 64 * c < len && c < V {
+        let left = len - 64 * c;
+        v[c] = if left >= 64 { _mm512_loadu_si512(p.add(64 * c).cast()) } else { _mm512_maskz_loadu_epi8((1u64 << left) - 1, p.add(64 * c)) };
+        c += 1;
+    }
+    v
 }
 
 /// vpdpbusd multiplies unsigned bytes by signed ones, so a row's codes are moved up by 128 (their
@@ -103,13 +138,12 @@ impl<const P: usize> Vnni<P> {
 }
 
 impl<const P: usize> Dots<P> for Vnni<P> {
+    const ROW: usize = 16 * P;
     #[inline(always)]
     unsafe fn new(w: &[i8]) -> Self {
         assert!(w.len() == 16 * P && P <= 32);
-        let mut padded = [0i8; 512];
-        padded[..w.len()].copy_from_slice(w);
         Vnni {
-            w: std::array::from_fn(|c| _mm512_loadu_si512(padded.as_ptr().add(64 * c).cast())),
+            w: vectors(w.as_ptr(), 16 * P),
             tail: if P % 4 == 0 { !0 } else { (1u64 << (16 * (P % 4))) - 1 },
             bias: _mm_set1_epi32(128 * w.iter().map(|&x| x as i32).sum::<i32>()),
         }
@@ -117,15 +151,111 @@ impl<const P: usize> Dots<P> for Vnni<P> {
 
     #[inline(always)]
     unsafe fn dots4(&self, rows: [*const i8; 4]) -> __m128i {
+        _mm_sub_epi32(fold4(self.row(rows[0]), self.row(rows[1]), self.row(rows[2]), self.row(rows[3])), self.bias)
+    }
+}
+
+/// A level of 4 bits on vpdpbusd: its nibbles are unsigned bytes already, so each 64 bytes of a
+/// row are taken apart by a mask (its low nibbles: coordinates of the first half, in order) and a
+/// shift and the mask (its high ones: the second half's), each multiplied by its half of the
+/// weights, and `NIBBLE` sum(w) is taken off the end. Exact for any bytes.
+struct Vnni4<const P: usize> {
+    lo: [__m512i; 4], // the first half's weights, 64 at a time, zeros past the last
+    hi: [__m512i; 4], // the second half's
+    tail: __mmask64,  // the bytes of the last 64 that are the row's, if 8 P is not a multiple of 64
+    bias: __m128i,    // NIBBLE sum(w)
+}
+
+impl<const P: usize> Vnni4<P> {
+    /// One row's sixteen partial sums (moved up by NIBBLE sum(w)).
+    #[inline(always)]
+    unsafe fn row(&self, p: *const i8) -> __m512i {
+        let low = _mm512_set1_epi8(15);
+        let mut s = _mm512_setzero_si512();
+        for c in 0..8 * P / 64 {
+            let x = _mm512_loadu_si512(p.add(64 * c).cast());
+            s = _mm512_dpbusd_epi32(s, _mm512_and_si512(x, low), self.lo[c]);
+            s = _mm512_dpbusd_epi32(s, _mm512_and_si512(_mm512_srli_epi16::<4>(x), low), self.hi[c]);
+        }
+        if 8 * P % 64 != 0 {
+            // (a masked load reads nothing past the row; the bytes it leaves meet zero weights)
+            let x = _mm512_maskz_loadu_epi8(self.tail, p.add(8 * P / 64 * 64));
+            s = _mm512_dpbusd_epi32(s, _mm512_and_si512(x, low), self.lo[8 * P / 64]);
+            s = _mm512_dpbusd_epi32(s, _mm512_and_si512(_mm512_srli_epi16::<4>(x), low), self.hi[8 * P / 64]);
+        }
+        s
+    }
+}
+
+impl<const P: usize> Dots<P> for Vnni4<P> {
+    const ROW: usize = 8 * P;
+    #[inline(always)]
+    unsafe fn new(w: &[i8]) -> Self {
+        assert!(w.len() == 16 * P && P <= 32 && P % 2 == 0);
+        Vnni4 {
+            lo: vectors(w.as_ptr(), 8 * P),
+            hi: vectors(w.as_ptr().add(8 * P), 8 * P),
+            tail: if 8 * P % 64 == 0 { !0 } else { (1u64 << (8 * P % 64)) - 1 },
+            bias: _mm_set1_epi32(NIBBLE * w.iter().map(|&x| x as i32).sum::<i32>()),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn dots4(&self, rows: [*const i8; 4]) -> __m128i {
+        _mm_sub_epi32(fold4(self.row(rows[0]), self.row(rows[1]), self.row(rows[2]), self.row(rows[3])), self.bias)
+    }
+}
+
+/// A level of 4 bits on vpmaddubsw: the nibbles (unsigned) times the weights (signed), a pair at
+/// most 2 x 15 x 128 = 3840 in 16 bits, then summed in 32. Taken apart as `Vnni4` takes them, 32
+/// bytes at a time.
+struct Avx2Four<const P: usize> {
+    lo: [__m256i; 8], // the first half's weights, 32 at a time (the last 16 in a low half if 8 P is not a multiple of 32)
+    hi: [__m256i; 8],
+    bias: __m128i,
+}
+
+impl<const P: usize> Avx2Four<P> {
+    /// One row's eight partial sums (moved up by NIBBLE sum(w)).
+    #[inline(always)]
+    unsafe fn row(&self, p: *const i8) -> __m256i {
+        let (ones, low) = (_mm256_set1_epi16(1), _mm256_set1_epi8(15));
+        let mut s = _mm256_setzero_si256();
+        for c in 0..8 * P / 32 {
+            let x = _mm256_loadu_si256(p.add(32 * c).cast());
+            s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(x, low), self.lo[c]), ones));
+            s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16::<4>(x), low), self.hi[c]), ones));
+        }
+        if 8 * P % 32 != 0 {
+            let (x, c, low) = (_mm_loadu_si128(p.add(8 * P / 32 * 32).cast()), 8 * P / 32, _mm_set1_epi8(15));
+            let a = _mm_madd_epi16(_mm_maddubs_epi16(_mm_and_si128(x, low), _mm256_castsi256_si128(self.lo[c])), _mm_set1_epi16(1));
+            let b = _mm_madd_epi16(_mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16::<4>(x), low), _mm256_castsi256_si128(self.hi[c])), _mm_set1_epi16(1));
+            s = _mm256_add_epi32(s, _mm256_zextsi128_si256(_mm_add_epi32(a, b)));
+        }
+        s
+    }
+}
+
+impl<const P: usize> Dots<P> for Avx2Four<P> {
+    const ROW: usize = 8 * P;
+    #[inline(always)]
+    unsafe fn new(w: &[i8]) -> Self {
+        assert!(w.len() == 16 * P && P <= 32 && P % 2 == 0);
+        let (mut lo, mut hi) = ([0i8; 256], [0i8; 256]);
+        lo[..8 * P].copy_from_slice(&w[..8 * P]);
+        hi[..8 * P].copy_from_slice(&w[8 * P..]);
+        Avx2Four {
+            lo: std::array::from_fn(|c| _mm256_loadu_si256(lo.as_ptr().add(32 * c).cast())),
+            hi: std::array::from_fn(|c| _mm256_loadu_si256(hi.as_ptr().add(32 * c).cast())),
+            bias: _mm_set1_epi32(NIBBLE * w.iter().map(|&x| x as i32).sum::<i32>()),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn dots4(&self, rows: [*const i8; 4]) -> __m128i {
         let (a, b, c, d) = (self.row(rows[0]), self.row(rows[1]), self.row(rows[2]), self.row(rows[3]));
-        // Fold the four rows' sixteen sums into a 128-bit lane each, then each lane into one sum.
-        let ab = _mm512_add_epi32(_mm512_shuffle_i64x2::<0b01_00_01_00>(a, b), _mm512_shuffle_i64x2::<0b11_10_11_10>(a, b));
-        let cd = _mm512_add_epi32(_mm512_shuffle_i64x2::<0b01_00_01_00>(c, d), _mm512_shuffle_i64x2::<0b11_10_11_10>(c, d));
-        let v = _mm512_add_epi32(_mm512_shuffle_i64x2::<0b10_00_10_00>(ab, cd), _mm512_shuffle_i64x2::<0b11_01_11_01>(ab, cd));
-        let v = _mm512_add_epi32(v, _mm512_shuffle_epi32::<0b01_00_11_10>(v));
-        let v = _mm512_add_epi32(v, _mm512_shuffle_epi32::<0b10_11_00_01>(v));
-        let sums = _mm512_castsi512_si128(_mm512_permutexvar_epi32(_mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), v));
-        _mm_sub_epi32(sums, self.bias)
+        let s = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+        _mm_sub_epi32(_mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s)), self.bias)
     }
 }
 
@@ -157,6 +287,7 @@ impl<const P: usize> Avx2<P> {
 }
 
 impl<const P: usize> Dots<P> for Avx2<P> {
+    const ROW: usize = 16 * P;
     #[inline(always)]
     unsafe fn new(w: &[i8]) -> Self {
         assert!(w.len() == 16 * P && P <= 32 && !w.contains(&i8::MIN));
@@ -196,23 +327,24 @@ unsafe fn numbers_of(meta: [*const [f32; 4]; 4]) -> [__m128; 4] {
 /// `first_level_c` four rows at a time, as the NEON kernel does it: a run's last few rows are done
 /// as its last four, the ones already reported left out; runs shorter than four go a row at a time.
 #[inline(always)]
-unsafe fn first_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && TWO == !q.fine.is_empty());
+unsafe fn first_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), fresh: &mut impl FnMut(usize)) {
+    assert!(q.w.len() == 16 * P && l.bytes() == 16 * P && TWO == !q.fine.is_empty());
     let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
     let (scale, fine_scale, half, norm, rest, cuts) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.fine_scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest), _mm_set1_ps(cut));
     for run in runs {
-        assert!(run.start <= run.end && run.end <= l.meta.len());
+        assert!(run.start <= run.end && run.end <= l.n);
         let mut r = run.start; // rows below r are done
         while r < run.end && run.len() >= 4 {
             let g = r.min(run.end - 4); // the four rows g..g + 4 are in the run
             // SAFETY (the caller's, and): rows g..g + 4 exist, 16 P bytes of codes and four floats each.
-            let rows: [*const i8; 4] = std::array::from_fn(|i| l.codes.as_ptr().add((g + i) * 16 * P));
+            let rows: [*const i8; 4] = std::array::from_fn(|i| l.codes.as_ptr().add((g + i) * l.stride));
             let known = _mm_mul_ps(scale, _mm_cvtepi32_ps(k.dots4(rows)));
             let known = if TWO { fma4(known, fine_scale, _mm_cvtepi32_ps(fine.dots4(rows))) } else { known };
-            let [l1, err, rho, halves] = numbers4(l.meta.as_ptr().add(g));
+            let [l1, err, rho, halves] = if l.mstride == 1 { numbers4(l.meta.as_ptr().add(g)) } else { numbers_of(std::array::from_fn(|i| l.meta.as_ptr().add((g + i) * l.mstride))) };
             let known = fma4(fma4(known, half, l1), norm, err);
             let ub = _mm_sub_ps(fma4(known, rest, rho), halves);
             let pass = _mm_movemask_ps(_mm_cmpge_ps(ub, cuts));
+            (r - g..4).for_each(|i| fresh(g + i));
             if pass != 0 {
                 let (mut u, mut kn) = ([0f32; 4], [0f32; 4]);
                 _mm_storeu_ps(u.as_mut_ptr(), ub);
@@ -224,6 +356,7 @@ unsafe fn first_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Leve
             r = g + 4;
         }
         for r in r..run.end {
+            fresh(r);
             let (ub, known) = super::first_of(l, q, r, q.rest);
             if ub >= cut {
                 keep(r, ub, known);
@@ -234,22 +367,95 @@ unsafe fn first_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Leve
 
 #[target_feature(enable = "avx2")]
 unsafe fn first_level_avx2<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    if q.fine.is_empty() { first_level_with::<P, Avx2<P>, false>(l, runs, q, cut, keep) } else { first_level_with::<P, Avx2<P>, true>(l, runs, q, cut, keep) }
+    let fresh = &mut |_| {};
+    if q.fine.is_empty() { first_level_with::<P, Avx2<P>, false>(l, runs, q, cut, keep, fresh) } else { first_level_with::<P, Avx2<P>, true>(l, runs, q, cut, keep, fresh) }
+}
+
+/// Adds rows' sums (`check::Sums`) as a kernel reads them, its rows' bytes in the first-level
+/// cache then: per row its codes (`N - 1` vectors of 64 bytes, the last masked to `bytes`) and its
+/// four numbers (a vector of their own), each vector one vpdpwssd into its place's lanes and one
+/// addition a row into Fletcher's second sum (`check::wide::Run`), multiplied out every
+/// `check::CHUNK` rows. The rows are a stream (`check::stream`): the k-th row the kernel reads is
+/// unit k, whatever runs they lie in.
+struct Adder<'s, const N: usize> {
+    sums: &'s mut Sums,
+    m: *const u32,
+    tail: __mmask64,
+    run: check::wide::Run<N>,
+    /// Rows added so far.
+    k: usize,
+}
+
+impl<'s, const N: usize> Adder<'s, N> {
+    #[inline(always)]
+    unsafe fn new(sums: &'s mut Sums, bytes: usize) -> Self {
+        assert!(bytes.div_ceil(64) + 1 == N && N > 1);
+        // (a row's N vectors' multipliers, and one more: `check::mults_for`)
+        let m = check::mults(16 * N + 1).as_ptr();
+        Adder { sums, m, tail: if bytes % 64 == 0 { !0 } else { (1u64 << (bytes % 64)) - 1 }, run: check::wide::Run::new(), k: 0 }
+    }
+
+    /// The next row: its codes at `codes`, its numbers at `meta`.
+    #[inline(always)]
+    unsafe fn add(&mut self, codes: *const i8, meta: *const [f32; 4]) {
+        self.run.start(self.k, self.sums, self.m);
+        self.k += 1;
+        for v in 0..N - 1 {
+            let x = if v + 2 < N { _mm512_loadu_si512(codes.add(64 * v).cast()) } else { _mm512_maskz_loadu_epi8(self.tail, codes.add(64 * v)) };
+            self.run.add_vnni(v, x);
+        }
+        self.run.add_vnni(N - 1, _mm512_zextsi128_si512(_mm_loadu_si128(meta.cast())));
+        self.run.next();
+    }
+
+    /// The rows so far into `sums`.
+    #[inline(always)]
+    unsafe fn flush(&mut self) {
+        self.run.flush(self.sums, self.m);
+    }
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
-unsafe fn first_level_vnni<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) {
-    if q.fine.is_empty() { first_level_with::<P, Vnni<P>, false>(l, runs, q, cut, keep) } else { first_level_with::<P, Vnni<P>, true>(l, runs, q, cut, keep) }
+unsafe fn first_level_vnni<const P: usize>(l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: Option<&mut Sums>) {
+    macro_rules! go {
+        ($fresh:expr) => {
+            if q.fine.is_empty() { first_level_with::<P, Vnni<P>, false>(l, runs, q, cut, keep, $fresh) } else { first_level_with::<P, Vnni<P>, true>(l, runs, q, cut, keep, $fresh) }
+        };
+    }
+    match sum {
+        None => go!(&mut |_| {}),
+        Some(sums) => {
+            // (16 P bytes of codes, P at most 24: at most 6 vectors, and one of numbers)
+            macro_rules! summed {
+                ($n:literal) => {{
+                    let mut adder = Adder::<$n>::new(sums, 16 * P);
+                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride)));
+                    adder.flush();
+                }};
+            }
+            match (16 * P).div_ceil(64) {
+                1 => summed!(2),
+                2 => summed!(3),
+                3 => summed!(4),
+                4 => summed!(5),
+                5 => summed!(6),
+                6 => summed!(7),
+                v => unreachable!("a first level of {v} vectors"),
+            }
+        }
+    }
 }
 
 /// `first_level_c` on the kernel `isa` picks; false if it has none (the plain loop is left to do it).
-/// `isa` must not be above the machine's.
-pub(super) fn first_level<const P: usize>(isa: Isa, l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32)) -> bool {
+/// `isa` must not be above the machine's. Where the kernel is AVX-512's, it also adds the sums of
+/// the rows it reads (their codes and numbers, as a stream in the order of `runs`: `check::stream`)
+/// to `sum`, and takes it (leaves None).
+pub(super) fn first_level<const P: usize>(isa: Isa, l: &Level, runs: &[Range<usize>], q: &QLevel, cut: f32, keep: &mut impl FnMut(usize, f32, f32), sum: &mut Option<&mut Sums>) -> bool {
     assert!(isa <= self::isa());
     // SAFETY: the machine has what the kernel is compiled for (asserted).
     unsafe {
         match isa {
-            Isa::Vnni => first_level_vnni::<P>(l, runs, q, cut, keep),
+            Isa::Vnni => first_level_vnni::<P>(l, runs, q, cut, keep, sum.take()),
             Isa::Avx2 => first_level_avx2::<P>(l, runs, q, cut, keep),
             _ => return false,
         }
@@ -260,18 +466,19 @@ pub(super) fn first_level<const P: usize>(isa: Isa, l: &Level, runs: &[Range<usi
 /// `super::first_rows` four rows at a time (the last group padded with its own last row), each
 /// group's numbers gathered and transposed, the arithmetic `first_level_with`'s.
 #[inline(always)]
-unsafe fn first_rows_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && rows.iter().all(|&r| r < l.meta.len()) && TWO == !q.fine.is_empty());
+unsafe fn first_rows_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32), fresh: &mut impl FnMut(usize)) {
+    assert!(q.w.len() == 16 * P && l.bytes() == 16 * P && rows.iter().all(|&r| r < l.n) && TWO == !q.fine.is_empty());
     let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
     let (scale, fine_scale, half, norm, rest) = (_mm_set1_ps(q.scale), _mm_set1_ps(q.fine_scale), _mm_set1_ps(q.half), _mm_set1_ps(q.norm), _mm_set1_ps(q.rest));
     for group in rows.chunks(4) {
         let m = group.len();
         let g: [usize; 4] = std::array::from_fn(|j| group[j.min(m - 1)]);
         // SAFETY (the caller's, and): each row is one of the level's (asserted): 16 P bytes of codes and four floats.
-        let codes = g.map(|r| l.codes.as_ptr().add(r * 16 * P));
+        let codes = g.map(|r| l.codes.as_ptr().add(r * l.stride));
         let known = _mm_mul_ps(scale, _mm_cvtepi32_ps(k.dots4(codes)));
         let known = if TWO { fma4(known, fine_scale, _mm_cvtepi32_ps(fine.dots4(codes))) } else { known };
-        let [l1, err, rho, halves] = numbers_of(g.map(|r| l.meta.as_ptr().add(r)));
+        let [l1, err, rho, halves] = numbers_of(g.map(|r| l.meta.as_ptr().add(r * l.mstride)));
+        group.iter().for_each(|&r| fresh(r));
         let known = fma4(fma4(known, half, l1), norm, err);
         let ub = _mm_sub_ps(fma4(known, rest, rho), halves);
         let (mut u, mut kn) = ([0f32; 4], [0f32; 4]);
@@ -285,21 +492,50 @@ unsafe fn first_rows_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level
 
 #[target_feature(enable = "avx2")]
 unsafe fn first_rows_avx2<const P: usize>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
-    if q.fine.is_empty() { first_rows_with::<P, Avx2<P>, false>(l, rows, q, each) } else { first_rows_with::<P, Avx2<P>, true>(l, rows, q, each) }
+    let fresh = &mut |_| {};
+    if q.fine.is_empty() { first_rows_with::<P, Avx2<P>, false>(l, rows, q, each, fresh) } else { first_rows_with::<P, Avx2<P>, true>(l, rows, q, each, fresh) }
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
-unsafe fn first_rows_vnni<const P: usize>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) {
-    if q.fine.is_empty() { first_rows_with::<P, Vnni<P>, false>(l, rows, q, each) } else { first_rows_with::<P, Vnni<P>, true>(l, rows, q, each) }
+unsafe fn first_rows_vnni<const P: usize>(l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32), sum: Option<&mut Sums>) {
+    macro_rules! go {
+        ($fresh:expr) => {
+            if q.fine.is_empty() { first_rows_with::<P, Vnni<P>, false>(l, rows, q, each, $fresh) } else { first_rows_with::<P, Vnni<P>, true>(l, rows, q, each, $fresh) }
+        };
+    }
+    match sum {
+        None => go!(&mut |_| {}),
+        Some(sums) => {
+            // (as `first_level_vnni`: rows as a stream, in the order given)
+            macro_rules! summed {
+                ($n:literal) => {{
+                    let mut adder = Adder::<$n>::new(sums, 16 * P);
+                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride)));
+                    adder.flush();
+                }};
+            }
+            match (16 * P).div_ceil(64) {
+                1 => summed!(2),
+                2 => summed!(3),
+                3 => summed!(4),
+                4 => summed!(5),
+                5 => summed!(6),
+                6 => summed!(7),
+                v => unreachable!("a first level of {v} vectors"),
+            }
+        }
+    }
 }
 
-/// `super::first_rows` on the kernel `isa` picks; false if it has none.
-pub(super) fn first_rows<const P: usize>(isa: Isa, l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32)) -> bool {
+/// `super::first_rows` on the kernel `isa` picks; false if it has none. Where the kernel is
+/// AVX-512's, it also adds the sums of the rows it reads (codes and numbers, a stream in the order
+/// given) to `sum`, and takes it.
+pub(super) fn first_rows<const P: usize>(isa: Isa, l: &Level, rows: &[usize], q: &QLevel, each: &mut impl FnMut(usize, f32, f32), sum: &mut Option<&mut Sums>) -> bool {
     assert!(isa <= self::isa());
     // SAFETY: the machine has what the kernel is compiled for (asserted).
     unsafe {
         match isa {
-            Isa::Vnni => first_rows_vnni::<P>(l, rows, q, each),
+            Isa::Vnni => first_rows_vnni::<P>(l, rows, q, each, sum.take()),
             Isa::Avx2 => first_rows_avx2::<P>(l, rows, q, each),
             _ => return false,
         }
@@ -307,35 +543,63 @@ pub(super) fn first_rows<const P: usize>(isa: Isa, l: &Level, rows: &[usize], q:
     true
 }
 
+/// Centres ahead of the four ranked that `rank_with` asks for. (On Cohere's 15,627 centres of 128
+/// bytes, from memory: 194 us to rank them without, 146 with; 16 to 256 ahead all did about as well
+/// from memory, and from 128 on worse from cache.)
+const RANK_AHEAD: usize = 64;
+
 /// `rank_c` four centres at a time (the last four overlapping the ones before if need be).
 #[inline(always)]
-unsafe fn rank_with<const P: usize, K: Dots<P>>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
+unsafe fn rank_with<const P: usize, K: Dots<P>>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], fresh: &mut impl FnMut(usize)) {
     assert!(w.len() == 16 * P && cent.codes.len() == cent.meta.len() * 16 * P && out.len() == cent.meta.len() && out.len() >= 4);
     let (k, scales) = (K::new(w), _mm_set1_ps(scale));
+    let (codes, meta) = (cent.codes.as_ptr().cast::<u8>(), cent.meta.as_ptr().cast::<u8>());
     let mut done = 0;
     while done < out.len() {
         let g = done.min(out.len() - 4);
+        // (the centres a few KB on asked for now: read in order from memory, the machine's own
+        // prefetching left a search waiting on them, the more so with the sums' work between; a
+        // prefetch does not fault, and past the end asks for nothing)
+        for o in (0..64 * P).step_by(64) {
+            _mm_prefetch::<_MM_HINT_T0>(codes.wrapping_add((g + RANK_AHEAD) * 16 * P + o).cast());
+        }
+        _mm_prefetch::<_MM_HINT_T0>(meta.wrapping_add((g + RANK_AHEAD) * 16).cast());
         // SAFETY: centres g..g + 4 exist (16 P bytes and four floats each), as do out[g..g + 4].
         let dots = k.dots4(std::array::from_fn(|i| cent.codes.as_ptr().add((g + i) * 16 * P)));
         let m = cent.meta.as_ptr().add(g);
         let halves = _mm_setr_ps((*m)[3], (*m.add(1))[3], (*m.add(2))[3], (*m.add(3))[3]);
         _mm_storeu_ps(out.as_mut_ptr().add(g), _mm_sub_ps(_mm_mul_ps(scales, _mm_cvtepi32_ps(dots)), halves));
+        (done - g..4).for_each(|i| fresh(g + i));
         done = g + 4;
     }
 }
 
 #[target_feature(enable = "avx2")]
 unsafe fn rank_avx2<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
-    rank_with::<P, Avx2<P>>(cent, w, scale, out)
+    rank_with::<P, Avx2<P>>(cent, w, scale, out, &mut |_| {})
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
-unsafe fn rank_vnni<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) {
-    rank_with::<P, Vnni<P>>(cent, w, scale, out)
+unsafe fn rank_vnni<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: Option<&mut Sums>) {
+    match sum {
+        None => rank_with::<P, Vnni<P>>(cent, w, scale, out, &mut |_| {}),
+        Some(sums) => {
+            // (16 P bytes of codes, P at most 8: at most 2 vectors, and one of numbers)
+            macro_rules! summed {
+                ($n:literal) => {{
+                    let mut adder = Adder::<$n>::new(sums, 16 * P);
+                    rank_with::<P, Vnni<P>>(cent, w, scale, out, &mut |c: usize| adder.add(cent.codes.as_ptr().add(c * 16 * P), cent.meta.as_ptr().add(c)));
+                    adder.flush();
+                }};
+            }
+            if P <= 4 { summed!(2) } else { summed!(3) }
+        }
+    }
 }
 
 /// `rank_c` on the kernel `isa` picks; false if it has none or there are fewer than four centres.
-pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32, out: &mut [f32]) -> bool {
+/// Where the kernel is AVX-512's, it also adds the centres' sums to `sum`, and takes it.
+pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32, out: &mut [f32], sum: &mut Option<&mut Sums>) -> bool {
     assert!(isa <= self::isa());
     if out.len() < 4 {
         return false;
@@ -343,8 +607,132 @@ pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32,
     // SAFETY: the machine has what the kernel is compiled for (asserted).
     unsafe {
         match isa {
-            Isa::Vnni => rank_vnni::<P>(cent, w, scale, out),
+            Isa::Vnni => rank_vnni::<P>(cent, w, scale, out, sum.take()),
             Isa::Avx2 => rank_avx2::<P>(cent, w, scale, out),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `super::Lead`'s bound for every centre into each row's `ub` (padded to sixteen, as `half` and
+/// `rest` are), and for each row the centre whose bound is highest (the first of equals). A row is
+/// (w, scale, sw). The centres go by in chunks of 32 blocks (36 KB), each read for every row before
+/// the next, so many rows read them from memory once; each row's bounds are computed alike
+/// whatever the other rows.
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn lead_bounds_vnni(blocks: &[u8], half: &[f32], rest: &[f32], rows: &[(&[i8], f32, f32)], ubs: &mut [Vec<f32>]) -> Vec<usize> {
+    const G: usize = super::LEAD / 4;
+    const CHUNK: usize = 32;
+    let n = half.len();
+    assert!(n > 0 && n % 16 == 0 && rest.len() == n && blocks.len() == n * super::LEAD && ubs.len() == rows.len());
+    assert!(ubs.iter().all(|ub| ub.len() == n) && rows.iter().all(|r| r.0.len() > super::LEAD));
+    let mut state = vec![(_mm512_set1_ps(f32::NEG_INFINITY), _mm512_setzero_si512()); rows.len()];
+    for c0 in (0..n / 16).step_by(CHUNK) {
+        for ((&(w, scale, sw), ub), (best, at)) in rows.iter().zip(ubs.iter_mut()).zip(state.iter_mut()) {
+            // four of w's bytes in every lane, for each four coordinates; and 128 sum(w), which
+            // moving the codes up by 128 adds to every sum
+            let ws: [__m512i; G] = std::array::from_fn(|g| _mm512_set1_epi32(i32::from_le_bytes(std::array::from_fn(|j| w[4 * g + j] as u8))));
+            let bias = _mm512_set1_epi32(128 * w[..super::LEAD].iter().map(|&x| x as i32).sum::<i32>());
+            let (scales, sws) = (_mm512_set1_ps(scale), _mm512_set1_ps(sw));
+            for b in c0..(c0 + CHUNK).min(n / 16) {
+                // SAFETY: block b's 16 LEAD bytes and centres 16 b..16 b + 16 of `half`, `rest` and `ub` exist (asserted).
+                let p = blocks.as_ptr().add(b * 16 * super::LEAD);
+                let (mut s0, mut s1) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+                for g in (0..G).step_by(2) {
+                    s0 = _mm512_dpbusd_epi32(s0, _mm512_loadu_si512(p.add(64 * g).cast()), ws[g]);
+                    s1 = _mm512_dpbusd_epi32(s1, _mm512_loadu_si512(p.add(64 * g + 64).cast()), ws[g + 1]);
+                }
+                let dots = _mm512_sub_epi32(_mm512_add_epi32(s0, s1), bias);
+                let r = _mm512_sub_ps(_mm512_mul_ps(scales, _mm512_cvtepi32_ps(dots)), _mm512_loadu_ps(half.as_ptr().add(16 * b)));
+                let u = _mm512_fmadd_ps(sws, _mm512_loadu_ps(rest.as_ptr().add(16 * b)), r);
+                _mm512_storeu_ps(ub.as_mut_ptr().add(16 * b), u);
+                let up = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(u, *best);
+                *best = _mm512_mask_blend_ps(up, *best, u);
+                *at = _mm512_mask_blend_epi32(up, *at, _mm512_set1_epi32(b as i32));
+            }
+        }
+    }
+    state
+        .iter()
+        .map(|&(best, at)| {
+            let (mut bv, mut bb) = ([0f32; 16], [0i32; 16]);
+            _mm512_storeu_ps(bv.as_mut_ptr(), best);
+            _mm512_storeu_si512(bb.as_mut_ptr().cast(), at);
+            (0..16).map(|i| (bv[i], 16 * bb[i] as usize + i)).fold((f32::NEG_INFINITY, 0), |m, (v, l)| if v > m.0 || (v == m.0 && l < m.1) { (v, l) } else { m }).1
+        })
+        .collect()
+}
+
+/// Pushes (0, l) for each centre l below `lists` whose bound in `ub` is at least `bar`, in order.
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn lead_over_vnni(ub: &[f32], lists: usize, bar: f32, out: &mut Vec<(f32, usize)>) {
+    let bars = _mm512_set1_ps(bar);
+    for b in 0..ub.len() / 16 {
+        // SAFETY: ub[16 b..16 b + 16] exist.
+        let mut m = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(_mm512_loadu_ps(ub.as_ptr().add(16 * b)), bars);
+        while m != 0 {
+            let l = 16 * b + m.trailing_zeros() as usize;
+            if l < lists {
+                out.push((0.0, l));
+            }
+            m &= m - 1;
+        }
+    }
+}
+
+/// `lead_bounds_vnni`; only on a machine with the kernel (`isa` is `Vnni`).
+pub(super) fn lead_bounds(blocks: &[u8], half: &[f32], rest: &[f32], rows: &[(&[i8], f32, f32)], ubs: &mut [Vec<f32>]) -> Vec<usize> {
+    assert!(isa() == Isa::Vnni);
+    // SAFETY: the machine has what the kernel is compiled for (asserted).
+    unsafe { lead_bounds_vnni(blocks, half, rest, rows, ubs) }
+}
+
+/// `lead_over_vnni`; only on a machine with the kernel (`isa` is `Vnni`).
+pub(super) fn lead_over(ub: &[f32], lists: usize, bar: f32, out: &mut Vec<(f32, usize)>) {
+    assert!(isa() == Isa::Vnni);
+    // SAFETY: the machine has what the kernel is compiled for (asserted).
+    unsafe { lead_over_vnni(ub, lists, bar, out) }
+}
+
+/// `super::rank_some` four centres at a time, wherever they lie (the last group padded with its
+/// own last), each as `rank_with` computes it.
+#[inline(always)]
+unsafe fn rank_some_with<const P: usize, K: Dots<P>>(cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) {
+    assert!(w.len() == 16 * P && cent.codes.len() == cent.meta.len() * 16 * P && order.iter().all(|o| o.1 < cent.meta.len()));
+    let (k, scales) = (K::new(w), _mm_set1_ps(scale));
+    for group in order.chunks_mut(4) {
+        let m = group.len();
+        let g: [usize; 4] = std::array::from_fn(|j| group[j.min(m - 1)].1);
+        // SAFETY: each is one of the centres (asserted): 16 P bytes and four floats.
+        let dots = k.dots4(g.map(|c| cent.codes.as_ptr().add(c * 16 * P)));
+        let halves = _mm_setr_ps(cent.meta[g[0]][3], cent.meta[g[1]][3], cent.meta[g[2]][3], cent.meta[g[3]][3]);
+        let mut reach = [0f32; 4];
+        _mm_storeu_ps(reach.as_mut_ptr(), _mm_sub_ps(_mm_mul_ps(scales, _mm_cvtepi32_ps(dots)), halves));
+        for j in 0..m {
+            group[j].0 = -reach[j];
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn rank_some_avx2<const P: usize>(cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) {
+    rank_some_with::<P, Avx2<P>>(cent, w, scale, order)
+}
+
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn rank_some_vnni<const P: usize>(cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) {
+    rank_some_with::<P, Vnni<P>>(cent, w, scale, order)
+}
+
+/// `super::rank_some` on the kernel `isa` picks; false if it has none.
+pub(super) fn rank_some<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32, order: &mut [(f32, usize)]) -> bool {
+    assert!(isa <= self::isa());
+    // SAFETY: the machine has what the kernel is compiled for (asserted).
+    unsafe {
+        match isa {
+            Isa::Vnni => rank_some_vnni::<P>(cent, w, scale, order),
+            Isa::Avx2 => rank_some_avx2::<P>(cent, w, scale, order),
             _ => return false,
         }
     }
@@ -354,21 +742,22 @@ pub(super) fn rank<const P: usize>(isa: Isa, cent: &Level, w: &[i8], scale: f32,
 /// `next_level_with`, the survivors' dot products four at a time (the last group padded with
 /// its own last row) and each survivor then grown by `grow` as the plain loop grows it.
 #[inline(always)]
-unsafe fn next_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    assert!(q.w.len() == 16 * P && l.codes.len() == l.meta.len() * 16 * P && TWO == !q.fine.is_empty());
+unsafe fn next_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>, fresh: &mut impl FnMut(usize)) {
+    assert!(q.w.len() == 16 * P && l.hi - l.lo == 16 * P && l.bytes() == K::ROW && TWO == !q.fine.is_empty());
     let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
     let (n, mut kept, mut i) = (alive.len(), 0, 0);
     while i < n {
         let m = (n - i).min(4);
         let group: [(f32, usize, f32); 4] = std::array::from_fn(|j| alive[i + j.min(m - 1)]);
-        assert!(group.iter().all(|a| a.1 < l.meta.len()));
-        // SAFETY: each row is one of the level's (asserted): 16 P bytes of codes.
-        let codes = group.map(|a| l.codes.as_ptr().add(a.1 * 16 * P));
+        assert!(group.iter().all(|a| a.1 < l.n));
+        // SAFETY: each row is one of the level's (asserted): `ROW` bytes of codes.
+        let codes = group.map(|a| l.codes.as_ptr().add(a.1 * l.stride));
         let (mut dots, mut fines) = ([0i32; 4], [0i32; 4]);
         _mm_storeu_si128(dots.as_mut_ptr().cast(), k.dots4(codes));
         if TWO {
             _mm_storeu_si128(fines.as_mut_ptr().cast(), fine.dots4(codes));
         }
+        group[..m].iter().for_each(|a| fresh(a.1));
         for j in 0..m {
             let (_, r, known) = group[j];
             let (ub, known) = grow(l, q, r, known, dots[j], fines[j]);
@@ -382,21 +771,67 @@ unsafe fn next_level_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level
 
 #[target_feature(enable = "avx2")]
 unsafe fn next_level_avx2<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    if q.fine.is_empty() { next_level_with::<P, Avx2<P>, false>(l, q, cut, alive) } else { next_level_with::<P, Avx2<P>, true>(l, q, cut, alive) }
+    let fresh = &mut |_| {};
+    match (l.bits == 4, q.fine.is_empty()) {
+        (false, true) => next_level_with::<P, Avx2<P>, false>(l, q, cut, alive, fresh),
+        (false, false) => next_level_with::<P, Avx2<P>, true>(l, q, cut, alive, fresh),
+        (true, true) => next_level_with::<P, Avx2Four<P>, false>(l, q, cut, alive, fresh),
+        (true, false) => next_level_with::<P, Avx2Four<P>, true>(l, q, cut, alive, fresh),
+    }
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
-unsafe fn next_level_vnni<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
-    if q.fine.is_empty() { next_level_with::<P, Vnni<P>, false>(l, q, cut, alive) } else { next_level_with::<P, Vnni<P>, true>(l, q, cut, alive) }
+unsafe fn next_level_vnni<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>, sum: Option<&mut Sums>) {
+    macro_rules! go {
+        ($fresh:expr) => {
+            match (l.bits == 4, q.fine.is_empty()) {
+                (false, true) => next_level_with::<P, Vnni<P>, false>(l, q, cut, alive, $fresh),
+                (false, false) => next_level_with::<P, Vnni<P>, true>(l, q, cut, alive, $fresh),
+                (true, true) => next_level_with::<P, Vnni4<P>, false>(l, q, cut, alive, $fresh),
+                (true, false) => next_level_with::<P, Vnni4<P>, true>(l, q, cut, alive, $fresh),
+            }
+        };
+    }
+    match sum {
+        None => go!(&mut |_| {}),
+        Some(sums) => {
+            // (as `first_level_vnni`: the survivors as a stream, in their order before the level;
+            // a level's codes are 512 bytes at most, 8 vectors, and one of numbers)
+            macro_rules! summed {
+                ($n:literal) => {{
+                    let mut adder = Adder::<$n>::new(sums, l.bytes());
+                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride)));
+                    adder.flush();
+                }};
+            }
+            match l.bytes().div_ceil(64) {
+                1 => summed!(2),
+                2 => summed!(3),
+                3 => summed!(4),
+                4 => summed!(5),
+                5 => summed!(6),
+                6 => summed!(7),
+                7 => summed!(8),
+                8 => summed!(9),
+                v => unreachable!("a level of {v} vectors"),
+            }
+        }
+    }
 }
 
-/// `next_level` for a level of 16 P coordinates on the kernel `isa` picks; false if it has none.
-pub(super) fn next_level<const P: usize>(isa: Isa, l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) -> bool {
+/// `next_level` for a level of 16 P coordinates (int8, or of 4 bits if P is even) on the kernel
+/// `isa` picks; false if it has none. Where the kernel is AVX-512's, it also adds the sums of the
+/// rows it reads (codes and numbers, a stream in the order `alive` has them first) to `sum`, and
+/// takes it.
+pub(super) fn next_level<const P: usize>(isa: Isa, l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>, sum: &mut Option<&mut Sums>) -> bool {
     assert!(isa <= self::isa());
+    if l.bits == 4 && P % 2 != 0 {
+        return false;
+    }
     // SAFETY: the machine has what the kernel is compiled for (asserted).
     unsafe {
         match isa {
-            Isa::Vnni => next_level_vnni::<P>(l, q, cut, alive),
+            Isa::Vnni => next_level_vnni::<P>(l, q, cut, alive, sum.take()),
             Isa::Avx2 => next_level_avx2::<P>(l, q, cut, alive),
             _ => return false,
         }
@@ -588,8 +1023,27 @@ pub(super) fn prefetch<const HINT: i32>(at: *const u8) {
 /// loop's, and are added up as it adds them.
 #[target_feature(enable = "avx2,avx512f")]
 unsafe fn rotate_avx512(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    for block in basis.chunks_exact(4 * a.len()) {
+        rotate_block_avx512(block, a, out);
+    }
+}
+
+/// `rotate_avx512` for several rows, each the same A, bit for bit: a block of four rows of the
+/// basis (12 KB at 768 dimensions) is read once from memory for all of them.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn rotate_many_avx512(basis: &[f32], rows: &[&[f32]], outs: &mut [Vec<f64>]) {
+    for block in basis.chunks_exact(4 * rows[0].len()) {
+        for (a, out) in rows.iter().zip(outs.iter_mut()) {
+            rotate_block_avx512(block, a, out);
+        }
+    }
+}
+
+/// One block of `rotate_avx512`: the four sums of four rows of the basis with `a`.
+#[inline(always)]
+unsafe fn rotate_block_avx512(block: &[f32], a: &[f32], out: &mut Vec<f64>) {
     let d = a.len();
-    for block in basis.chunks_exact(4 * d) {
+    {
         let (p, q) = (block.as_ptr(), a.as_ptr());
         let mut s = [_mm512_setzero_ps(); 4];
         let mut j = 0;
@@ -612,8 +1066,26 @@ unsafe fn rotate_avx512(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
 /// `rotate_avx512` with a row's sixteen running sums in two 256-bit registers.
 #[target_feature(enable = "avx2")]
 unsafe fn rotate_avx2(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    for block in basis.chunks_exact(4 * a.len()) {
+        rotate_block_avx2(block, a, out);
+    }
+}
+
+/// `rotate_many_avx512` on `rotate_avx2`'s sums.
+#[target_feature(enable = "avx2")]
+unsafe fn rotate_many_avx2(basis: &[f32], rows: &[&[f32]], outs: &mut [Vec<f64>]) {
+    for block in basis.chunks_exact(4 * rows[0].len()) {
+        for (a, out) in rows.iter().zip(outs.iter_mut()) {
+            rotate_block_avx2(block, a, out);
+        }
+    }
+}
+
+/// One block of `rotate_avx2`.
+#[inline(always)]
+unsafe fn rotate_block_avx2(block: &[f32], a: &[f32], out: &mut Vec<f64>) {
     let d = a.len();
-    for block in basis.chunks_exact(4 * d) {
+    {
         let (p, q) = (block.as_ptr(), a.as_ptr());
         let mut s = [[_mm256_setzero_ps(); 2]; 4];
         let mut j = 0;
@@ -636,7 +1108,110 @@ unsafe fn rotate_avx2(basis: &[f32], a: &[f32], out: &mut Vec<f64>) {
     }
 }
 
+/// `rotate_avx512` on the basis's f16 copy (`super::HalfBasis`): each sixteen entries of a row
+/// widened to f32 (exactly) as they are loaded, then the same sums in the same order, so each
+/// coordinate is bit for bit `super::rotate_half_plain`'s. Half the bytes of the f32 basis.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn rotate_half_avx512(basis: &[u16], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    let mut rest = [0f32; 16];
+    for block in basis.chunks_exact(4 * d) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [_mm512_setzero_ps(); 4];
+        let mut j = 0;
+        // SAFETY: every load is of 16 floats or 16 halves starting at most d - 16 in `a` or a
+        // d-long row of the block.
+        while j + 16 <= d {
+            let av = _mm512_loadu_ps(q.add(j));
+            for (r, s) in s.iter_mut().enumerate() {
+                *s = fma16(*s, _mm512_cvtph_ps(_mm256_loadu_si256(p.add(r * d + j).cast())), av);
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm512_storeu_ps(lanes.as_mut_ptr(), *s);
+            let tail = &mut rest[..d - j];
+            tail.iter_mut().zip(&block[r * d + j..(r + 1) * d]).for_each(|(x, &h)| *x = super::from_half(h));
+            out.push(super::finish_dot(&lanes, tail, &a[j..]) as f64);
+        }
+    }
+}
+
+/// `rotate_half_avx512` with a row's sixteen running sums in two 256-bit registers.
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn rotate_half_avx2(basis: &[u16], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    let mut rest = [0f32; 16];
+    for block in basis.chunks_exact(4 * d) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [[_mm256_setzero_ps(); 2]; 4];
+        let mut j = 0;
+        // SAFETY: every load is of 8 floats or 8 halves starting at most d - 8 in `a` or a d-long
+        // row of the block.
+        while j + 16 <= d {
+            let av = [_mm256_loadu_ps(q.add(j)), _mm256_loadu_ps(q.add(j + 8))];
+            for (r, s) in s.iter_mut().enumerate() {
+                for h in 0..2 {
+                    s[h] = fma8(s[h], _mm256_cvtph_ps(_mm_loadu_si128(p.add(r * d + j + 8 * h).cast())), av[h]);
+                }
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), s[0]);
+            _mm256_storeu_ps(lanes.as_mut_ptr().add(8), s[1]);
+            let tail = &mut rest[..d - j];
+            tail.iter_mut().zip(&block[r * d + j..(r + 1) * d]).for_each(|(x, &h)| *x = super::from_half(h));
+            out.push(super::finish_dot(&lanes, tail, &a[j..]) as f64);
+        }
+    }
+}
+
+/// Whether `rotate_half` has a kernel for `isa` on this machine (AVX2 also needs F16C).
+pub(super) fn has_rotate_half(isa: Isa) -> bool {
+    isa == Isa::Vnni || (isa == Isa::Avx2 && is_x86_feature_detected!("f16c"))
+}
+
+/// `super::rotate_half_plain` on the kernel `isa` picks, if it has one; `None` otherwise.
+pub(super) fn rotate_half(isa: Isa, basis: &[u16], a: &[f32]) -> Option<Vec<f64>> {
+    assert!(isa <= self::isa());
+    if !has_rotate_half(isa) || a.is_empty() || basis.len() % (4 * a.len()) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(basis.len() / a.len());
+    // SAFETY: the machine has what the kernel is compiled for (asserted; `Vnni` implies AVX-512F,
+    // and F16C was checked for `Avx2`).
+    unsafe {
+        match isa {
+            Isa::Vnni => rotate_half_avx512(basis, a, &mut out),
+            _ => rotate_half_avx2(basis, a, &mut out),
+        }
+    }
+    Some(out)
+}
+
 /// `rotate` on the kernel `isa` picks, if it has one; `None` otherwise.
+/// `rotate` for several rows of the same length, each the same A, bit for bit; `None` where
+/// `rotate` would give `None`.
+pub(super) fn rotate_many(isa: Isa, basis: &[f32], rows: &[&[f32]]) -> Option<Vec<Vec<f64>>> {
+    assert!(isa <= self::isa());
+    let d = rows.first()?.len();
+    if isa < Isa::Avx2 || d == 0 || basis.len() % (4 * d) != 0 || rows.iter().any(|a| a.len() != d) {
+        return None;
+    }
+    let mut outs: Vec<Vec<f64>> = rows.iter().map(|_| Vec::with_capacity(basis.len() / d)).collect();
+    // SAFETY: the machine has what the kernel is compiled for (asserted; `Vnni` implies AVX-512F).
+    unsafe {
+        match isa {
+            Isa::Vnni => rotate_many_avx512(basis, rows, &mut outs),
+            _ => rotate_many_avx2(basis, rows, &mut outs),
+        }
+    }
+    Some(outs)
+}
+
 pub(super) fn rotate(isa: Isa, basis: &[f32], a: &[f32]) -> Option<Vec<f64>> {
     assert!(isa <= self::isa());
     if isa < Isa::Avx2 || a.is_empty() || basis.len() % (4 * a.len()) != 0 {
@@ -686,6 +1261,82 @@ unsafe fn dot_avx2(a: &[i8], b: &[i8]) -> i32 {
     let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
     let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
     _mm_cvtsi128_si32(s)
+}
+
+/// `super::dot4` for one row of any width (half of it a multiple of 16) on vpdpbusd: 64 bytes at a
+/// time, as `Vnni4` takes them, the last few masked. Exact.
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn dot4_vnni(codes: &[i8], w: &[i8], bias: i32) -> i32 {
+    let h = codes.len();
+    let (pc, pl, ph) = (codes.as_ptr(), w.as_ptr(), w.as_ptr().add(h));
+    let (low, mut s, mut i) = (_mm512_set1_epi8(15), _mm512_setzero_si512(), 0);
+    // SAFETY: every load is of bytes below h, of the codes and of either half of the weights (the
+    // caller's lengths); the last is masked to those.
+    while i < h {
+        let m: __mmask64 = if h - i >= 64 { !0 } else { (1u64 << (h - i)) - 1 };
+        let x = _mm512_maskz_loadu_epi8(m, pc.add(i));
+        s = _mm512_dpbusd_epi32(s, _mm512_and_si512(x, low), _mm512_maskz_loadu_epi8(m, pl.add(i)));
+        s = _mm512_dpbusd_epi32(s, _mm512_and_si512(_mm512_srli_epi16::<4>(x), low), _mm512_maskz_loadu_epi8(m, ph.add(i)));
+        i += 64;
+    }
+    _mm512_reduce_add_epi32(s) - bias
+}
+
+/// `dot4_vnni` on vpmaddubsw, 32 bytes at a time and the last 16 on their own.
+#[target_feature(enable = "avx2")]
+unsafe fn dot4_avx2(codes: &[i8], w: &[i8], bias: i32) -> i32 {
+    let h = codes.len();
+    let (pc, pl, ph) = (codes.as_ptr(), w.as_ptr(), w.as_ptr().add(h));
+    let (ones, low, mut s, mut i) = (_mm256_set1_epi16(1), _mm256_set1_epi8(15), _mm256_setzero_si256(), 0);
+    // SAFETY: every load is of 32 (or, last, 16) bytes below h, of the codes and of either half of
+    // the weights (the caller's lengths).
+    while i + 32 <= h {
+        let x = _mm256_loadu_si256(pc.add(i).cast());
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(x, low), _mm256_loadu_si256(pl.add(i).cast())), ones));
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16::<4>(x), low), _mm256_loadu_si256(ph.add(i).cast())), ones));
+        i += 32;
+    }
+    let mut t = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+    if i < h {
+        let (x, low, ones) = (_mm_loadu_si128(pc.add(i).cast()), _mm_set1_epi8(15), _mm_set1_epi16(1));
+        t = _mm_add_epi32(t, _mm_madd_epi16(_mm_maddubs_epi16(_mm_and_si128(x, low), _mm_loadu_si128(pl.add(i).cast())), ones));
+        t = _mm_add_epi32(t, _mm_madd_epi16(_mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16::<4>(x), low), _mm_loadu_si128(ph.add(i).cast())), ones));
+    }
+    let t = _mm_add_epi32(t, _mm_shuffle_epi32::<0b01_00_11_10>(t));
+    let t = _mm_add_epi32(t, _mm_shuffle_epi32::<0b10_11_00_01>(t));
+    _mm_cvtsi128_si32(t) - bias
+}
+
+/// `super::dot4` of one row on the kernel `isa` picks; `None` if it has none, or the weights are
+/// not twice the codes, half of which is a multiple of 16.
+#[inline(always)]
+pub(super) fn dot4(isa: Isa, codes: &[i8], w: &[i8], bias: i32) -> Option<i32> {
+    assert!(isa <= self::isa());
+    if w.len() != 2 * codes.len() || !codes.len().is_multiple_of(16) {
+        return None;
+    }
+    // SAFETY: the machine has what the kernel is compiled for; the lengths are checked above.
+    unsafe {
+        match isa {
+            Isa::Vnni => Some(dot4_vnni(codes, w, bias)),
+            Isa::Avx2 => Some(dot4_avx2(codes, w, bias)),
+            _ => None,
+        }
+    }
+}
+
+/// Sixteen codes of a row of a level, from `codes` (the row's): coordinates 16 i..16 i + 16, from a
+/// byte each, or, at 4 bits, from the low or high nibbles of the sixteen bytes that hold them
+/// (`half` is the row's bytes: a level of 4 bits keeps its second half in the high nibbles).
+#[inline(always)]
+unsafe fn sixteen(codes: *const i8, i: usize, four: bool, half: usize) -> __m128i {
+    if !four {
+        return _mm_loadu_si128(codes.add(16 * i).cast());
+    }
+    let (at, high) = if 16 * i < half { (16 * i, false) } else { (16 * i - half, true) };
+    let x = _mm_loadu_si128(codes.add(at).cast());
+    let n = _mm_and_si128(if high { _mm_srli_epi16::<4>(x) } else { x }, _mm_set1_epi8(15));
+    _mm_sub_epi8(n, _mm_set1_epi8(NIBBLE as i8))
 }
 
 /// `super::along_centre`'s eight running sums of each kind, in a register each: lane for lane the
@@ -750,17 +1401,18 @@ unsafe fn level_sums_avx512(levels: &[Level], r: usize, w: &[f32], out: &mut [f3
     const _: () = assert!(crate::MAX_LEVELS == 8);
     // (the levels side by side, a step of each in turn: every level's sums wait on their own
     // last step only, so the levels' steps overlap)
-    let (mut codes, mut weights, mut steps) = ([std::ptr::null::<i8>(); 8], [std::ptr::null::<f32>(); 8], [0usize; 8]);
+    let (mut codes, mut weights, mut steps, mut four, mut half) = ([std::ptr::null::<i8>(); 8], [std::ptr::null::<f32>(); 8], [0usize; 8], [false; 8], [0usize; 8]);
     for (j, l) in levels.iter().enumerate() {
-        let width = l.hi - l.lo;
-        (codes[j], weights[j], steps[j]) = (l.codes[r * width..][..width].as_ptr(), w[l.lo..l.hi].as_ptr(), width / 16);
+        let b = l.bytes();
+        (codes[j], weights[j], steps[j], four[j], half[j]) = (l.row(r).as_ptr(), w[l.lo..l.hi].as_ptr(), (l.hi - l.lo) / 16, l.bits == 4, b);
     }
     let mut s = [_mm512_setzero_ps(); 8];
     for i in 0..steps.iter().copied().max().unwrap_or(0) {
         for j in 0..8 {
             if i < steps[j] {
-                // SAFETY: step i of level j reads 16 codes and 16 weights below its width (a multiple of 16, checked by the caller).
-                s[j] = fma16(s[j], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(codes[j].add(16 * i).cast()))), _mm512_loadu_ps(weights[j].add(16 * i)));
+                // SAFETY: step i of level j reads 16 codes (or the 16 bytes that hold them) and 16
+                // weights below its width (a multiple of 16, or of 32 at 4 bits: checked by the caller).
+                s[j] = fma16(s[j], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sixteen(codes[j], i, four[j], half[j]))), _mm512_loadu_ps(weights[j].add(16 * i)));
             }
         }
     }
@@ -804,13 +1456,14 @@ unsafe fn level_sums_avx512(levels: &[Level], r: usize, w: &[f32], out: &mut [f3
 #[target_feature(enable = "avx2")]
 unsafe fn level_sums_avx2(levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) {
     for (l, o) in levels.iter().zip(out.iter_mut()) {
-        let width = l.hi - l.lo;
-        let (codes, w) = (&l.codes[r * width..][..width], &w[l.lo..l.hi]);
+        let (width, b) = (l.hi - l.lo, l.bytes());
+        let (codes, w) = (l.row(r), &w[l.lo..l.hi]);
         let (mut lo, mut hi) = (_mm256_setzero_ps(), _mm256_setzero_ps());
         // SAFETY: as in `level_sums_avx512`, eight at a time.
         for i in (0..width).step_by(16) {
-            lo = fma8(lo, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(codes.as_ptr().add(i).cast()))), _mm256_loadu_ps(w.as_ptr().add(i)));
-            hi = fma8(hi, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(codes.as_ptr().add(i + 8).cast()))), _mm256_loadu_ps(w.as_ptr().add(i + 8)));
+            let x = sixteen(codes.as_ptr(), i / 16, l.bits == 4, b);
+            lo = fma8(lo, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(x)), _mm256_loadu_ps(w.as_ptr().add(i)));
+            hi = fma8(hi, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(x))), _mm256_loadu_ps(w.as_ptr().add(i + 8)));
         }
         let mut lanes = [0f32; 16];
         _mm256_storeu_ps(lanes.as_mut_ptr(), lo);
@@ -823,7 +1476,7 @@ unsafe fn level_sums_avx2(levels: &[Level], r: usize, w: &[f32], out: &mut [f32;
 /// a multiple of 16, which no segment's is).
 pub(super) fn level_sums(isa: Isa, levels: &[Level], r: usize, w: &[f32], out: &mut [f32; crate::MAX_LEVELS]) -> bool {
     assert!(isa <= self::isa() && levels.len() <= crate::MAX_LEVELS);
-    if levels.iter().any(|l| (l.hi - l.lo) % 16 != 0 || l.hi > w.len()) {
+    if levels.iter().any(|l| (l.hi - l.lo) % if l.bits == 4 { 32 } else { 16 } != 0 || l.hi > w.len()) {
         return false;
     }
     // SAFETY: the machine has what the kernel is compiled for (asserted); widths checked above.
