@@ -377,10 +377,7 @@ unsafe fn first_level_avx2<const P: usize>(l: &Level, runs: &[Range<usize>], q: 
 /// addition a row into Fletcher's second sum (`check::wide::Run`), multiplied out every
 /// `check::CHUNK` rows. The rows are a stream (`check::stream`): the k-th row the kernel reads is
 /// unit k, whatever runs they lie in.
-///
-/// With `ID`, a row's id is one more vector of its own after its numbers (a row at the last level,
-/// `check::row_spans`).
-struct Adder<'s, const N: usize, const ID: bool = false> {
+struct Adder<'s, const N: usize> {
     sums: &'s mut Sums,
     m: *const u32,
     tail: __mmask64,
@@ -389,31 +386,25 @@ struct Adder<'s, const N: usize, const ID: bool = false> {
     k: usize,
 }
 
-impl<'s, const N: usize, const ID: bool> Adder<'s, N, ID> {
-    /// Vectors of codes a row has.
-    const CODES: usize = N - 1 - ID as usize;
-
+impl<'s, const N: usize> Adder<'s, N> {
     #[inline(always)]
     unsafe fn new(sums: &'s mut Sums, bytes: usize) -> Self {
-        assert!(bytes.div_ceil(64) == Self::CODES && Self::CODES > 0);
+        assert!(bytes.div_ceil(64) + 1 == N && N > 1);
         // (a row's N vectors' multipliers, and one more: `check::mults_for`)
         let m = check::mults(16 * N + 1).as_ptr();
         Adder { sums, m, tail: if bytes % 64 == 0 { !0 } else { (1u64 << (bytes % 64)) - 1 }, run: check::wide::Run::new(), k: 0 }
     }
 
-    /// The next row: its codes at `codes`, its numbers at `meta` (and with `ID` its id at `id`).
+    /// The next row: its codes at `codes`, its numbers at `meta`.
     #[inline(always)]
-    unsafe fn add(&mut self, codes: *const i8, meta: *const [f32; 4], id: *const u64) {
+    unsafe fn add(&mut self, codes: *const i8, meta: *const [f32; 4]) {
         self.run.start(self.k, self.sums, self.m);
         self.k += 1;
-        for v in 0..Self::CODES {
-            let x = if v + 1 < Self::CODES { _mm512_loadu_si512(codes.add(64 * v).cast()) } else { _mm512_maskz_loadu_epi8(self.tail, codes.add(64 * v)) };
+        for v in 0..N - 1 {
+            let x = if v + 2 < N { _mm512_loadu_si512(codes.add(64 * v).cast()) } else { _mm512_maskz_loadu_epi8(self.tail, codes.add(64 * v)) };
             self.run.add_vnni(v, x);
         }
-        self.run.add_vnni(Self::CODES, _mm512_zextsi128_si512(_mm_loadu_si128(meta.cast())));
-        if ID {
-            self.run.add_vnni(N - 1, _mm512_zextsi128_si512(_mm_loadl_epi64(id.cast())));
-        }
+        self.run.add_vnni(N - 1, _mm512_zextsi128_si512(_mm_loadu_si128(meta.cast())));
         self.run.next();
     }
 
@@ -438,7 +429,7 @@ unsafe fn first_level_vnni<const P: usize>(l: &Level, runs: &[Range<usize>], q: 
             macro_rules! summed {
                 ($n:literal) => {{
                     let mut adder = Adder::<$n>::new(sums, 16 * P);
-                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride), std::ptr::null()));
+                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride)));
                     adder.flush();
                 }};
             }
@@ -519,7 +510,7 @@ unsafe fn first_rows_vnni<const P: usize>(l: &Level, rows: &[usize], q: &QLevel,
             macro_rules! summed {
                 ($n:literal) => {{
                     let mut adder = Adder::<$n>::new(sums, 16 * P);
-                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride), std::ptr::null()));
+                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride)));
                     adder.flush();
                 }};
             }
@@ -597,7 +588,7 @@ unsafe fn rank_vnni<const P: usize>(cent: &Level, w: &[i8], scale: f32, out: &mu
             macro_rules! summed {
                 ($n:literal) => {{
                     let mut adder = Adder::<$n>::new(sums, 16 * P);
-                    rank_with::<P, Vnni<P>>(cent, w, scale, out, &mut |c: usize| adder.add(cent.codes.as_ptr().add(c * 16 * P), cent.meta.as_ptr().add(c), std::ptr::null()));
+                    rank_with::<P, Vnni<P>>(cent, w, scale, out, &mut |c: usize| adder.add(cent.codes.as_ptr().add(c * 16 * P), cent.meta.as_ptr().add(c)));
                     adder.flush();
                 }};
             }
@@ -809,7 +800,7 @@ unsafe fn next_level_vnni<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive
             macro_rules! summed {
                 ($n:literal) => {{
                     let mut adder = Adder::<$n>::new(sums, l.bytes());
-                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride), std::ptr::null()));
+                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride)));
                     adder.flush();
                 }};
             }
@@ -845,91 +836,6 @@ pub(super) fn next_level<const P: usize>(isa: Isa, l: &Level, q: &QLevel, cut: f
             _ => return false,
         }
     }
-    true
-}
-
-/// The dot products (`super::level_dots`) of `rows` on level `l`, into `out`, four rows at a
-/// time (the last group padded with its own last row), each row's dots with the weights and with
-/// the fine weights (0 where the level has none).
-#[inline(always)]
-unsafe fn level_dots_with<const P: usize, K: Dots<P>, const TWO: bool>(l: &Level, q: &QLevel, rows: &[usize], out: &mut [(i32, i32)], fresh: &mut impl FnMut(usize)) {
-    assert!(q.w.len() == 16 * P && l.hi - l.lo == 16 * P && l.bytes() == K::ROW && TWO == !q.fine.is_empty() && out.len() == rows.len());
-    let (k, fine) = (K::new(&q.w), K::new(if TWO { &q.fine } else { &q.w }));
-    let (n, mut i) = (rows.len(), 0);
-    while i < n {
-        let m = (n - i).min(4);
-        let group: [usize; 4] = std::array::from_fn(|j| rows[i + j.min(m - 1)]);
-        assert!(group.iter().all(|&r| r < l.n));
-        // SAFETY: each row is one of the level's (asserted): `ROW` bytes of codes.
-        let codes = group.map(|r| l.codes.as_ptr().add(r * l.stride));
-        let (mut dots, mut fines) = ([0i32; 4], [0i32; 4]);
-        _mm_storeu_si128(dots.as_mut_ptr().cast(), k.dots4(codes));
-        if TWO {
-            _mm_storeu_si128(fines.as_mut_ptr().cast(), fine.dots4(codes));
-        }
-        for j in 0..m {
-            fresh(group[j]);
-            out[i + j] = (dots[j], fines[j]);
-        }
-        i += m;
-    }
-}
-
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
-unsafe fn level_dots_vnni<const P: usize>(l: &Level, q: &QLevel, rows: &[usize], ids: Option<&[u64]>, out: &mut [(i32, i32)], sums: &mut Sums) {
-    macro_rules! go {
-        ($fresh:expr) => {
-            match (l.bits == 4, q.fine.is_empty()) {
-                (false, true) => level_dots_with::<P, Vnni<P>, false>(l, q, rows, out, $fresh),
-                (false, false) => level_dots_with::<P, Vnni<P>, true>(l, q, rows, out, $fresh),
-                (true, true) => level_dots_with::<P, Vnni4<P>, false>(l, q, rows, out, $fresh),
-                (true, false) => level_dots_with::<P, Vnni4<P>, true>(l, q, rows, out, $fresh),
-            }
-        };
-    }
-    // (as `next_level_vnni`: the rows as a stream, in their order; a level's codes are 512 bytes
-    // at most, 8 vectors, then one of numbers, and at the last level one of the id)
-    macro_rules! summed {
-        ($n:literal) => {{
-            match ids {
-                None => {
-                    let mut adder = Adder::<$n>::new(sums, l.bytes());
-                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride), std::ptr::null()));
-                    adder.flush();
-                }
-                Some(ids) => {
-                    assert!(rows.iter().all(|&r| r < ids.len()));
-                    let mut adder = Adder::<{ $n + 1 }, true>::new(sums, l.bytes());
-                    go!(&mut |r: usize| adder.add(l.codes.as_ptr().add(r * l.stride), l.meta.as_ptr().add(r * l.mstride), ids.as_ptr().add(r)));
-                    adder.flush();
-                }
-            }
-        }};
-    }
-    match l.bytes().div_ceil(64) {
-        1 => summed!(2),
-        2 => summed!(3),
-        3 => summed!(4),
-        4 => summed!(5),
-        5 => summed!(6),
-        6 => summed!(7),
-        7 => summed!(8),
-        8 => summed!(9),
-        v => unreachable!("a level of {v} vectors"),
-    }
-}
-
-/// The dot products of `rows` on a level of 16 P coordinates (int8, or of 4 bits if P is even),
-/// into `out`, on AVX-512's kernel, which also adds the sums of the rows it reads (codes and
-/// numbers, and with `ids` each row's id: a row at the last level) to `sums`, a stream in the
-/// order of `rows` whose first row is unit 0; false (and nothing done) if the machine has no
-/// such kernel.
-pub(super) fn level_dots<const P: usize>(l: &Level, q: &QLevel, rows: &[usize], ids: Option<&[u64]>, out: &mut [(i32, i32)], sums: &mut Sums) -> bool {
-    if isa() != Isa::Vnni || (l.bits == 4 && P % 2 != 0) {
-        return false;
-    }
-    // SAFETY: the machine has what the kernel is compiled for (just asked).
-    unsafe { level_dots_vnni::<P>(l, q, rows, ids, out, sums) };
     true
 }
 
