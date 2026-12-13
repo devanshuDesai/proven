@@ -123,14 +123,22 @@ fn rows_added_to_lists_a_search_did_not_read_change_nothing() {
         let x4 = extra(&seg, &[(u64::MAX, lone)]);
         let found = seg.search_also(q, 10, 4, Tolerance::default(), None, 0.5, &[(&x1, None), (&x4, None)], &mut scratch);
         assert_eq!(found.first().map(|h| h.id), Some(u64::MAX), "{metric:?}: the row in its once empty list is found first");
-        // Every list, a radius, or a filter: no list named.
+        // A filter that keeps at least one row in eight reads lists as a search with none does, and
+        // names them (a host's mask of the rows vacuum removed is such a filter); a sparser one reads
+        // rows, not lists, and names none.
+        seg.search_also(q, 10, 16, Tolerance::default(), None, 0.5, &[(&x1, None)], &mut scratch);
+        let unfiltered = scratch.lists_used().map(<[u32]>::to_vec);
+        let all = vec![u64::MAX; n.div_ceil(64)];
+        seg.search_also(q, 10, 16, Tolerance::default(), Some(&all), 0.5, &[(&x1, None)], &mut scratch);
+        assert!(unfiltered.is_some() && scratch.lists_used().map(<[u32]>::to_vec) == unfiltered, "{metric:?}: a filter that keeps every row names the lists a search with none does");
+        let few: Vec<u64> = (0..n.div_ceil(64)).map(|w| (w % 16 == 0) as u64).collect();
+        seg.search_also(q, 10, 16, Tolerance::default(), Some(&few), 0.5, &[(&x1, None)], &mut scratch);
+        assert_eq!(scratch.lists_used(), None, "a sparse filter");
+        // Every list, or a radius: no list named.
         seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, &[(&x1, None)], &mut scratch);
         assert_eq!(scratch.lists_used(), None, "every list");
         seg.search_also(q, 10, lists, Tolerance::default(), None, 0.5, &[(&x1, None)], &mut scratch);
         assert_eq!(scratch.lists_used(), None, "as many lists as there are");
-        let all = vec![u64::MAX; n.div_ceil(64)];
-        seg.search_also(q, 10, 16, Tolerance::default(), Some(&all), 0.5, &[(&x1, None)], &mut scratch);
-        assert_eq!(scratch.lists_used(), None, "a filter");
         seg.within_also(q, 0.5, Tolerance::default(), None, &[(&x1, None)], &mut scratch);
         assert_eq!(scratch.lists_used(), None, "a radius");
     }

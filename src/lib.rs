@@ -156,6 +156,9 @@ pub struct Segment<'a> {
     /// The levels as a search reads them when it sweeps the first level of whole lists: `levels`,
     /// but the first from its own sections where the segment keeps it there too (`MAGIC_08`).
     pub(crate) swept: Vec<Level<'a>>,
+    /// The rows' records, where a row's levels lie together (`records`): taken from the segment's
+    /// bytes as a whole, not grown from a level's view of them.
+    pub(crate) records: Option<&'a [u8]>,
 }
 
 /// A sign bit for each of a row's leading coordinates and four 16-bit numbers, sixteen rows to a
@@ -400,6 +403,7 @@ impl<'a> Segment<'a> {
             shape.push((lo, hi, bits));
             lo = hi;
         }
+        let mut records = None;
         if laid.records() {
             // A row's record: its numbers for every level, then its codes for every level. (Every
             // sum checked: a damaged header may say anything.)
@@ -419,6 +423,7 @@ impl<'a> Segment<'a> {
             if n.checked_mul(rec).and_then(|x| x.checked_add(region)).is_none_or(|end| end > bytes.len()) {
                 return Err(bad("records out of bounds"));
             }
+            records = Some(&bytes[region..region + n * rec]);
         } else {
             for (i, &(lo, hi, bits)) in shape.iter().enumerate() {
                 let level = Level::dense(lo, hi, bits, view(bytes, t, 7 + 2 * i)?, view(bytes, t, 8 + 2 * i)?);
@@ -489,7 +494,7 @@ impl<'a> Segment<'a> {
         } else {
             None
         };
-        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks, swept })
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks, swept, records })
     }
 
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`
@@ -534,14 +539,7 @@ impl<'a> Segment<'a> {
     /// The rows' records, where a row's levels lie together (`MAGIC_06`, `MAGIC_08`): every row's
     /// numbers and codes, row after row.
     pub fn records(&self) -> Option<&'a [u8]> {
-        let l = &self.levels[0];
-        if l.dense_rows() {
-            return None;
-        }
-        // (level 0's numbers open a record)
-        let start = l.meta.as_ptr().cast::<u8>();
-        // SAFETY: the records are one run of n records from level 0's numbers (checked by `from_bytes`).
-        Some(unsafe { std::slice::from_raw_parts(start, self.n * l.stride) })
+        self.records
     }
 
     /// Where the rows have sketches and a section a level, the rows' first level, its codes and its

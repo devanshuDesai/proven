@@ -413,8 +413,21 @@ impl Extra {
         self.given[place] as usize
     }
 
+    /// The added rows' levels, as wide as `seg`'s. The kernels read a row's codes by the segment's
+    /// widths, so rows encoded for another segment (another dimension or other widths) are refused
+    /// here: their codes would be read past their end.
     fn levels<'a>(&'a self, seg: &Segment) -> Vec<Level<'a>> {
-        seg.levels.iter().zip(&self.codes).zip(&self.meta).map(|((l, codes), meta)| Level::dense(l.lo, l.hi, l.bits, codes, meta)).collect()
+        assert!(self.codes.len() == seg.levels.len() && self.meta.len() == seg.levels.len(), "added rows of this segment: a level each");
+        seg.levels
+            .iter()
+            .zip(&self.codes)
+            .zip(&self.meta)
+            .map(|((l, codes), meta)| {
+                let level = Level::dense(l.lo, l.hi, l.bits, codes, meta);
+                assert!(meta.len() == self.ids.len() && codes.len() == meta.len() * level.bytes(), "added rows of this segment: its widths");
+                level
+            })
+            .collect()
     }
 }
 
@@ -470,11 +483,16 @@ pub struct Scratch {
 
 impl Scratch {
     /// The lists whose rows the answer of the last search made with these buffers depends on, if it
-    /// read some lists and was given no filter (`include` None): the lists it read (the nearest
-    /// `probes` that hold rows), and the lists it passed over because they held no row, built or
-    /// added (`also`). `None` if it read every list, was given a filter (which lists it reads on to
-    /// then depends on how many kept rows each holds), searched within a radius, or ruled on rows
-    /// without reading lists (a query too far out for bounds).
+    /// read some lists and was given no filter (`include` None) or one that keeps at least one of
+    /// the segment's rows in eight: the lists it read (the nearest `probes` that hold rows, and
+    /// under a filter those it read on to, nearest first, until they held their share of the kept
+    /// rows), and the lists it passed over because they held no row, built or added (`also`). Under
+    /// such a filter, which lists it reads on to depends on the segment's rows and the filter's
+    /// bits for them alone (rows added since are not counted), so rows added later change it only
+    /// as they change a search with no filter. A host that drops some built rows from every search
+    /// by a filter (rows deleted since the build, say) keeps these lists. `None` if it read every
+    /// list, was given a sparse filter (which reads rows, not lists, or every list), searched within
+    /// a radius, or ruled on rows without reading lists (a query too far out for bounds).
     ///
     /// A list that holds no row is ranked past every other, so a row added to one can move it
     /// among the nearest; and how many lists hold rows sets the share read, which moves `tail`
@@ -1048,9 +1066,10 @@ impl Ord for Kept {
 fn dot(a: &[i8], b: &[i8]) -> i32 {
     debug_assert!(a.len() == b.len() && a.len() % 16 == 0);
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    // SAFETY: both runs hold a.len() bytes, read 16 at a time.
+    // SAFETY: both runs hold a.len() bytes, a multiple of 16 (asserted), read 16 at a time.
     unsafe {
         use std::arch::aarch64::*;
+        assert!(a.len() == b.len() && a.len() % 16 == 0, "int8 runs of the same length, a multiple of 16");
         let (mut s0, mut s1, mut i) = (vdupq_n_s32(0), vdupq_n_s32(0), 0);
         while i + 32 <= a.len() {
             s0 = vdotq_s32(s0, vld1q_s8(a.as_ptr().add(i)), vld1q_s8(b.as_ptr().add(i)));
@@ -2766,8 +2785,8 @@ impl Segment<'_> {
         let to_read = order.len();
         // (the lists it reads, all of them, and those it passed over as empty, for
         // `Scratch::lists_used`: only a sparse filter's search leaves any out below, and a search
-        // under a filter names none)
-        if include.is_none() && radius.is_none() && to_read < lists {
+        // under a sparse filter names none)
+        if !sparse && radius.is_none() && to_read < lists {
             used.clear();
             used.extend(order.iter().map(|o| o.1 as u32));
             used.extend(self.empty.iter().filter(|&&list| also.iter().all(|(extra, _)| extra.off[list as usize] == extra.off[list as usize + 1])));
@@ -5302,6 +5321,73 @@ mod tests {
     /// Cohere 1M's shape (1M rows in 15,627 lists): the lists at one row in 10 and one in 100 (where
     /// they were less work, measured), every kept row at one in 1,000 and one in 10,000, and where
     /// the lists hold every kept row anyway.
+    /// Under a filter that keeps most rows (a host's rows deleted since the build, say), a search of
+    /// some lists names the lists it read (`Scratch::lists_used`), and rows added to any other list,
+    /// no farther from the mean than the segment's rows, change none of its answers. And rows
+    /// encoded for another segment are refused, not read past their end (`Extra::levels`).
+    #[test]
+    fn a_dense_filter_names_its_lists() {
+        use crate::{Added, BuildOptions, Tail, Tolerance};
+        let segment = |n: usize, d: usize, seed: u64| -> (Vec<f32>, Vec<u64>) {
+            let rows = cluster_rows(n, d, seed);
+            let bytes = crate::build(&rows[..(n - 400) * d], d, &(0..(n - 400) as u64).collect::<Vec<_>>(), &BuildOptions { lists: 60, ..Default::default() }).unwrap();
+            let mut words = vec![0u64; bytes.len().div_ceil(8)];
+            // SAFETY: the words hold at least bytes.len() bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+            (rows, words)
+        };
+        // SAFETY (both): the words' bytes, 8-aligned.
+        let view = |w: &[u64]| unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 8) };
+        let (n, d) = (3000, 96);
+        let (rows, words) = segment(n + 400, d, 0x5eed);
+        let seg = Segment::from_bytes(view(&words)).unwrap();
+        let lists = seg.lists();
+        // (7 rows in 8 kept, at random)
+        let hash = |p: usize| (p as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        (0..n).filter(|&p| hash(p) % 8 != 0).for_each(|p| bits[p / 64] |= 1 << (p % 64));
+        let encoded: Vec<Encoded> = rows[n * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let added = |e: &[usize]| {
+            Extra::new(&seg, e.len(), |j| {
+                let x = &encoded[e[j]];
+                Added { id: (n + e[j]) as u64, list: x.list, norm: x.norm, codes: &x.codes, numbers: &x.numbers, sketch: &x.sketch, sketch_numbers: x.sketch_numbers }
+            })
+        };
+        let (mut named, mut with_others) = (0, 0);
+        for qi in 0..20 {
+            let q = &rows[((qi * 131 + 7) % n) * d..][..d];
+            for (probes, tail) in [(lists / 6, 1.0), (lists / 6, 0.5), (3, 1.0), (lists / 2, 0.5)] {
+                let how = format!("query {qi}, {probes} lists, share {tail}");
+                let mut sc = Scratch::default();
+                let hits = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), Tail::from(tail), &[], &mut sc);
+                let used = sc.lists_used().unwrap_or_else(|| panic!("{how}: names no lists")).to_vec();
+                assert!(used.len() < lists, "{how}");
+                named += 1;
+                let others: Vec<usize> = (0..encoded.len()).filter(|&i| !used.contains(&encoded[i].list) && encoded[i].norm as f64 <= seg.bmax).collect();
+                if others.is_empty() {
+                    continue;
+                }
+                with_others += 1;
+                let extra = added(&others);
+                let mut sc2 = Scratch::default();
+                let again = seg.search_also(q, 10, probes, Tolerance::default(), Some(&bits), Tail::from(tail), &[(&extra, None)], &mut sc2);
+                assert_eq!(hits, again, "{how}: rows added to {} lists it did not name", others.len());
+            }
+        }
+        assert!(named == 80 && with_others > 40, "{named} {with_others}");
+        // Rows encoded for a segment of another dimension, with as many lists.
+        let (rows_b, words_b) = segment(n + 400, 64, 0xbeef);
+        let other = Segment::from_bytes(view(&words_b)).unwrap();
+        assert_eq!(other.lists(), lists);
+        let enc_b: Vec<Encoded> = rows_b[n * 64..][..5 * 64].chunks_exact(64).map(|v| other.encode(v).unwrap()).collect();
+        let foreign = Extra::new(&other, 5, |j| {
+            let x = &enc_b[j];
+            Added { id: (n + j) as u64, list: x.list, norm: x.norm, codes: &x.codes, numbers: &x.numbers, sketch: &x.sketch, sketch_numbers: x.sketch_numbers }
+        });
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| seg.search_also(&rows[..d], 10, 0, Tolerance::default(), None, Tail::from(1.0), &[(&foreign, None)], &mut Scratch::default())));
+        assert!(refused.is_err(), "rows encoded for another segment are refused");
+    }
+
     #[test]
     fn every_kept_row_where_that_is_less_work() {
         let (rows, lists) = (1_000_000, 15_627);

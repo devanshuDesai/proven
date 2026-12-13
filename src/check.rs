@@ -938,6 +938,13 @@ pub(crate) fn group<'u, const S: usize>(acc: &mut Sums, units: impl Iterator<Ite
     let mut units = units.peekable();
     let Some(&first) = units.peek() else { return };
     let shape: [usize; S] = unit(first).map(|s| s.len());
+    // (the kernels below read each unit by the first's shape: a unit of another shape is refused,
+    // not read past its end)
+    let mut unit = move |u: usize| {
+        let spans = unit(u);
+        assert!(spans.iter().zip(&shape).all(|(s, &len)| s.len() == len), "every unit of a group has the first's shape");
+        spans
+    };
     let n = shape.iter().map(|l| l.div_ceil(64)).sum::<usize>();
     if n == 0 {
         return; // (units of no bytes: sums of 0)
@@ -990,8 +997,8 @@ pub(crate) fn group<'u, const S: usize>(acc: &mut Sums, units: impl Iterator<Ite
             }
         }
         let m = m.as_ptr();
-        // SAFETY: the machine has AVX-512 F and BW (just asked); every unit has the first's shape,
-        // and m holds its multipliers.
+        // SAFETY: the machine has AVX-512 F and BW (just asked); every unit has the first's shape
+        // (asserted as `unit` gives it), and m holds its multipliers.
         unsafe {
             match n {
                 1 => run::<1, S>(acc, units, unit, &at, m),
@@ -1710,6 +1717,7 @@ mod tests {
             bmax: seg.bmax,
             levels: seg.levels.iter().map(level).collect(),
             swept: seg.swept.iter().map(level).collect(),
+            records: seg.records.map(|r| mv(r, a, b)),
             mean: mv(seg.mean, a, b),
             basis: mv(seg.basis, a, b),
             step: mv(seg.step, a, b),
