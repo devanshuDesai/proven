@@ -708,21 +708,22 @@ impl<'s, 'a> Guard<'s, 'a> {
         got == want || rows.into_iter().all(|r| self.row(s, levels, ids, li, r))
     }
 
-    /// Rows of store `s` at level `li` (not the last), by their sums added up as they were read
-    /// (`lanes`, a stream: the k-th of `rows` unit k), against their stored sums added up the same
-    /// way; one by one only if they do not match, to say which.
-    fn read_rows<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], li: usize, rows: I, sums: &check::Sums) -> bool {
+    /// Rows of store `s` at level `li`, by their sums added up as they were read (`lanes`, a
+    /// stream: the k-th of `rows` unit k; with their ids at the last level), against their stored
+    /// sums added up the same way; one by one only if they do not match, to say which.
+    fn read_rows<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, rows: I, sums: &check::Sums) -> bool {
         let Some(c) = self.checks.filter(|_| s < 2) else { return true };
-        debug_assert!(c.sums() && li + 1 < levels.len());
+        debug_assert!(c.sums());
         let (nl, l) = (levels.len(), &levels[li]);
+        let last = li + 1 == nl;
         let (mut want, mut count) = (check::Sums::default(), 0usize);
         for (k, r) in rows.clone().enumerate() {
             want.add(k, c.row(s, nl, li, r));
             count += 1;
         }
-        self.count(count * (16 + l.bytes()));
+        self.count(count * (16 + l.bytes() + 8 * last as usize));
         *sums == want || {
-            let bad = rows.clone().find(|&r| check::row_sum(true, l, r, None) != c.row(s, nl, li, r));
+            let bad = rows.clone().find(|&r| check::row_sum(true, l, r, last.then(|| &ids[r])) != c.row(s, nl, li, r));
             self.fail(Damage::Row { row: bad.unwrap_or_else(|| rows.clone().next().unwrap_or(0)), level: li, copy: s == 1 })
         }
     }
@@ -1820,6 +1821,107 @@ fn next_level(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)
     debug_assert!(sum.is_none(), "the kernel adds the sums");
     if let Some((acc, at)) = to {
         acc.join(here.shifted(at as i64));
+    }
+}
+
+/// The dot products (`level_dots`) of `rows` on level `l` into `out`, and the sums of the rows
+/// read (codes and numbers, and with `ids` each row's id: rows at the last level) added to `sum`,
+/// a stream in the order of `rows` whose first row is unit 0: by the kernel as it reads them where
+/// it can, else before.
+fn read_level(l: &Level, q: &QLevel, rows: &[usize], ids: Option<&[u64]>, out: &mut Vec<(i32, i32)>, sum: &mut check::Sums) {
+    out.clear();
+    out.resize(rows.len(), (0, 0));
+    #[cfg(target_arch = "x86_64")]
+    if (l.hi - l.lo) % 16 == 0 {
+        macro_rules! pick {
+            ($($pieces:literal)*) => {
+                match (l.hi - l.lo) / 16 {
+                    $($pieces => if x86::level_dots::<$pieces>(l, q, rows, ids, out, sum) { return },)*
+                    _ => {}
+                }
+            };
+        }
+        pick!(1 2 3 4 5 6 7 8 10 12 16 24 32);
+    }
+    check::stream(sum, rows.iter().copied(), |r| check::row_spans(l, r, ids.map(|ids| &ids[r])));
+    out.iter_mut().zip(rows).for_each(|(o, &r)| *o = level_dots(l, q, r));
+}
+
+/// The levels a search's rows go on through one at a time (`scan_checked`'s and `scan_kept`'s
+/// loops, from the third level on), read ahead with sums (`Ahead::read`): their dot products, a
+/// row's at each level, for the loop to use in place of reading the level itself.
+#[derive(Default)]
+struct Ahead {
+    /// Per row of `alive` (the k-th the k-th), its dot products at each level read ahead: none
+    /// where the row was not read at that level.
+    dots: Vec<Option<(i32, i32)>>,
+    /// Levels a row has here.
+    width: usize,
+    /// The rows still read: (place in `alive`, what is known of the row so far).
+    live: Vec<(usize, f32)>,
+    rows: Vec<usize>,
+    got: Vec<(i32, i32)>,
+}
+
+impl Ahead {
+    /// Reads levels `from..` ahead for the rows of `alive` that the loop may read them for at the
+    /// bar `cut` (which only rises): a level for the rows that pass every level before it at this
+    /// bar, grown as the loop grows them, to the bit (`q_of`: a row's set of the query's levels;
+    /// its dots are the same with every set, which differ in `rest` alone, so `ql`'s weights read
+    /// them). Each level's rows' sums are added up as they are read (`read_level`, a stream) and
+    /// checked as one (`Guard::read_rows`) before anything is grown from them: false (the guard
+    /// keeps why) if they do not match. The loop then reads no row at a level read here, and checks
+    /// none again; a row it reads elsewhere (none, unless the arithmetic gives a NaN) it reads and
+    /// checks itself.
+    #[allow(clippy::too_many_arguments)]
+    fn read<'q>(&mut self, checks: &Guard, s: usize, levels: &[Level], ids: &[u64], ql: &[QLevel], q_of: impl Fn(usize) -> &'q [QLevel], from: usize, cut: f32, alive: &[(f32, usize, f32)]) -> bool {
+        let nl = levels.len();
+        self.width = nl.saturating_sub(from);
+        self.dots.clear();
+        self.dots.resize(alive.len() * self.width, None);
+        self.live.clear();
+        self.live.extend(alive.iter().enumerate().filter(|(_, a)| a.0 >= cut).map(|(i, a)| (i, a.2)));
+        for li in from..nl {
+            if self.live.is_empty() {
+                break;
+            }
+            let (l, last) = (&levels[li], li + 1 == nl);
+            self.rows.clear();
+            self.rows.extend(self.live.iter().map(|&(i, _)| alive[i].1));
+            let mut sums = check::Sums::default();
+            read_level(l, &ql[li], &self.rows, last.then_some(ids), &mut self.got, &mut sums);
+            if !checks.read_rows(s, levels, ids, li, self.rows.iter().copied(), &sums) {
+                return false;
+            }
+            let mut kept = 0;
+            for j in 0..self.live.len() {
+                let (i, mut known) = self.live[j];
+                let (r, (dot, fine)) = (alive[i].1, self.got[j]);
+                self.dots[i * self.width + li - from] = Some((dot, fine));
+                if !last {
+                    // (as the loop grows a row and drops it)
+                    let q = &q_of(r)[li];
+                    let [l1, err, rho, half] = *l.num(r);
+                    known += if q.fine.is_empty() {
+                        q.scale * dot as f32 + q.half * l1 + q.norm * err
+                    } else {
+                        q.scale * dot as f32 + q.fine_scale * fine as f32 + q.half * l1 + q.norm * err
+                    };
+                    if !(known + q.rest * rho - half < cut) {
+                        self.live[kept] = (i, known);
+                        kept += 1;
+                    }
+                }
+            }
+            self.live.truncate(kept);
+        }
+        true
+    }
+
+    /// Row i of `alive`'s dot products at level li, if read ahead.
+    #[inline(always)]
+    fn dots(&self, i: usize, li: usize, from: usize) -> Option<(i32, i32)> {
+        self.dots.get(i * self.width + li - from).copied().flatten()
     }
 }
 
@@ -3038,6 +3140,7 @@ impl Segment<'_> {
         // a list's offsets unchecked)
         let mut dir_to = if include.is_some() && sketch.is_none() { order.len() } else { 0 };
         let mut read: Vec<usize> = Vec::new(); // (rows as a kernel read them, for their sums)
+        let mut ahead_read = Ahead::default(); // (the levels past the second, read ahead)
         'scan: while next < order.len() {
             // One list at a time until k rows are bounded (the bar comes from the nearest lists);
             // after that, lists by the batch, so that what a sweep costs to set up is paid once for
@@ -3169,7 +3272,7 @@ impl Segment<'_> {
                             beyond = Some((s, r));
                         }
                     }, lanes.as_mut().map(|l| (l, 0)));
-                    if lanes.is_some_and(|l| !checks.read_rows(s, levels, 0, included[from..to].iter().copied(), &l)) {
+                    if lanes.is_some_and(|l| !checks.read_rows(s, levels, ids, 0, included[from..to].iter().copied(), &l)) {
                         break 'scan;
                     }
                 } else {
@@ -3323,7 +3426,7 @@ impl Segment<'_> {
                             assert!(at == past.len());
                             first_rows(first, &past[from..], q0, &mut each, lanes.as_mut().map(|l| (l, from)));
                         }
-                        if lanes.is_some_and(|l| !checks.read_rows(s, levels, 0, past.iter().copied(), &l)) {
+                        if lanes.is_some_and(|l| !checks.read_rows(s, levels, ids, 0, past.iter().copied(), &l)) {
                             break 'scan;
                         }
                     } else if let Some(best) = sketch.as_ref().filter(|_| s == 0 && front.is_empty() && !this_again && radius.is_none() && batch_lean.is_empty() && found.is_empty() && next == start + 1).and_then(|(sk, qs)| {
@@ -3362,7 +3465,7 @@ impl Segment<'_> {
                             touch_row(first, r);
                             alive.push((ub, r, known));
                         }, lanes.as_mut().map(|l| (l, 0)));
-                        if lanes.is_some_and(|l| !checks.read_rows(s, levels, 0, best.iter().copied(), &l)) {
+                        if lanes.is_some_and(|l| !checks.read_rows(s, levels, ids, 0, best.iter().copied(), &l)) {
                             break 'scan;
                         }
                         (front, back_to, fronting) = (best, Some(start), true);
@@ -3475,7 +3578,7 @@ impl Segment<'_> {
                         let most = bent.iter().fold(ql[1].rest, |m, &(_, k)| m.max(lq[k][1].rest));
                         next_level_leaning(&levels[1], &ql[1], most, |r| q_of(r)[1].rest, cut, alive, lanes.as_mut().map(|l| (l, 0)));
                     }
-                    if lanes.is_some_and(|l| !checks.read_rows(s, levels, 1, read.iter().copied(), &l)) {
+                    if lanes.is_some_and(|l| !checks.read_rows(s, levels, ids, 1, read.iter().copied(), &l)) {
                         break 'scan;
                     }
                     if !before.is_empty() && before.len() > alive.len() {
@@ -3530,8 +3633,17 @@ impl Segment<'_> {
                         }
                     }
                 }
+                // With sums and a bar, the levels from here on are read ahead (`Ahead`) for every
+                // row that may read them at the bar as it stands, each level's rows checked as one
+                // stream, not a row at a time as the loop would check them. (At 200 dimensions 95%
+                // of the rows outlast the first level: checked one by one, a search of every list
+                // of GloVe's 1M rows took 15% longer, the same rows returned.)
+                let pre_read = !ahead && from < levels.len() && set(&heap) && checks.lanes(s).is_some();
+                if pre_read && !ahead_read.read(checks, s, levels, ids, &ql, |r| if deep && !bent.is_empty() { q_of(r) } else { &ql[..] }, from, cut, alive) {
+                    break 'scan;
+                }
                 'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
-                    if let Some(&(_, ahead, _)) = alive.get(i + ROW_AHEAD) {
+                    if let Some(&(_, ahead, _)) = alive.get(i + ROW_AHEAD).filter(|_| !pre_read) {
                         next.iter().for_each(|l| prefetch(l, ahead));
                         checks.prefetch(s, levels.len(), from, ahead);
                     }
@@ -3543,12 +3655,13 @@ impl Segment<'_> {
                         continue;
                     }
                     for (li, (l, q)) in levels.iter().zip(if deep && !bent.is_empty() { q_of(r) } else { &ql[..] }).enumerate().skip(from) {
-                        if !(ahead && li == from) && !checks.row(s, levels, ids, li, r) {
+                        let given = if pre_read { ahead_read.dots(i, li, from) } else { None };
+                        if !(ahead && li == from) && given.is_none() && !checks.row(s, levels, ids, li, r) {
                             break 'scan;
                         }
                         touch_row(l, r);
                         let [l1, err, rho, half] = *l.num(r);
-                        let (dot, fine) = level_dots(l, q, r);
+                        let (dot, fine) = given.unwrap_or_else(|| level_dots(l, q, r));
                         known += if q.fine.is_empty() {
                             q.scale * dot as f32 + q.half * l1 + q.norm * err
                         } else {
@@ -3777,7 +3890,7 @@ impl Segment<'_> {
                         }
                     }, lanes.as_mut().map(|l| (l, g * SPARSE_AHEAD)));
                 }
-                if lanes.is_some_and(|l| !checks.read_rows(0, levels, 0, chunk.iter().copied(), &l)) {
+                if lanes.is_some_and(|l| !checks.read_rows(0, levels, ids, 0, chunk.iter().copied(), &l)) {
                     return Vec::new();
                 }
             }
@@ -3840,6 +3953,7 @@ impl Segment<'_> {
         let mut above = [f32::NEG_INFINITY; KEPT_BUCKETS + 1]; // (the highest upper bound from each bucket on)
         let (mut bucket, mut target, mut bucketed) = (KEPT_BUCKETS, 2 * first, false);
         let mut read: Vec<usize> = Vec::new(); // (rows as a kernel read them, for their sums)
+        let mut ahead_read = Ahead::default(); // (the levels past the second, read ahead)
         let mut in_block: Vec<u32> = Vec::new();
         let mut before: Vec<(usize, f32)> = Vec::new();
         loop {
@@ -3885,7 +3999,7 @@ impl Segment<'_> {
                         before.extend(alive.iter().map(|a| (a.1, a.2)));
                     }
                     next_level(&levels[1], &ql[1], cut, alive, lanes.as_mut().map(|l| (l, 0)));
-                    if lanes.is_some_and(|l| !checks.read_rows(s, levels, 1, read.iter().copied(), &l)) {
+                    if lanes.is_some_and(|l| !checks.read_rows(s, levels, ids, 1, read.iter().copied(), &l)) {
                         return Vec::new();
                     }
                     if before.len() > alive.len() {
@@ -3940,8 +4054,13 @@ impl Segment<'_> {
                         }
                     }
                 }
+                // With sums and a bar, the levels from here on read ahead, as `scan_checked` does.
+                let pre_read = !ahead && from < nl && set_of(&heap, k) && checks.lanes(s).is_some();
+                if pre_read && !ahead_read.read(checks, s, levels, ids, ql, |_| ql, from, cut, alive) {
+                    return Vec::new();
+                }
                 'row: for (i, &(ub, r, mut known)) in alive.iter().enumerate() {
-                    if let Some(&(_, ahead_row, _)) = alive.get(i + ROW_AHEAD) {
+                    if let Some(&(_, ahead_row, _)) = alive.get(i + ROW_AHEAD).filter(|_| !pre_read) {
                         next.iter().for_each(|l| prefetch(l, ahead_row));
                         checks.prefetch(s, nl, from, ahead_row);
                     }
@@ -3952,12 +4071,13 @@ impl Segment<'_> {
                         continue;
                     }
                     for (li, (l, q)) in levels.iter().zip(ql).enumerate().skip(from) {
-                        if !(ahead && li == from) && !checks.row(s, levels, ids, li, r) {
+                        let given = if pre_read { ahead_read.dots(i, li, from) } else { None };
+                        if !(ahead && li == from) && given.is_none() && !checks.row(s, levels, ids, li, r) {
                             return Vec::new();
                         }
                         touch_row(l, r);
                         let [l1, err, rho, half] = *l.num(r);
-                        let (dot, fine) = level_dots(l, q, r);
+                        let (dot, fine) = given.unwrap_or_else(|| level_dots(l, q, r));
                         known += if q.fine.is_empty() {
                             q.scale * dot as f32 + q.half * l1 + q.norm * err
                         } else {
@@ -4472,16 +4592,57 @@ mod tests {
     /// machine's widest path and on the paths of a machine without AVX-512 or without VNNI, which
     /// must agree (`check::Paths`: held while they are taken).
     fn rows_sums(l: &Level, rows: impl Iterator<Item = usize> + Clone) -> check::Sums {
+        rows_sums_with(l, rows, None)
+    }
+
+    /// `rows_sums`, with each row's id (`ids[r]`) if given: rows at the last level.
+    fn rows_sums_with(l: &Level, rows: impl Iterator<Item = usize> + Clone, ids: Option<&[u64]>) -> check::Sums {
         let paths = check::Paths::hold();
         let [wide, narrow, no_vnni] = [(false, false), (true, false), (false, true)].map(|(narrow, no_vnni)| {
             paths.set(narrow, no_vnni);
             let mut s = check::Sums::default();
-            check::stream(&mut s, rows.clone(), |r| check::row_spans(l, r, None));
+            check::stream(&mut s, rows.clone(), |r| check::row_spans(l, r, ids.map(|ids| &ids[r])));
             s
         });
         assert_eq!(wide, narrow, "the sums without AVX-512");
         assert_eq!(wide, no_vnni, "the sums without VNNI");
         wide
+    }
+
+    /// `read_level` (and AVX-512's kernel for it) gives each of `rows` its dots (`dots`) and adds
+    /// the rows' sums as a stream, with their ids or without, as `rows_sums_with` does.
+    fn read_level_matches(l: &Level, q: &QLevel, rows: &[usize], dots: impl Fn(usize) -> (i32, i32), what: &str) {
+        let ids: Vec<u64> = (0..l.n as u64).map(|i| (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+        let want: Vec<(i32, i32)> = rows.iter().map(|&r| dots(r)).collect();
+        for ids in [None, Some(&ids[..])] {
+            let sums = rows_sums_with(l, rows.iter().copied(), ids);
+            let (mut got, mut sum) = (Vec::new(), check::Sums::default());
+            read_level(l, q, rows, ids, &mut got, &mut sum);
+            assert_eq!(got, want, "{what}, ids: {}: the dots", ids.is_some());
+            assert_eq!(sum, sums, "{what}, ids: {}: the sums", ids.is_some());
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (mut got, mut sum) = (vec![(0, 0); rows.len()], check::Sums::default());
+                if level_dots_kernel(l, q, rows, ids, &mut got, &mut sum) {
+                    assert_eq!(got, want, "{what}, ids: {}: the kernel's dots", ids.is_some());
+                    assert_eq!(sum, sums, "{what}, ids: {}: the kernel's sums", ids.is_some());
+                }
+            }
+        }
+    }
+
+    /// `x86::level_dots` for the level's width; false where it has no kernel.
+    #[cfg(target_arch = "x86_64")]
+    fn level_dots_kernel(l: &Level, q: &QLevel, rows: &[usize], ids: Option<&[u64]>, out: &mut [(i32, i32)], sums: &mut check::Sums) -> bool {
+        macro_rules! pick {
+            ($($pieces:literal)*) => {
+                match (l.hi - l.lo) / 16 {
+                    $($pieces => x86::level_dots::<$pieces>(l, q, rows, ids, out, sums),)*
+                    _ => false,
+                }
+            };
+        }
+        (l.hi - l.lo) % 16 == 0 && pick!(1 2 3 4 5 6 7 8 10 12 16 24 32)
     }
 
     /// A kernel that adds the sums of the rows it reads (`x86::first_level`, `first_rows`,
@@ -4635,6 +4796,7 @@ mod tests {
                     kernel_sums(sums, &format!("P = {P}, {len} rows, {isa:?}{how}"), |sum| x86::next_level::<P>(isa, l, &q, cut, &mut got, sum));
                     assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}{how}, with sums");
                 }
+                read_level_matches(l, &q, &alive.iter().map(|a| a.1).collect::<Vec<_>>(), dots, &format!("P = {P}, {len} rows, two terms: {two}{how}"));
             }
         }
     }
@@ -4831,6 +4993,7 @@ mod tests {
                     kernel_sums(sums, &format!("P = {P}, {len} rows, {isa:?}{how}"), |sum| x86::next_level::<P>(isa, l, &q, cut, &mut got, sum));
                     assert_eq!(bits(&want), bits(&got), "P = {P}, {len} rows, {isa:?}, two terms: {two}{how}, with sums");
                 }
+                read_level_matches(l, &q, &alive.iter().map(|a| a.1).collect::<Vec<_>>(), dots, &format!("P = {P}, {len} rows, two terms: {two}{how}"));
             }
         }
     }
