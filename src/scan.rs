@@ -3609,6 +3609,43 @@ impl Segment<'_> {
         if !checks.ok() {
             return Vec::new();
         }
+        // A search of some lists closes its result with a row it ruled out with proof, met on the
+        // way. Near a group of near-copies the sketches dismiss every other row of the lists read,
+        // and a row dismissed by its sketch is never one: the host cannot then release the rows it
+        // holds, and searches again, wider (138,000 rows of Cohere's 768 dimensions with 2,000
+        // groups of 20 near-copies: at proven.recall 0.95 a query near a group took 6.5 ms, 6.5 at
+        // proven.tail 1, 3.1 with proven.k 40, and the exact search 2.1). So, of the lists read
+        // that do not lean, farthest first, a few rows not found (`CLOSING_TRIES`), checked whole,
+        // and the first whose lower bound from every level is past the k-th upper bound closes
+        // the result: a row farther than every row the host needs, so that it can release them.
+        // (Any row will do, wherever it lies; the first level alone left 6 of 120 searches near a
+        // group in the test below without one. Where a list leans, the query's own levels would
+        // not bound its rows. A search of every list needs none: the host knows it has every row.)
+        if beyond.is_none() && probes < lists && radius.is_none() && set(&heap) {
+            if let Some((levels, off, ids, include, None)) = stores[0] {
+                let kth = heap.peek().unwrap().0;
+                let mut met: Vec<u64> = found.iter().map(|h| h.id).collect();
+                met.sort_unstable();
+                let usable = |r: usize| include.is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1) && met.binary_search(&ids[r]).is_err();
+                let mut tries = 0;
+                'close: for at in (0..next.min(order.len())).rev().filter(|&at| at >= near || lean_of[at] == u32::MAX) {
+                    let list = order[at].1;
+                    for r in (off[list] as usize..off[list + 1] as usize).filter(|&r| usable(r)) {
+                        if tries == CLOSING_TRIES {
+                            break 'close;
+                        }
+                        tries += 1;
+                        if !(0..levels.len()).all(|li| checks.row(0, levels, ids, li, r)) {
+                            return Vec::new();
+                        }
+                        if bounds(levels, r).0 > kth {
+                            beyond = Some((0, r));
+                            break 'close;
+                        }
+                    }
+                }
+            }
+        }
         // (the row to close with, as its id and its own true lower bound; not one that is also
         // among the rows found, which a row met as its copy can be: checked whole first, as it
         // may have been ruled out before its deeper levels were read)
@@ -5343,5 +5380,64 @@ mod tests {
         }
         assert!(within > 0, "no row of the grid comes back with bounds");
         assert!(twice.is_empty(), "{} searches return a row twice, first: {}", twice.len(), twice[0]);
+    }
+
+    /// Near a group of near-copies, a search of some lists, proving or not, still closes its
+    /// result, with a row ruled out with proof (not one it returns) whose bound is at most its
+    /// true distance.
+    /// Without one the host cannot release the rows it holds and searches again, wider, until a
+    /// search reads every list: approximate searches near such groups were slower than the exact
+    /// search (138,000 rows of Cohere 1M with 2,000 groups of 20 near-copies).
+    #[test]
+    fn a_search_near_copies_closes() {
+        use crate::{BuildOptions, Tolerance};
+        let (d, base, groups, copies, k) = (160, 6000, 30, 19, 10);
+        let mut rows = cluster_rows(base, d, 0x6e64_7570);
+        let mut next = rng(0x6e64_7571);
+        // (about a standard normal: four uniforms on -1..1, scaled)
+        let mut gauss = move || (0..4).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).sum::<f32>() * 0.866;
+        let picked: Vec<usize> = (0..groups).map(|g| g * (base / groups) + 7).collect();
+        for &p in &picked {
+            let row = rows[p * d..][..d].to_vec();
+            let scale = 0.01 * row.iter().map(|x| x * x).sum::<f32>().sqrt() / (d as f32).sqrt();
+            for _ in 0..copies {
+                for &x in &row {
+                    let noise = scale * gauss();
+                    rows.push(x + noise);
+                }
+            }
+        }
+        let n = rows.len() / d;
+        let bytes = crate::build(&rows, d, &(0..n as u64).collect::<Vec<_>>(), &BuildOptions { lists: 40, ..Default::default() }).unwrap();
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        // SAFETY: the words hold at least bytes.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+        // SAFETY: the words' bytes, 8-aligned.
+        let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
+        let dist = |q: &[f32], id: u64| -> f64 { q.iter().zip(&rows[id as usize * d..][..d]).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum() };
+        let (mut searches, mut closed, mut bad) = (0, 0, Vec::<String>::new());
+        for &p in &picked {
+            let row = &rows[p * d..][..d];
+            let scale = 0.05 * row.iter().map(|x| x * x).sum::<f32>().sqrt() / (d as f32).sqrt();
+            let q: Vec<f32> = row.iter().map(|&x| x + scale * gauss()).collect();
+            for (probes, tail) in [1, 2, 4, 8].into_iter().flat_map(|p| [(p, 0.5), (p, 1.0)]) {
+                let mut sc = Scratch::default();
+                let hits = seg.search_also(&q, k, probes, Tolerance::default(), None, tail, &[], &mut sc);
+                searches += 1;
+                let closing: Vec<&Hit> = hits.iter().filter(|h| !h.upper.is_finite()).collect();
+                closed += (closing.len() == 1) as usize;
+                for h in &hits {
+                    let t = dist(&q, h.id);
+                    if h.lower > t || (h.upper.is_finite() && t > h.upper) {
+                        bad.push(format!("group of row {p}, {probes} lists, tail {tail}: row {} bounds {}..{} miss {t}", h.id, h.lower, h.upper));
+                    }
+                }
+                if closing.len() > 1 || closing.iter().any(|c| hits.iter().filter(|h| h.id == c.id).count() > 1) {
+                    bad.push(format!("group of row {p}, {probes} lists, tail {tail}: closing rows {closing:?}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert_eq!(closed, searches, "{} of {searches} searches near a group return no row to close with", searches - closed);
     }
 }
