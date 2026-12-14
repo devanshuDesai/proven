@@ -311,18 +311,183 @@ fn past_unranked(read: usize, finished: usize, least: f64) -> bool {
 /// Rows added to a segment after it was built: encoded with the segment's own basis and steps
 /// (`Segment::encode`), filed under its lists, and laid out as the segment lays out its own, so
 /// a search reads them the same way and bounds them by the same proof.
+///
+/// An `Extra` owns its buffers (`new`) or borrows them from bytes the host maps (`from_bytes`), so
+/// that processes can share one copy of it. Either way a search reads them the same way.
 pub struct Extra {
-    pub(crate) codes: Vec<Vec<i8>>,      // per level, rows x width, in list order
-    pub(crate) meta: Vec<Vec<[f32; 4]>>, // per level, as `Level::meta`
-    pub(crate) off: Vec<u64>,            // rows of list i are off[i]..off[i + 1]
-    pub(crate) ids: Vec<u64>,
+    pub(crate) codes: Vec<Buf<i8>>,      // per level, rows x width, in list order
+    pub(crate) meta: Vec<Buf<[f32; 4]>>, // per level, as `Level::meta`
+    pub(crate) off: Buf<u64>,            // rows of list i are off[i]..off[i + 1]
+    pub(crate) ids: Buf<u64>,
     pub(crate) bmax: f64,                // the largest |row - mean| among them
-    order: Vec<u32>,                     // for each row as given, its place here
-    given: Vec<u32>,                     // for each place here, the row as given
+    order: Buf<u32>,                     // for each row as given, its place here
+    given: Buf<u32>,                     // for each place here, the row as given
     /// Each row's sketch (`Encoded::sketch`), rows x (sketch bits / 8), and its four numbers; empty
     /// if the segment keeps no sketches. Read only when the rows are folded into a segment.
-    pub(crate) sketch: Vec<u8>,
-    pub(crate) sketch_numbers: Vec<[f32; 4]>,
+    pub(crate) sketch: Buf<u8>,
+    pub(crate) sketch_numbers: Buf<[f32; 4]>,
+    /// What of the segment the rows were encoded for their bytes record (`to_bytes`).
+    shape: Shape,
+    /// Made from bytes (`from_bytes`): their read checks, which a search checks what it reads
+    /// against. None for rows gathered in memory (`new`), which need none.
+    pub(crate) checks: Option<ExtraChecks>,
+}
+
+/// The read checks of an `Extra` made from bytes (`Extra::from_bytes`): a CRC-32C of each row's
+/// unit at each level (its numbers and codes, and with the last level its id: `check::row_unit`),
+/// row r's at level li at r * nl + li, borrowed from the bytes; and of each section read whole
+/// (`EXTRA_SLOTS`), copied. A search checks each unit of the rows it reads before the unit's bytes
+/// decide anything, as for a segment's own rows (`Guard`); a fold checks every one it copies.
+pub(crate) struct ExtraChecks {
+    units: &'static [u32],
+    slots: [u64; EXTRA_SLOTS],
+}
+
+/// A buffer of an `Extra`: its own, or borrowed from mapped bytes (`Extra::from_bytes`). The
+/// `'static` is not true of borrowed bytes: `from_bytes`'s caller keeps them for as long as the
+/// `Extra` lives. So a borrowed slice is only ever read through the `Extra` (by deref), never
+/// taken out of it.
+pub(crate) type Buf<T> = std::borrow::Cow<'static, [T]>;
+
+/// What an `Extra` keeps of the segment its rows were encoded for, to write in its bytes and to
+/// check them against the segment `from_bytes` is given: the dimension, the metric, each level's
+/// (lo, hi, bits) and the sketch bytes a row. (The lists are `off`'s.)
+#[derive(Clone, Debug, PartialEq)]
+struct Shape {
+    d: usize,
+    metric: Metric,
+    levels: Vec<[usize; 3]>,
+    sketch: usize,
+}
+
+impl Shape {
+    fn of(seg: &Segment) -> Shape {
+        Shape { d: seg.d, metric: seg.metric, levels: seg.levels.iter().map(|l| [l.lo, l.hi, l.bits]).collect(), sketch: seg.sketch_bytes() }
+    }
+
+    /// Bytes of the header (`Extra::to_bytes`).
+    fn head(&self) -> usize {
+        8 * (EXTRA_FIXED + 4 * self.levels.len())
+    }
+}
+
+/// An `Extra`'s bytes (`Extra::to_bytes`) start with this word, then `EXTRA_VERSION`.
+const EXTRA_MAGIC: u64 = u64::from_le_bytes(*b"PROVEXT1");
+const EXTRA_VERSION: u64 = 1;
+/// Header words before the levels' four each.
+const EXTRA_FIXED: usize = 9;
+/// The read checks' slots: a CRC-32C (in the low 32 bits of a u64) of each section read whole.
+const SLOT_HEAD: usize = 0;
+const SLOT_OFF: usize = 1;
+const SLOT_IDS: usize = 2;
+const SLOT_ORDER: usize = 3;
+const SLOT_GIVEN: usize = 4;
+pub(crate) const SLOT_SKETCH: usize = 5;
+pub(crate) const SLOT_SKETCH_NUMBERS: usize = 6;
+const EXTRA_SLOTS: usize = 7;
+/// The sections the slots check, by name (`Damage::AddedSection`).
+const EXTRA_SLOT_NAMES: [&str; EXTRA_SLOTS] = ["header", "offsets", "ids", "order", "given", "sketches", "sketches' numbers"];
+
+/// Bytes of codes a row at a level of (lo, hi, bits), as `Level::bytes`.
+fn level_bytes([lo, hi, bits]: [usize; 3]) -> usize {
+    (hi - lo) * bits / 8
+}
+
+/// `n` rounded up to 8.
+fn pad8(n: usize) -> Option<usize> {
+    Some(n.checked_add(7)? & !7)
+}
+
+/// The sizes in bytes of an `Extra`'s sections in order, before padding (`Extra::to_bytes`):
+/// offsets, ids, order, given, each level's numbers, each level's codes, sketches and their
+/// numbers, the rows' read checks and the sections'. `None` if they do not fit in a `usize`.
+fn extra_sections(rows: usize, lists: usize, shape: &Shape) -> Option<Vec<usize>> {
+    let mut s = vec![lists.checked_add(1)?.checked_mul(8)?, rows.checked_mul(8)?, rows.checked_mul(4)?, rows.checked_mul(4)?];
+    for _ in &shape.levels {
+        s.push(rows.checked_mul(16)?);
+    }
+    for &l in &shape.levels {
+        s.push(rows.checked_mul(level_bytes(l))?);
+    }
+    s.push(rows.checked_mul(shape.sketch)?);
+    s.push(if shape.sketch > 0 { rows.checked_mul(16)? } else { 0 });
+    s.push(rows.checked_mul(shape.levels.len())?.checked_mul(4)?);
+    s.push(8 * EXTRA_SLOTS);
+    Some(s)
+}
+
+/// The whole length of an `Extra`'s bytes: the header, each section padded to 8, the checksum.
+fn extra_len(head: usize, sections: &[usize]) -> Option<usize> {
+    sections.iter().try_fold(head, |at, &s| at.checked_add(pad8(s)?))?.checked_add(8)
+}
+
+/// Writes bytes to `out` a section at a time, and adds them up as it goes: a CRC-32C of them all
+/// (`crc`), and of the section being written if it has a read check of its own (`part`)
+/// (`Extra::write_to`).
+struct Sink<'w, W: std::io::Write> {
+    out: &'w mut W,
+    crc: u32,
+    part: Option<u32>,
+    len: usize,
+}
+
+impl<W: std::io::Write> Sink<'_, W> {
+    fn put(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.crc = check::update(self.crc, b);
+        if let Some(part) = &mut self.part {
+            *part = check::update(*part, b);
+        }
+        self.len += b.len();
+        self.out.write_all(b)
+    }
+
+    /// `v`, numbers of `word` bytes, little-endian.
+    fn numbers<T>(&mut self, v: &[T], word: usize) -> std::io::Result<()> {
+        let b = crate::build::bytes_of(v);
+        if cfg!(target_endian = "little") || word == 1 {
+            return self.put(b);
+        }
+        let mut buf = [0u8; 4096]; // (a multiple of every word)
+        for piece in b.chunks(buf.len()) {
+            let t = &mut buf[..piece.len()];
+            t.copy_from_slice(piece);
+            t.chunks_exact_mut(word).for_each(|w| w.reverse());
+            self.put(t)?;
+        }
+        Ok(())
+    }
+
+    /// Ends a section with zeros to a multiple of 8 bytes; its CRC-32C (of its bytes before
+    /// them), if it was begun by `section`.
+    fn end(&mut self) -> std::io::Result<u64> {
+        let crc = self.part.take().map_or(0, |part| !part);
+        self.put(&[0u8; 8][..self.len.next_multiple_of(8) - self.len])?;
+        Ok(crc as u64)
+    }
+
+    /// A section of `v` with a read check of its own (`numbers`, `end`): its CRC-32C.
+    fn section<T>(&mut self, v: &[T], word: usize) -> std::io::Result<u64> {
+        self.part = Some(!0);
+        self.numbers(v, word)?;
+        self.end()
+    }
+
+    /// A section of `v` without one (the rows' numbers and codes, checked a row at a time).
+    fn plain<T>(&mut self, v: &[T], word: usize) -> std::io::Result<()> {
+        self.numbers(v, word)?;
+        self.end().map(|_| ())
+    }
+}
+
+/// `b` as `T`s (plain numbers, any bits a valid value), for as long as the caller says.
+///
+/// # Safety
+/// `b` starts at an address aligned for `T` and holds a whole number of them, and stays unchanged
+/// and mapped for as long as the slice returned is used.
+unsafe fn view<T>(b: &[u8]) -> &'static [T] {
+    debug_assert!(b.as_ptr() as usize % align_of::<T>() == 0 && b.len() % size_of::<T>() == 0);
+    // SAFETY: the caller's.
+    unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<T>(), b.len() / size_of::<T>()) }
 }
 
 /// One row as `Segment::encode` returns it: what the host stores for a row added after the build.
@@ -390,7 +555,19 @@ impl Extra {
         }
         let mut given = vec![0u32; rows];
         order.iter().enumerate().for_each(|(i, &p)| given[p as usize] = i as u32);
-        Extra { codes, meta, off, ids, bmax, order, given, sketch, sketch_numbers }
+        Extra {
+            codes: codes.into_iter().map(Buf::Owned).collect(),
+            meta: meta.into_iter().map(Buf::Owned).collect(),
+            off: Buf::Owned(off),
+            ids: Buf::Owned(ids),
+            bmax,
+            order: Buf::Owned(order),
+            given: Buf::Owned(given),
+            sketch: Buf::Owned(sketch),
+            sketch_numbers: Buf::Owned(sketch_numbers),
+            shape: Shape::of(seg),
+            checks: None,
+        }
     }
 
     pub fn rows(&self) -> usize {
@@ -416,7 +593,7 @@ impl Extra {
     /// The added rows' levels, as wide as `seg`'s. The kernels read a row's codes by the segment's
     /// widths, so rows encoded for another segment (another dimension or other widths) are refused
     /// here: their codes would be read past their end.
-    fn levels<'a>(&'a self, seg: &Segment) -> Vec<Level<'a>> {
+    pub(crate) fn levels<'a>(&'a self, seg: &Segment) -> Vec<Level<'a>> {
         assert!(self.codes.len() == seg.levels.len() && self.meta.len() == seg.levels.len(), "added rows of this segment: a level each");
         seg.levels
             .iter()
@@ -428,6 +605,267 @@ impl Extra {
                 level
             })
             .collect()
+    }
+
+    /// The length of `to_bytes`.
+    pub fn byte_len(&self) -> usize {
+        let sections = extra_sections(self.rows(), self.off.len() - 1, &self.shape).expect("an Extra's sections fit in memory");
+        extra_len(self.shape.head(), &sections).expect("an Extra's sections fit in memory")
+    }
+
+    /// The rows as bytes that `from_bytes` reads back, borrowing them where they lie: `byte_len`
+    /// of them. A host writes them to a file once and every process maps it.
+    ///
+    /// The layout, little-endian throughout. A header of u64 words:
+    /// - 0: the magic `PROVEXT1` (its 8 bytes as they read); 1: the format version, 1;
+    /// - 2: rows; 3: lists; 4: the segment's dimension; 5: its metric (0 L2, 1 cosine);
+    /// - 6: levels (nl); 7: sketch bytes a row (0 if the segment keeps no sketches);
+    /// - 8: bmax, the largest |row - mean| of the rows (an f64's bits);
+    /// - then four words a level: its lo, hi and bits as the segment has them, and its bytes of
+    ///   codes a row (`(hi - lo) * bits / 8`: two codes a byte at 4 bits).
+    ///
+    /// Then the sections, each starting at a multiple of 8 bytes (from the start, so at an address
+    /// aligned to 8 where the bytes start at one), padded with zeros to a multiple of 8:
+    /// - the lists' offsets, lists + 1 u64 (rows of list i are at places off[i]..off[i + 1]);
+    /// - the ids, rows u64, by place;
+    /// - order, rows u32 (each row as given to `new`, its place); given, rows u32 (the inverse);
+    /// - each level's numbers in turn, rows [f32; 4] (a row's sum of |code|, error norm and tail
+    ///   norm at the level, then |row - mean|^2 / 2, as `Encoded::numbers` gives them);
+    /// - each level's codes in turn, rows x its bytes a row (i8; packed at 4 bits as the segment
+    ///   packs them);
+    /// - the sketches, rows x sketch bytes (u8); their numbers, rows [f32; 4] (none without sketches);
+    /// - the rows' read checks, rows x nl u32: row r's at level li at r * nl + li, the CRC-32C of
+    ///   its numbers, then its codes, then (at the last level) its id, as they lie above (the unit
+    ///   a segment's read checks give a row at a level);
+    /// - the sections' read checks, 7 u64, each a CRC-32C in its low 32 bits (the high 32 are 0):
+    ///   of the header, the offsets, the ids, order, given, the sketches and their numbers, each
+    ///   section's bytes without its padding.
+    ///
+    /// Last, a u64: the CRC-32C of every byte before it, in its low 32 bits; the high 32 are 0.
+    /// (Every CRC-32C here is the one the segments' read checks compute: `check::crc`.)
+    ///
+    /// Rows read from bytes are written with the read checks they came with, so that damage to
+    /// them is still found in the copy.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.byte_len());
+        self.write_to(&mut out).expect("a Vec takes every byte");
+        out
+    }
+
+    /// Writes the bytes `to_bytes` returns to `out`, a section at a time, without making them all
+    /// first: a host can write a large `Extra` to a file without a second copy of it in memory.
+    /// (The rows' read checks are made as they are written, a few thousand rows at a time.)
+    pub fn write_to(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut sink = Sink { out, crc: !0, part: None, len: 0 };
+        let mut head = vec![EXTRA_MAGIC, EXTRA_VERSION, self.rows() as u64, (self.off.len() - 1) as u64, self.shape.d as u64, self.shape.metric as u64];
+        head.extend([self.shape.levels.len() as u64, self.shape.sketch as u64, self.bmax.to_bits()]);
+        head.extend(self.shape.levels.iter().flat_map(|&l| [l[0], l[1], l[2], level_bytes(l)].map(|x| x as u64)));
+        let mut slots = [0u64; EXTRA_SLOTS];
+        slots[SLOT_HEAD] = sink.section(&head, 8)?;
+        slots[SLOT_OFF] = sink.section(&self.off, 8)?;
+        slots[SLOT_IDS] = sink.section(&self.ids, 8)?;
+        slots[SLOT_ORDER] = sink.section(&self.order, 4)?;
+        slots[SLOT_GIVEN] = sink.section(&self.given, 4)?;
+        for meta in &self.meta {
+            sink.plain(meta, 4)?;
+        }
+        for codes in &self.codes {
+            sink.plain(codes, 1)?;
+        }
+        slots[SLOT_SKETCH] = sink.section(&self.sketch, 1)?;
+        slots[SLOT_SKETCH_NUMBERS] = sink.section(&self.sketch_numbers, 4)?;
+        match &self.checks {
+            Some(c) => {
+                sink.plain(c.units, 4)?;
+                slots = c.slots;
+            }
+            None => {
+                let levels = self.own_levels();
+                let nl = levels.len();
+                let mut units: Vec<u32> = Vec::with_capacity(4096 * nl);
+                for r in 0..self.rows() {
+                    units.extend(levels.iter().enumerate().map(|(li, l)| check::row_unit(l, r, (li + 1 == nl).then(|| &self.ids[r]))));
+                    if units.len() >= 4096 * nl {
+                        sink.numbers(&units, 4)?;
+                        units.clear();
+                    }
+                }
+                sink.numbers(&units, 4)?;
+                sink.end()?;
+            }
+        }
+        sink.section(&slots, 8)?;
+        let (crc, len) = (!sink.crc, sink.len);
+        debug_assert_eq!(len + 8, self.byte_len());
+        sink.out.write_all(&(crc as u64).to_le_bytes())
+    }
+
+    /// The rows' levels, as wide as those of the segment they were encoded for.
+    fn own_levels(&self) -> Vec<Level<'_>> {
+        self.shape.levels.iter().zip(&self.codes).zip(&self.meta).map(|((&[lo, hi, bits], codes), meta)| Level::dense(lo, hi, bits, codes, meta)).collect()
+    }
+
+    /// Added rows that borrow their buffers from `bytes`, as `to_bytes` wrote them, without
+    /// copying: what a host does with a file of them that it maps. `seg` is the segment the rows
+    /// were encoded for.
+    ///
+    /// Reads the header, the offsets, `order` and `given` whole, and checks them against their
+    /// checksums; and with `check_sum`, every byte against the checksum at the end. Searches
+    /// (`Segment::search_also`, `within_also`) then check each unit of the rows they read, as they
+    /// read it, against the rows' read checks (and the offsets whole, once a search; the ids whole
+    /// where a search returns every row), as a segment's searches check its rows: on a mismatch
+    /// they return no rows and name the unit (`Scratch::damage`, `Damage::Added`,
+    /// `Damage::AddedSection`). A fold checks every row it copies, and the sketches. So without
+    /// `check_sum`, bytes damaged where no search or fold reads them go unnoticed until one does.
+    ///
+    /// An error, never a panic or a read past the end, when: the bytes do not start at an address
+    /// aligned to 8; the magic or the version is not this format's; their length is not the one
+    /// their header gives; the header does not match `seg` (its lists, dimension, metric, levels
+    /// with each one's lo, hi, bits and bytes a row, and sketch bytes a row); bmax is not a finite
+    /// number at least 0; the offsets do not rise from 0 to rows; `order` and `given` are not
+    /// inverse permutations of 0..rows; padding is not zero; the header, the offsets, `order` or
+    /// `given` do not match their checksums; or, with `check_sum`, the checksum at the end does
+    /// not match. On a big-endian machine, always an error.
+    ///
+    /// # Safety
+    /// `bytes` must stay mapped and unchanged for as long as the `Extra` returned lives (a host
+    /// keeps the map beside it, and drops the `Extra` first).
+    pub unsafe fn from_bytes(seg: &Segment, bytes: &[u8], check_sum: bool) -> Result<Extra, String> {
+        fn no<T>(what: impl std::fmt::Display) -> Result<T, String> {
+            Err(format!("proven added rows: {what}"))
+        }
+        if cfg!(target_endian = "big") {
+            return no("their bytes are little-endian, and are borrowed only on a little-endian machine");
+        }
+        if bytes.as_ptr() as usize % 8 != 0 {
+            return no("their bytes must start at an address aligned to 8");
+        }
+        let len = bytes.len();
+        let word_at = |b: &[u8], i: usize| b.get(8 * i..).and_then(|b| b.get(..8)).and_then(|w| <[u8; 8]>::try_from(w).ok()).map(u64::from_le_bytes);
+        let word = |i: usize| -> Result<u64, String> {
+            match word_at(bytes, i) {
+                Some(w) => Ok(w),
+                None => no(format!("{len} bytes, fewer than their header")),
+            }
+        };
+        if word(0)? != EXTRA_MAGIC {
+            return no("not the bytes of added rows (Extra::to_bytes)");
+        }
+        if word(1)? != EXTRA_VERSION {
+            return no(format!("format version {}, where this reader reads {EXTRA_VERSION}", word(1)?));
+        }
+        let shape = Shape::of(seg);
+        let (rows, lists, nl) = (word(2)?, word(3)?, shape.levels.len());
+        let mut wrong = Vec::new();
+        for (what, has, wants) in [("lists", lists, seg.lists() as u64), ("dimensions", word(4)?, shape.d as u64), ("metric", word(5)?, shape.metric as u64), ("levels", word(6)?, nl as u64), ("sketch bytes a row", word(7)?, shape.sketch as u64)] {
+            if has != wants {
+                wrong.push(format!("{what} {has}, where the segment has {wants}"));
+            }
+        }
+        if wrong.is_empty() {
+            for (i, &l) in shape.levels.iter().enumerate() {
+                for (j, (what, wants)) in [("lo", l[0]), ("hi", l[1]), ("bits", l[2]), ("bytes a row", level_bytes(l))].into_iter().enumerate() {
+                    let has = word(EXTRA_FIXED + 4 * i + j)?;
+                    if has != wants as u64 {
+                        wrong.push(format!("level {i}'s {what} {has}, where the segment's is {wants}"));
+                    }
+                }
+            }
+        }
+        if !wrong.is_empty() {
+            return no(format!("made for another segment: {}", wrong.join(", ")));
+        }
+        let bmax = f64::from_bits(word(8)?);
+        if !(bmax.is_finite() && bmax >= 0.0) {
+            return no(format!("bmax {bmax}, not a finite number at least 0"));
+        }
+        // (`order` and `given` name places in u32)
+        let Some(rows) = usize::try_from(rows).ok().filter(|&r| r <= u32::MAX as usize) else {
+            return no(format!("{rows} rows, more than places a u32 names"));
+        };
+        let lists = lists as usize; // (the segment's)
+        let Some((sections, want)) = extra_sections(rows, lists, &shape).and_then(|s| extra_len(shape.head(), &s).map(|l| (s, l))) else {
+            return no(format!("{rows} rows, more than fit in memory"));
+        };
+        if len != want {
+            return no(format!("{len} bytes, where their header gives {want}"));
+        }
+        if check_sum {
+            let stored = word(len / 8 - 1)?;
+            if stored != check::crc(&[&bytes[..len - 8]]) as u64 {
+                return no("their bytes do not match their checksum");
+            }
+        }
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(sections.len());
+        let mut at = shape.head();
+        for &size in &sections {
+            let end = at + size; // (within `want`: no overflow)
+            let next = end.next_multiple_of(8);
+            match (bytes.get(at..end), bytes.get(end..next)) {
+                (Some(part), Some(pad)) if pad.iter().all(|&b| b == 0) => parts.push(part),
+                (Some(_), Some(_)) => return no(format!("padding at byte {end} is not zero")),
+                _ => return no(format!("{len} bytes, where their header gives {want}")),
+            }
+            at = next;
+        }
+        let slots: [u64; EXTRA_SLOTS] = std::array::from_fn(|i| word_at(parts[7 + 2 * nl], i).unwrap_or(0));
+        // (the sections read whole here: checked whole here)
+        for (slot, part) in [(SLOT_HEAD, &bytes[..shape.head()]), (SLOT_OFF, parts[0]), (SLOT_ORDER, parts[2]), (SLOT_GIVEN, parts[3])] {
+            if check::crc(&[part]) as u64 != slots[slot] {
+                return no(format!("their {} do not match their checksum", EXTRA_SLOT_NAMES[slot]));
+            }
+        }
+        // SAFETY (each view): every section starts at a multiple of 8 from bytes that start at an
+        // address aligned to 8 (both checked), is a whole number of its numbers (its size is
+        // `extra_sections`'s), and stays unchanged and mapped while the `Extra` lives (the caller's).
+        let (off, order, given): (&'static [u64], &'static [u32], &'static [u32]) = unsafe { (view(parts[0]), view(parts[2]), view(parts[3])) };
+        if off[0] != 0 || off[lists] != rows as u64 || off.windows(2).any(|w| w[0] > w[1]) {
+            return no(format!("the lists' offsets do not rise from 0 to {rows}"));
+        }
+        if !order.iter().enumerate().all(|(i, &p)| given.get(p as usize) == Some(&(i as u32))) {
+            return no("order and given are not inverse permutations of the rows");
+        }
+        // SAFETY: as above.
+        unsafe {
+            Ok(Extra {
+                meta: (0..nl).map(|i| Buf::Borrowed(view(parts[4 + i]))).collect(),
+                codes: (0..nl).map(|i| Buf::Borrowed(view(parts[4 + nl + i]))).collect(),
+                off: Buf::Borrowed(off),
+                ids: Buf::Borrowed(view(parts[1])),
+                bmax,
+                order: Buf::Borrowed(order),
+                given: Buf::Borrowed(given),
+                sketch: Buf::Borrowed(view(parts[4 + 2 * nl])),
+                sketch_numbers: Buf::Borrowed(view(parts[5 + 2 * nl])),
+                shape,
+                checks: Some(ExtraChecks { units: view(parts[6 + 2 * nl]), slots }),
+            })
+        }
+    }
+
+    /// Checks section `slot` of rows read from bytes (`from_bytes`) against its stored checksum,
+    /// if they were: `Damage::AddedSection` (with `also`, the rows' place among the rows given)
+    /// if it does not match.
+    pub(crate) fn check_section(&self, slot: usize, also: usize) -> Result<(), Damage> {
+        let Some(c) = &self.checks else { return Ok(()) };
+        let b = match slot {
+            SLOT_OFF => check::bytes(&self.off),
+            SLOT_IDS => check::bytes(&self.ids),
+            SLOT_SKETCH => check::bytes(&self.sketch),
+            SLOT_SKETCH_NUMBERS => check::bytes(&self.sketch_numbers),
+            _ => unreachable!("a section read after from_bytes"),
+        };
+        if check::crc(&[b]) as u64 == c.slots[slot] { Ok(()) } else { Err(Damage::AddedSection { also, section: EXTRA_SLOT_NAMES[slot] }) }
+    }
+
+    /// Checks row r at level li of rows read from bytes against its read check, if they were
+    /// (`levels` theirs: `levels`): `Damage::Added` if it does not match.
+    #[inline]
+    pub(crate) fn check_row(&self, levels: &[Level], li: usize, r: usize, also: usize) -> Result<(), Damage> {
+        let Some(c) = &self.checks else { return Ok(()) };
+        let nl = levels.len();
+        let unit = check::row_unit(&levels[li], r, (li + 1 == nl).then(|| &self.ids[r]));
+        if c.units[r * nl + li] == unit { Ok(()) } else { Err(Damage::Added { also, row: r, level: li }) }
     }
 }
 
@@ -516,7 +954,8 @@ impl Scratch {
     }
 
     /// Bytes the last search made with these buffers read that do not match their stored checksum
-    /// (a segment with read checks, `Segment::checked`), if any: the first unit it found so. That
+    /// (a segment with read checks, `Segment::checked`, or rows added since read from bytes,
+    /// `Extra::from_bytes`), if any: the first unit it found so. That
     /// search returned no rows (an empty list, which a search that finds nothing wrong never
     /// returns for k above 0 over a segment with rows): its answer must not be used, and the host
     /// should raise an error and make the segment again.
@@ -539,17 +978,38 @@ impl Scratch {
 
 /// A search's read checks (`check`): each unit is checked where the search reads it, before its
 /// bytes decide anything. The first that fails is kept, and the search stops and returns nothing.
+/// The segment's rows (store 0) and copies (1) by the segment's checks; the rows added since
+/// (store 2 + e, `also[e]`) by their own, where they were read from bytes (`Extra::from_bytes`),
+/// as CRC-32Cs a row at a time; rows gathered in memory are not checked.
 struct Guard<'s, 'a> {
     seg: &'s Segment<'a>,
     checks: Option<&'s check::Checks<'a>>,
+    also: &'s [(&'s Extra, Option<&'s [u64]>)],
     /// Bytes checked.
     bytes: Cell<u64>,
     damage: Cell<Option<Damage>>,
 }
 
 impl<'s, 'a> Guard<'s, 'a> {
-    fn new(seg: &'s Segment<'a>) -> Self {
-        Guard { seg, checks: seg.checks.as_ref(), bytes: Cell::new(0), damage: Cell::new(None) }
+    fn new(seg: &'s Segment<'a>, also: &'s [(&'s Extra, Option<&'s [u64]>)]) -> Self {
+        Guard { seg, checks: seg.checks.as_ref(), also, bytes: Cell::new(0), damage: Cell::new(None) }
+    }
+
+    /// The rows added since of store `s` (2 on), if they have read checks.
+    #[inline(always)]
+    fn added(&self, s: usize) -> Option<&'s Extra> {
+        self.also.get(s.wrapping_sub(2)).map(|a| a.0).filter(|e| e.checks.is_some())
+    }
+
+    /// A section of the rows added since read whole (`Extra::check_section`): of every batch with
+    /// read checks.
+    fn added_section(&self, slot: usize) -> bool {
+        self.also.iter().enumerate().all(|(e, (extra, _))| {
+            if extra.checks.is_some() {
+                self.count(match slot { SLOT_OFF => size_of_val(&extra.off[..]), _ => size_of_val(&extra.ids[..]) });
+            }
+            extra.check_section(slot, e).map_or_else(|d| self.fail(d), |()| true)
+        })
     }
 
     #[inline(always)]
@@ -649,15 +1109,26 @@ impl<'s, 'a> Guard<'s, 'a> {
         lists.into_iter().all(|list| self.sketch(list))
     }
 
-    /// Row r of store `s` (0 the segment's rows, 1 their copies; the host's added rows are not
-    /// checked) at level `li`: its numbers and codes, and at the last level its id.
+    /// Row r of store `s` (0 the segment's rows, 1 their copies, 2 on the rows added since) at
+    /// level `li`: its numbers and codes, and at the last level its id.
     #[inline]
     fn row(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, r: usize) -> bool {
+        if s >= 2 {
+            return self.added_row(s, levels, li, r);
+        }
         let Some(c) = self.checks.filter(|_| s < 2) else { return true };
         let (nl, l) = (levels.len(), &levels[li]);
         let last = li + 1 == nl;
         self.count(16 + l.bytes() + 8 * last as usize);
         check::row_sum(c.sums(), l, r, last.then(|| &ids[r])) == c.row(s, nl, li, r) || self.fail(Damage::Row { row: r, level: li, copy: s == 1 })
+    }
+
+    /// `row` for rows added since (store s, 2 on).
+    #[inline]
+    fn added_row(&self, s: usize, levels: &[Level], li: usize, r: usize) -> bool {
+        let Some(extra) = self.added(s) else { return true };
+        self.count(16 + levels[li].bytes() + 8 * (li + 1 == levels.len()) as usize);
+        extra.check_row(levels, li, r, s - 2).map_or_else(|d| self.fail(d), |()| true)
     }
 
     /// Whether the segment's rows and centres have sums (`check::Sums`), which kernels add up as
@@ -706,7 +1177,10 @@ impl<'s, 'a> Guard<'s, 'a> {
     /// against their stored sums added up the same way; one by one only if they do not match.
     #[inline]
     fn rows<I: Iterator<Item = usize> + Clone>(&self, s: usize, levels: &[Level], ids: &[u64], li: usize, rows: impl IntoIterator<IntoIter = I>) -> bool {
-        let rows = rows.into_iter();
+        let mut rows = rows.into_iter();
+        if s >= 2 {
+            return self.added(s).is_none() || rows.all(|r| self.added_row(s, levels, li, r));
+        }
         let Some(c) = self.checks.filter(|c| s < 2 && c.sums()) else {
             return rows.into_iter().all(|r| self.row(s, levels, ids, li, r));
         };
@@ -748,7 +1222,11 @@ impl<'s, 'a> Guard<'s, 'a> {
     /// Asks for row r's stored checksum at level `li` (of store `s`), to be read soon.
     #[inline(always)]
     fn prefetch(&self, s: usize, nl: usize, li: usize, r: usize) {
-        if let Some(c) = self.checks.filter(|_| s < 2) {
+        if s >= 2 {
+            if let Some(c) = self.added(s).and_then(|e| e.checks.as_ref()) {
+                prefetch_bytes(c.units.as_ptr().wrapping_add(r * nl + li).cast());
+            }
+        } else if let Some(c) = self.checks {
             prefetch_bytes(c.row_at(s, nl, li, r));
         }
     }
@@ -2279,8 +2757,9 @@ impl Segment<'_> {
     #[allow(clippy::too_many_arguments)]
     fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
         scratch.damage = None;
-        let guard = Guard::new(self);
-        let hits = self.scan_checked(query, k, probes, tol, include, tail, radius, also, scratch, &guard);
+        let guard = Guard::new(self, also);
+        // (the offsets of rows added since, read from bytes: whole, before any is read)
+        let hits = if guard.added_section(SLOT_OFF) { self.scan_checked(query, k, probes, tol, include, tail, radius, also, scratch, &guard) } else { Vec::new() };
         scratch.checked += guard.bytes.get();
         // (a search of every list under a sparse filter is a scan of its own, with its own guard)
         scratch.damage = scratch.damage.or(guard.damage.get());
@@ -2446,7 +2925,7 @@ impl Segment<'_> {
             let all = |ids: &[u64], bits: Option<&[u64]>| -> Vec<Hit> {
                 (0..ids.len()).filter(|&r| bits.is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1)).map(|r| Hit { id: ids[r], lower: 0.0, upper: f64::INFINITY }).collect()
             };
-            if !checks.small(check::IDS) {
+            if !checks.small(check::IDS) || !checks.added_section(SLOT_IDS) {
                 return Vec::new();
             }
             let mut hits = all(self.ids, include);
@@ -3823,6 +4302,10 @@ impl Segment<'_> {
             match lists {
                 None => add(0, rows),
                 Some(order) => order.iter().for_each(|&(_, list)| add(extra.off[list] as usize, extra.off[list + 1] as usize)),
+            }
+            // (checked before they are read, where they have read checks)
+            if !checks.rows(i + 2, levels, &extra.ids, 0, added.iter().copied()) {
+                return Vec::new();
             }
             first_rows(&levels[0], &added, q0, &mut |r, ub, known| {
                 if ub >= f32::NEG_INFINITY {
@@ -5526,5 +6009,572 @@ mod tests {
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
         assert_eq!(closed, searches, "{} of {searches} searches near a group return no row to close with", searches - closed);
+    }
+
+    /// `bytes` in 8-aligned words (the last padded with zeros).
+    fn words_of(bytes: &[u8]) -> Vec<u64> {
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        // SAFETY: the words hold at least bytes.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+        words
+    }
+
+    /// The first `len` bytes of `words`.
+    fn bytes_in(words: &[u64], len: usize) -> &[u8] {
+        assert!(len <= 8 * words.len());
+        // SAFETY: within the words.
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len) }
+    }
+
+    fn bytes_in_mut(words: &mut [u64], len: usize) -> &mut [u8] {
+        assert!(len <= 8 * words.len());
+        // SAFETY: within the words.
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) }
+    }
+
+    /// A segment of the first `n` of `rows` (d dimensions, ids 0..n) built with `o`, as words.
+    fn built_words(rows: &[f32], n: usize, d: usize, o: &crate::BuildOptions) -> Vec<u64> {
+        words_of(&crate::build(&rows[..n * d], d, &(0..n as u64).collect::<Vec<_>>(), o).unwrap())
+    }
+
+    /// `rows` (d dimensions) encoded for `seg` and added, with ids from `first` on.
+    fn added_rows(seg: &Segment, rows: &[f32], d: usize, first: usize) -> Extra {
+        let encoded: Vec<Encoded> = rows.chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        Extra::new(seg, encoded.len(), |i| {
+            let e = &encoded[i];
+            crate::Added { id: (first + i) as u64, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
+        })
+    }
+
+    /// Where an `Extra`'s sections start in its bytes and how long each is (before padding), for
+    /// `rows` rows of `seg`.
+    fn extra_layout(seg: &Segment, rows: usize) -> (Vec<usize>, Vec<usize>) {
+        let shape = Shape::of(seg);
+        let sizes = extra_sections(rows, seg.lists(), &shape).unwrap();
+        let starts = sizes.iter().scan(shape.head(), |at, &s| Some(std::mem::replace(at, *at + s.next_multiple_of(8)))).collect();
+        (starts, sizes)
+    }
+
+    /// Writes the checksums of an `Extra`'s bytes again (those of its sections read whole and the
+    /// one at the end), after a test changed them, where they lie for `rows` rows of `seg`.
+    fn reseal_extra(seg: &Segment, rows: usize, bytes: &mut [u8]) {
+        let (starts, sizes) = extra_layout(seg, rows);
+        let (nl, head) = (seg.levels.len(), Shape::of(seg).head());
+        let slots_at = starts[7 + 2 * nl];
+        let crc = |b: &[u8], from: usize, len: usize| check::crc(&[&b[from..from + len]]) as u64;
+        let slots = [crc(bytes, 0, head), crc(bytes, starts[0], sizes[0]), crc(bytes, starts[1], sizes[1]), crc(bytes, starts[2], sizes[2]), crc(bytes, starts[3], sizes[3]), crc(bytes, starts[4 + 2 * nl], sizes[4 + 2 * nl]), crc(bytes, starts[5 + 2 * nl], sizes[5 + 2 * nl])];
+        for (i, v) in slots.iter().enumerate() {
+            bytes[slots_at + 8 * i..][..8].copy_from_slice(&v.to_le_bytes());
+        }
+        let len = bytes.len();
+        let crc = check::crc(&[&bytes[..len - 8]]) as u64;
+        bytes[len - 8..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// `extra`'s bytes, checking that both ways of writing them give the same, `byte_len` of them.
+    fn extra_bytes(extra: &Extra) -> Vec<u8> {
+        let bytes = extra.to_bytes();
+        let mut streamed = Vec::new();
+        extra.write_to(&mut streamed).unwrap();
+        assert!(bytes.len() == extra.byte_len() && streamed == bytes, "write_to and to_bytes");
+        bytes
+    }
+
+    /// `owned` and `borrowed`, the same rows, answer every search alike: k of 1, 10 and 100, of
+    /// some lists (proving and not) and of every list, with and without bits for the added rows
+    /// (and once with a sparse filter on the segment's rows too), and within radii.
+    fn answer_alike(seg: &Segment, rows: &[f32], d: usize, n: usize, owned: &Extra, borrowed: &Extra, what: &str) {
+        assert!(owned.rows() == borrowed.rows() && owned.order() == borrowed.order() && owned.ids() == borrowed.ids(), "{what}");
+        assert!((0..owned.rows()).all(|p| owned.given(p) == borrowed.given(p)), "{what}");
+        let added = owned.rows();
+        let mut bits = vec![0u64; added.div_ceil(64)];
+        (0..added).filter(|p| p % 3 != 1).for_each(|p| bits[p / 64] |= 1 << (p % 64));
+        let mut sparse = vec![0u64; n.div_ceil(64)];
+        (0..n).step_by(13).for_each(|p| sparse[p / 64] |= 1 << (p % 64));
+        let lists = seg.lists();
+        let mut queries: Vec<Vec<f32>> = (0..3).map(|i| rows[(n + i * 37 % added.max(1)) * d..][..d].to_vec()).collect();
+        queries.extend((0..2).map(|i| rows[(i * 911 + 5) % n * d..][..d].to_vec()));
+        queries.push(rows[..d].iter().zip(&rows[d..2 * d]).map(|(a, b)| 0.5 * (a + b) + 0.1).collect());
+        let mut added_hits = 0;
+        for (qi, q) in queries.iter().enumerate() {
+            for k in [1, 10, 100] {
+                for (probes, tail) in [((lists / 4).max(1), 1.0), ((lists / 4).max(1), 0.5), (0, 1.0)] {
+                    for (include, mask) in [(None, None), (None, Some(&bits[..])), (Some(&sparse[..]), Some(&bits[..]))] {
+                        let how = format!("{what}: query {qi}, k {k}, {probes} lists, tail {tail}, filter {}, bits {}", include.is_some(), mask.is_some());
+                        let a = seg.search_also(q, k, probes, Tolerance::default(), include, Tail::from(tail), &[(owned, mask)], &mut Scratch::default());
+                        let b = seg.search_also(q, k, probes, Tolerance::default(), include, Tail::from(tail), &[(borrowed, mask)], &mut Scratch::default());
+                        assert_eq!(a, b, "{how}");
+                        added_hits += a.iter().filter(|h| h.id as usize >= n).count();
+                    }
+                }
+            }
+            let near = seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, &[(owned, None)], &mut Scratch::default());
+            for radius2 in [near[0].lower, near[near.len() / 2].lower, near[near.len() - 1].lower] {
+                for mask in [None, Some(&bits[..])] {
+                    let a = seg.within_also(q, radius2, Tolerance::default(), None, &[(owned, mask)], &mut Scratch::default());
+                    let b = seg.within_also(q, radius2, Tolerance::default(), None, &[(borrowed, mask)], &mut Scratch::default());
+                    assert_eq!(a, b, "{what}: query {qi} within {radius2}, bits {}", mask.is_some());
+                }
+            }
+        }
+        assert!(added == 0 || added_hits > 0, "{what}: no added row came back");
+    }
+
+    /// Segments to add rows to: with and without sketches, records and read checks, levels of 8
+    /// bits and a level of 4, L2 and cosine.
+    fn extra_configs() -> Vec<(&'static str, crate::BuildOptions)> {
+        use crate::BuildOptions;
+        vec![
+            ("default", BuildOptions { lists: 30, ..Default::default() }),
+            ("no sketches, sections, no checks", BuildOptions { lists: 30, sketch: Some(0), records: false, checks: false, ..Default::default() }),
+            ("4-bit level, cosine", BuildOptions { lists: 40, rest: 0.0, levels: vec![32, 32, 32], bits: vec![8, 8, 4], metric: Metric::Cosine, ..Default::default() }),
+            ("4-bit tail, no sketches", BuildOptions { lists: 25, rest: 0.0, levels: vec![32, 64], bits: vec![8, 4], sketch: Some(0), check_sums: false, ..Default::default() }),
+        ]
+    }
+
+    /// An `Extra` written as bytes and read back borrowing them answers every search as the one
+    /// it was written from, and holds the same rows in the same order; with and without the
+    /// checksum read; and one of no rows does the same as none at all.
+    #[test]
+    fn extra_bytes_round_trip() {
+        let (n, added, d) = (2600, 300, 96);
+        let (mut sketched, mut four) = (false, false);
+        for (ci, (name, o)) in extra_configs().iter().enumerate() {
+            let rows = cluster_rows(n + added, d, 0x51ed_270b + ci as u64);
+            let words = built_words(&rows, n, d, o);
+            let seg = Segment::from_bytes(bytes_in(&words, words.len() * 8)).unwrap();
+            sketched |= seg.sketch_bytes() > 0;
+            four |= seg.levels.iter().any(|l| l.bits == 4);
+            let owned = added_rows(&seg, &rows[n * d..], d, n);
+            let bytes = extra_bytes(&owned);
+            let held = words_of(&bytes);
+            for check_sum in [true, false] {
+                // SAFETY: `held` outlives the Extra and is not changed.
+                let borrowed = unsafe { Extra::from_bytes(&seg, bytes_in(&held, bytes.len()), check_sum) }.unwrap();
+                let within = |p: *const u8| (p as usize).wrapping_sub(held.as_ptr() as usize) < bytes.len();
+                let units = borrowed.checks.as_ref().unwrap().units;
+                let mut views = vec![within(borrowed.off.as_ptr().cast()), within(borrowed.ids.as_ptr().cast()), within(borrowed.order.as_ptr().cast()), within(borrowed.given.as_ptr().cast()), within(units.as_ptr().cast())];
+                views.extend(borrowed.codes.iter().map(|c| within(c.as_ptr().cast())).chain(borrowed.meta.iter().map(|m| within(m.as_ptr().cast()))));
+                views.extend([matches!(borrowed.sketch, Buf::Borrowed(_)), matches!(borrowed.sketch_numbers, Buf::Borrowed(_))]);
+                assert!(views.iter().all(|&v| v), "{name}: every buffer borrowed from the bytes {views:?}");
+                assert_eq!(extra_bytes(&borrowed), bytes, "{name}: written again");
+                answer_alike(&seg, &rows, d, n, &owned, &borrowed, &format!("{name}, checksum {check_sum}"));
+            }
+            // No rows.
+            let none = Extra::new(&seg, 0, |_| unreachable!());
+            let bytes = extra_bytes(&none);
+            assert_eq!(bytes.len(), seg_head_len(&seg) + 8 * (seg.lists() + 1) + 8 * EXTRA_SLOTS + 8, "{name}: no rows");
+            let held = words_of(&bytes);
+            // SAFETY: as above.
+            let empty = unsafe { Extra::from_bytes(&seg, bytes_in(&held, bytes.len()), true) }.unwrap();
+            assert!(empty.rows() == 0 && empty.order().is_empty() && empty.ids().is_empty(), "{name}");
+            for q in rows.chunks_exact(d).step_by(701) {
+                let alone = seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, &[], &mut Scratch::default());
+                for e in [&none, &empty] {
+                    assert_eq!(seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, &[(e, None)], &mut Scratch::default()), alone, "{name}: no rows");
+                    assert_eq!(seg.search_also(q, 10, 3, Tolerance::default(), None, 0.5, &[(e, None)], &mut Scratch::default()), seg.search_with(q, 10, 3, Tolerance::default(), None, 0.5, &mut Scratch::default()), "{name}: no rows");
+                }
+            }
+        }
+        assert!(sketched && four, "segments with sketches and with a 4-bit level among them");
+    }
+
+    /// The header's bytes for `seg`'s shape.
+    fn seg_head_len(seg: &Segment) -> usize {
+        Shape::of(seg).head()
+    }
+
+    /// A fold of rows added since, borrowed from bytes, writes the segment it writes with them
+    /// owned, byte for byte: all of them, and some of them beside some of the segment's rows and an
+    /// empty batch.
+    #[test]
+    fn extra_bytes_fold_as_owned() {
+        let (n, added, d) = (2600, 300, 96);
+        for (ci, (name, o)) in extra_configs().iter().enumerate() {
+            let rows = cluster_rows(n + added, d, 0x7f4a_7c15 + ci as u64);
+            let words = built_words(&rows, n, d, o);
+            let seg = Segment::from_bytes(bytes_in(&words, words.len() * 8)).unwrap();
+            let owned = added_rows(&seg, &rows[n * d..], d, n);
+            let none = Extra::new(&seg, 0, |_| unreachable!());
+            let (bytes, bytes_none) = (owned.to_bytes(), none.to_bytes());
+            let (held, held_none) = (words_of(&bytes), words_of(&bytes_none));
+            // SAFETY: the words outlive the Extras and are not changed.
+            let (borrowed, borrowed_none) = unsafe { (Extra::from_bytes(&seg, bytes_in(&held, bytes.len()), true).unwrap(), Extra::from_bytes(&seg, bytes_in(&held_none, bytes_none.len()), true).unwrap()) };
+            let mut keep = vec![0u64; n.div_ceil(64)];
+            (0..n).filter(|r| r % 5 != 2).for_each(|r| keep[r / 64] |= 1 << (r % 64));
+            let mut bits = vec![0u64; added.div_ceil(64)];
+            (0..added).filter(|p| p % 4 != 0).for_each(|p| bits[p / 64] |= 1 << (p % 64));
+            let a = folded(&seg, None, &[(&owned, None)]);
+            assert!(a == folded(&seg, None, &[(&borrowed, None)]), "{name}: every row");
+            assert!(Segment::from_bytes(bytes_in(&words_of(&a.0), a.0.len())).is_ok(), "{name}");
+            let b = folded(&seg, Some(&keep), &[(&owned, Some(&bits)), (&none, None)]);
+            assert!(b == folded(&seg, Some(&keep), &[(&borrowed, Some(&bits)), (&borrowed_none, None)]), "{name}: some rows");
+        }
+    }
+
+    /// The bytes of `seg` folded with `keep` and `batches`, and where each row came from.
+    fn folded<'s>(seg: &'s Segment<'s>, keep: Option<&[u64]>, batches: &[(&'s Extra, Option<&[u64]>)]) -> (Vec<u8>, Vec<crate::Source>) {
+        let fold = seg.fold(keep, batches);
+        let mut out = vec![0u64; fold.len().div_ceil(8)];
+        fold.write(bytes_in_mut(&mut out, fold.len())).unwrap();
+        (bytes_in(&out, fold.len()).to_vec(), (0..fold.rows()).map(|i| fold.source(i)).collect())
+    }
+
+    /// `from_bytes` refuses, without a panic or a read past the end, bytes that are not an
+    /// `Extra` of this segment as `to_bytes` writes them: every case its documentation names,
+    /// with and without the checksum read (the bytes resealed after each change, so the checksum
+    /// does not decide it). A byte flipped anywhere is refused where the checksum is read; where it
+    /// is not, it is taken only where the structure still holds, and then searches and folds read
+    /// it without a panic.
+    #[test]
+    fn extra_bytes_refusals() {
+        use crate::BuildOptions;
+        let (n, added, d) = (800, 41, 64); // (41 rows: order and given end in padding)
+        let base = BuildOptions { lists: 8, levels: vec![32, 32], sketch: Some(32), ..Default::default() };
+        let rows = cluster_rows(n + added, d, 0xdead_beef);
+        let words = built_words(&rows, n, d, &base);
+        let seg = Segment::from_bytes(bytes_in(&words, words.len() * 8)).unwrap();
+        assert!(seg.sketch_bytes() > 0 && seg.levels.len() == 2);
+        let owned = added_rows(&seg, &rows[n * d..], d, n);
+        let bytes = owned.to_bytes();
+        let len = bytes.len();
+        let shape = Shape::of(&seg);
+        let (head, lists, nl) = (shape.head(), seg.lists(), shape.levels.len());
+        let sections = extra_sections(added, lists, &shape).unwrap();
+        let starts: Vec<usize> = sections.iter().scan(head, |at, &s| Some(std::mem::replace(at, *at + s.next_multiple_of(8)))).collect();
+        let refused = |b: &[u8], what: &str| refused_by(&seg, b, what);
+        // SAFETY (each read below): the words outlive the Extra, and are not changed while it lives.
+        let held = words_of(&bytes);
+        assert!(unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), true) }.is_ok());
+        // Changes to the header and the sections, each resealed.
+        let change = |at: usize, new: &[u8], what: &str| {
+            let mut b = bytes.clone();
+            b[at..][..new.len()].copy_from_slice(new);
+            reseal_extra(&seg, added, &mut b);
+            refused(&b, what);
+        };
+        // (and each of the sections read whole by from_bytes, against its checksum alone)
+        let slots_at = starts[7 + 2 * nl];
+        for slot in [SLOT_HEAD, SLOT_OFF, SLOT_ORDER, SLOT_GIVEN] {
+            let mut b = bytes.clone();
+            b[slots_at + 8 * slot] ^= 1;
+            let c = check::crc(&[&b[..len - 8]]) as u64;
+            b[len - 8..].copy_from_slice(&c.to_le_bytes());
+            refused(&b, &format!("{} against its checksum", EXTRA_SLOT_NAMES[slot]));
+        }
+        let w = |i: usize| u64::from_le_bytes(bytes[8 * i..][..8].try_into().unwrap());
+        change(0, b"PROVEXT2", "magic");
+        change(8, &2u64.to_le_bytes(), "version");
+        for (i, what) in [(2, "rows"), (3, "lists"), (4, "dimensions"), (5, "metric"), (6, "levels"), (7, "sketch bytes")] {
+            for v in [w(i) + 1, w(i).wrapping_sub(1), u64::MAX, 1 << 40, 1 << 61] {
+                change(8 * i, &v.to_le_bytes(), &format!("{what} {v}"));
+            }
+        }
+        for i in 0..4 * nl {
+            change(8 * (EXTRA_FIXED + i), &(w(EXTRA_FIXED + i) ^ 1).to_le_bytes(), &format!("level word {i}"));
+        }
+        for bmax in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -f64::MIN_POSITIVE] {
+            change(64, &bmax.to_le_bytes(), &format!("bmax {bmax}"));
+        }
+        let off_at = |l: usize| starts[0] + 8 * l;
+        let off = |l: usize| u64::from_le_bytes(bytes[off_at(l)..][..8].try_into().unwrap());
+        change(off_at(0), &1u64.to_le_bytes(), "offsets from 1");
+        change(off_at(lists), &(added as u64 - 1).to_le_bytes(), "offsets to rows - 1");
+        change(off_at(lists), &(added as u64 + 1).to_le_bytes(), "offsets to rows + 1");
+        change(off_at(1), &u64::MAX.to_le_bytes(), "an offset past the rows");
+        let l = (1..lists).find(|&l| off(l) < off(l + 1)).unwrap();
+        change(off_at(l), &(off(l + 1) + 1).to_le_bytes(), "falling offsets");
+        let (order_at, given_at) = (starts[2], starts[3]);
+        let order = |i: usize| u32::from_le_bytes(bytes[order_at + 4 * i..][..4].try_into().unwrap());
+        change(order_at, &[bytes[order_at + 4..][..4].to_vec(), bytes[order_at..][..4].to_vec()].concat(), "order swapped, given not");
+        change(order_at, &(added as u32).to_le_bytes(), "order past the rows");
+        change(order_at, &u32::MAX.to_le_bytes(), "order far past the rows");
+        change(given_at, &bytes[given_at + 4..][..4].to_vec(), "given twice the same");
+        change(given_at + 4 * order(0) as usize, &(1u32).to_le_bytes(), "given not order's inverse");
+        let pads: Vec<Range<usize>> = sections.iter().zip(&starts).map(|(&s, &at)| at + s..(at + s).next_multiple_of(8)).collect();
+        assert!(pads[2].len() == 4 && pads[3].len() == 4, "order and given end in padding");
+        for (i, pad) in pads.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+            change(pad.start, &[1], &format!("section {i}'s padding"));
+            change(pad.end - 1, &[0x80], &format!("section {i}'s padding"));
+        }
+        // The length: cut at every 8th byte and just short, and one byte and one word too long.
+        for cut in (0..len).step_by(8).chain([len - 1, len - 7]) {
+            refused(&bytes[..cut], &format!("cut to {cut} bytes"));
+        }
+        refused(&[&bytes[..], &[0]].concat(), "one byte too long");
+        refused(&[&bytes[..], &[0; 8]].concat(), "one word too long");
+        // At an address 4 past alignment.
+        let mut shifted = vec![0u64; len / 8 + 1];
+        bytes_in_mut(&mut shifted, len + 4)[4..].copy_from_slice(&bytes);
+        for check_sum in [true, false] {
+            let got = unsafe { Extra::from_bytes(&seg, &bytes_in(&shifted, len + 4)[4..], check_sum) };
+            assert!(got.err().is_some_and(|e| e.contains("aligned")), "misaligned");
+        }
+        // Rows of another segment: another dimension, other lists, levels, bits, metric, sketches.
+        for (what, dd, o) in [
+            ("dimension", 48, BuildOptions { levels: vec![16, 32], ..base.clone() }),
+            ("lists", d, BuildOptions { lists: 9, ..base.clone() }),
+            ("levels", d, BuildOptions { levels: vec![16, 48], ..base.clone() }),
+            ("bits", d, BuildOptions { bits: vec![8, 4], rest: 0.0, ..base.clone() }),
+            ("metric", d, BuildOptions { metric: Metric::Cosine, ..base.clone() }),
+            ("no sketches", d, BuildOptions { sketch: Some(0), ..base.clone() }),
+        ] {
+            let rows_b = cluster_rows(n, dd, 0xfeed);
+            let words_b = built_words(&rows_b, n, dd, &o);
+            let other = Segment::from_bytes(bytes_in(&words_b, words_b.len() * 8)).unwrap();
+            for check_sum in [true, false] {
+                let got = unsafe { Extra::from_bytes(&other, bytes_in(&held, len), check_sum) };
+                assert!(got.err().is_some_and(|e| e.contains("another segment")), "another segment's {what}");
+            }
+            // (and the other way round)
+            let theirs = added_rows(&other, &rows_b[..5 * dd], dd, n).to_bytes();
+            refused_by(&seg, &theirs, &format!("rows of another segment's {what}"));
+        }
+        // Every byte flipped, a bit at a time: refused with the checksum. Without it, refused where
+        // from_bytes reads (the header, the offsets, order, given, padding, and their checksums);
+        // taken elsewhere, and then found by the first search or fold that reads the damaged unit
+        // (a search for the damaged row itself, of every list, reads it to every level), and
+        // never a panic or a wrong row.
+        let (mut taken, mut flips) = (0usize, 0usize);
+        let mut b = bytes.clone();
+        let place = |region: usize, at: usize, size: usize| (at - starts[region]) / size; // (the row a byte of a section is of)
+        let far: Vec<f32> = rows[..d].iter().map(|&x| (x + 2.0) * 1e34).collect(); // (too far for bounds: every row back)
+        for at in 0..len {
+            for bit in [0x01u8, 0x80] {
+                flips += 1;
+                b[at] ^= bit;
+                let held = words_of(&b);
+                assert!(unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), true) }.is_err(), "byte {at} ^ {bit:#x} taken with the checksum");
+                let got = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) };
+                let how = format!("byte {at} ^ {bit:#x}: {:?}", got.as_ref().err());
+                let inside = |region: usize| (starts[region]..starts[region] + sections[region]).contains(&at);
+                let read_whole = at < head || inside(0) || inside(2) || inside(3) || pads.iter().any(|r| r.contains(&at)) || [SLOT_HEAD, SLOT_OFF, SLOT_ORDER, SLOT_GIVEN].iter().any(|&slot| (slots_at + 8 * slot..slots_at + 8 * slot + 8).contains(&at));
+                assert_eq!(got.is_ok(), !read_whole, "{how}");
+                let Ok(e) = got else {
+                    b[at] ^= bit;
+                    continue;
+                };
+                taken += 1;
+                assert_eq!(e.to_bytes()[..len - 8], b[..len - 8], "{how}: written again");
+                // The unit a damaged byte is in, if a row's: (row, level).
+                let unit = if inside(1) {
+                    Some((place(1, at, 8), nl - 1))
+                } else if let Some(li) = (0..nl).find(|&li| inside(4 + li)) {
+                    Some((place(4 + li, at, 16), li))
+                } else if let Some(li) = (0..nl).find(|&li| inside(4 + nl + li)) {
+                    Some((place(4 + nl + li, at, level_bytes(shape.levels[li])), li))
+                } else if inside(6 + 2 * nl) {
+                    let u = place(6 + 2 * nl, at, 4);
+                    Some((u / nl, u % nl))
+                } else {
+                    None
+                };
+                let q = &rows[(n + owned.given(unit.map_or(at % added, |u| u.0))) * d..][..d];
+                let want = unit.map(|(row, level)| Damage::Added { also: 0, row, level });
+                let mut sc = Scratch::default();
+                let hits = seg.search_also(q, 10, 0, Tolerance::default(), None, 1.0, &[(&e, None)], &mut sc);
+                assert!(sc.damage() == want && hits.is_empty() == want.is_some(), "{how}: search {:?}, {} rows", sc.damage(), hits.len());
+                let hits = seg.within_also(q, near_upper(&seg, q, &owned), Tolerance::default(), None, &[(&e, None)], &mut sc);
+                assert!(sc.damage() == want && hits.is_empty() == want.is_some(), "{how}: within {:?}, {} rows", sc.damage(), hits.len());
+                for (probes, tail) in [(2, 0.5), (0, 0.5)] {
+                    let hits = seg.search_also(q, 10, probes, Tolerance::default(), None, tail, &[(&e, None)], &mut sc);
+                    assert!(sc.damage().is_none() || sc.damage() == want, "{how}: {:?}", sc.damage());
+                    assert!(hits.is_empty() == sc.damage().is_some(), "{how}");
+                }
+                // (every row back, unbounded: the ids whole)
+                let ids_slot = (slots_at + 8 * SLOT_IDS..slots_at + 8 * SLOT_IDS + 8).contains(&at);
+                let hits = seg.search_also(&far, 10, 0, Tolerance::default(), None, 1.0, &[(&e, None)], &mut sc);
+                let ids_damaged = inside(1) || ids_slot;
+                assert!(sc.damage() == ids_damaged.then_some(Damage::AddedSection { also: 0, section: "ids" }) && hits.is_empty() == ids_damaged, "{how}: every row {:?}", sc.damage());
+                // A fold checks every row and the sketches.
+                let sketch_damaged = inside(4 + 2 * nl) || inside(5 + 2 * nl) || [SLOT_SKETCH, SLOT_SKETCH_NUMBERS].iter().any(|&slot| (slots_at + 8 * slot..slots_at + 8 * slot + 8).contains(&at));
+                let fold = seg.fold(None, &[(&e, None)]);
+                let mut out = vec![0u64; fold.len().div_ceil(8)];
+                let wrote = fold.write(bytes_in_mut(&mut out, fold.len()));
+                assert!(wrote.is_err() == (unit.is_some() || sketch_damaged), "{how}: fold {wrote:?}");
+                if let Err(err) = wrote {
+                    assert!(err.kind() == std::io::ErrorKind::InvalidData && err.to_string().starts_with("proven added rows (batch 0)"), "{how}: {err}");
+                }
+                b[at] ^= bit;
+            }
+        }
+        assert!(taken > 0 && taken < flips, "{taken} of {flips}");
+    }
+
+    /// The upper bound of the nearest row to `q` among `seg`'s and `extra`'s: a radius that
+    /// keeps the row `q` is.
+    fn near_upper(seg: &Segment, q: &[f32], extra: &Extra) -> f64 {
+        seg.search_also(q, 1, 0, Tolerance::default(), None, 1.0, &[(extra, None)], &mut Scratch::default())[0].upper
+    }
+
+    /// `from_bytes` on `seg` refuses `b`, with and without the checksum read.
+    fn refused_by(seg: &Segment, b: &[u8], what: &str) {
+        for check_sum in [true, false] {
+            let held = words_of(b);
+            // SAFETY: `held` outlives the Extra, if any, and is not changed.
+            assert!(unsafe { Extra::from_bytes(seg, bytes_in(&held, b.len()), check_sum) }.is_err(), "{what} (checksum {check_sum}): taken");
+        }
+    }
+
+    /// A few rows of a small segment (with a 4-bit level and sketches) written as bytes and read
+    /// back: the same answers and bytes, and a cut, misaligned or damaged copy refused. Small
+    /// enough to run under Miri.
+    #[test]
+    fn extra_bytes_small_round_trip() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<Extra>();
+        let (n, added, d) = (48, 5, 64);
+        let o = crate::BuildOptions { lists: 2, levels: vec![32, 32], bits: vec![8, 4], rest: 0.0, sketch: Some(16), ..Default::default() };
+        let rows = cluster_rows(n + added, d, 0x0dd_ba11);
+        let words = built_words(&rows, n, d, &o);
+        let seg = Segment::from_bytes(bytes_in(&words, words.len() * 8)).unwrap();
+        assert!(seg.sketch_bytes() > 0 && seg.levels[1].bits == 4);
+        let owned = added_rows(&seg, &rows[n * d..], d, n);
+        let bytes = extra_bytes(&owned);
+        let len = bytes.len();
+        let mut held = words_of(&bytes);
+        {
+            // SAFETY: `held` outlives the Extra and is not changed while it lives.
+            let borrowed = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), true) }.unwrap();
+            assert!(borrowed.rows() == added && borrowed.order() == owned.order() && borrowed.ids() == owned.ids() && extra_bytes(&borrowed) == bytes);
+            for q in [&rows[n * d..][..d], &rows[..d]] {
+                for mask in [None, Some(&[0b10110u64][..])] {
+                    let a = seg.search_also(q, 3, 0, Tolerance::default(), None, 1.0, &[(&owned, mask)], &mut Scratch::default());
+                    let b = seg.search_also(q, 3, 0, Tolerance::default(), None, 1.0, &[(&borrowed, mask)], &mut Scratch::default());
+                    assert_eq!(a, b);
+                }
+            }
+            // SAFETY: as above.
+            assert!(unsafe { Extra::from_bytes(&seg, bytes_in(&held, len - 8), false) }.is_err(), "cut");
+            let mut shifted = vec![0u64; len / 8 + 1];
+            bytes_in_mut(&mut shifted, len + 4)[4..].copy_from_slice(&bytes);
+            // SAFETY: as above.
+            assert!(unsafe { Extra::from_bytes(&seg, &bytes_in(&shifted, len + 4)[4..], false) }.is_err(), "misaligned");
+        }
+        // A byte of the first row's codes at the last level, damaged: refused with the checksum;
+        // without, taken, and a search that reads it says so and returns nothing.
+        let (starts, _) = extra_layout(&seg, added);
+        bytes_in_mut(&mut held, len)[starts[4 + 2 + 1]] ^= 4;
+        // SAFETY: as above.
+        assert!(unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), true) }.is_err(), "damaged");
+        let damaged = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) }.unwrap();
+        let q = &rows[(n + owned.given(0)) * d..][..d];
+        let mut sc = Scratch::default();
+        let hits = seg.search_also(q, 3, 0, Tolerance::default(), None, 1.0, &[(&damaged, None)], &mut sc);
+        assert!(hits.is_empty() && sc.damage() == Some(Damage::Added { also: 0, row: 0, level: 1 }), "{:?}", sc.damage());
+    }
+
+    /// Rows added since, read from bytes and damaged in each kind of unit (a row's codes and its
+    /// numbers at each level, its id, its stored check), are found so by every search that reads
+    /// them (of every list, of some, under a sparse filter that reads the kept rows, within a
+    /// radius): it returns no rows and names the unit and the batch. The offsets and the ids,
+    /// damaged after they were read (as by a page read again from a damaged disk), are found by
+    /// the next search, before it reads either. A fold refuses them too. Undamaged, they answer
+    /// as the rows gathered in memory do (`extra_bytes_round_trip`).
+    #[test]
+    fn extra_bytes_damage_is_found() {
+        let (n, added, d) = (2600, 300, 96);
+        for (ci, (name, o)) in extra_configs().iter().enumerate() {
+            let rows = cluster_rows(n + added, d, 0x2545_f491 + ci as u64);
+            let words = built_words(&rows, n, d, o);
+            let seg = Segment::from_bytes(bytes_in(&words, words.len() * 8)).unwrap();
+            let nl = seg.levels.len();
+            let owned = added_rows(&seg, &rows[n * d..], d, n);
+            let none = Extra::new(&seg, 0, |_| unreachable!());
+            let bytes = owned.to_bytes();
+            let len = bytes.len();
+            let (starts, _) = extra_layout(&seg, added);
+            let shape = Shape::of(&seg);
+            let mut sparse = vec![0u64; n.div_ceil(64)];
+            (0..n).step_by(13).for_each(|p| sparse[p / 64] |= 1 << (p % 64));
+            let far: Vec<f32> = rows[..d].iter().map(|&x| (x + 2.0) * 1e34).collect();
+            // Every search a damaged unit of row p at a level must be found by.
+            let found = |e: &Extra, p: usize, want: Damage, what: &str| {
+                let q = &rows[(n + owned.given(p)) * d..][..d];
+                let also = [(&none, None), (e, None)];
+                let mut sc = Scratch::default();
+                let lists = seg.lists();
+                for (include, probes, tail) in [(None, 0, 1.0), (None, lists / 3, 1.0), (Some(&sparse[..]), 0, 1.0), (Some(&sparse[..]), lists / 3, 1.0)] {
+                    let hits = seg.search_also(q, 10, probes, Tolerance::default(), include, tail, &also, &mut sc);
+                    assert!(hits.is_empty() && sc.damage() == Some(want), "{name}, {what}: {probes} lists, filter {}: {:?}", include.is_some(), sc.damage());
+                }
+                let hits = seg.within_also(q, near_upper(&seg, q, &owned), Tolerance::default(), None, &also, &mut sc);
+                assert!(hits.is_empty() && sc.damage() == Some(want), "{name}, {what}: within {:?}", sc.damage());
+                assert!(want.to_string().starts_with("proven added rows (batch 1): "), "{want}");
+            };
+            let p = 7;
+            for li in 0..nl {
+                let lb = level_bytes(shape.levels[li]);
+                for (what, at) in [("codes", starts[4 + nl + li] + p * lb + lb / 2), ("numbers", starts[4 + li] + 16 * p + 5), ("check", starts[6 + 2 * nl] + 4 * (p * nl + li) + 1)] {
+                    let mut b = bytes.clone();
+                    b[at] ^= 0x10;
+                    let held = words_of(&b);
+                    // SAFETY: `held` outlives the Extra and is not changed.
+                    let e = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) }.unwrap();
+                    found(&e, p, Damage::Added { also: 1, row: p, level: li }, &format!("level {li}'s {what}"));
+                    let fold = seg.fold(None, &[(&none, None), (&e, None)]);
+                    let mut out = vec![0u64; fold.len().div_ceil(8)];
+                    assert!(fold.write(bytes_in_mut(&mut out, fold.len())).unwrap_err().to_string() == Damage::Added { also: 1, row: p, level: li }.to_string(), "{name}");
+                }
+            }
+            let mut b = bytes.clone();
+            b[starts[1] + 8 * p + 2] ^= 0x01;
+            let held = words_of(&b);
+            // SAFETY: as above.
+            let e = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) }.unwrap();
+            found(&e, p, Damage::Added { also: 1, row: p, level: nl - 1 }, "id");
+            let mut sc = Scratch::default();
+            // (a query too far for bounds returns every row, its ids read whole; under cosine the
+            // query is made a unit, and no query is)
+            let unbounded = shape.metric == Metric::L2;
+            assert!(!unbounded || seg.search_also(&far, 10, 0, Tolerance::default(), None, 1.0, &[(&none, None), (&e, None)], &mut sc).is_empty() && sc.damage() == Some(Damage::AddedSection { also: 1, section: "ids" }), "{name}: every row back");
+            if seg.sketch_bytes() > 0 {
+                for (section, at) in [("sketches", starts[4 + 2 * nl] + 3), ("sketches' numbers", starts[5 + 2 * nl] + 6)] {
+                    let mut b = bytes.clone();
+                    b[at] ^= 0x01;
+                    let held = words_of(&b);
+                    // SAFETY: as above.
+                    let e = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) }.unwrap();
+                    let fold = seg.fold(None, &[(&none, None), (&e, None)]);
+                    let mut out = vec![0u64; fold.len().div_ceil(8)];
+                    assert_eq!(fold.write(bytes_in_mut(&mut out, fold.len())).unwrap_err().to_string(), Damage::AddedSection { also: 1, section }.to_string(), "{name}");
+                    // (no search reads them)
+                    assert!(!seg.search_also(&rows[..d], 10, 0, Tolerance::default(), None, 1.0, &[(&e, None)], &mut sc).is_empty() && sc.damage().is_none());
+                }
+            }
+            // Damaged after they were read: the offsets (in their order, and past the rows) and the ids.
+            let held = words_of(&bytes);
+            let lists = seg.lists();
+            for (what, l, value) in [("an offset moved", lists / 2, None), ("an offset past the rows", lists / 2, Some(u64::MAX)), ("the last offset", lists, Some(0))] {
+                // SAFETY: as above.
+                let mut e = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) }.unwrap();
+                let mut off = e.off.to_vec();
+                off[l] = value.unwrap_or(off[l] ^ 1);
+                e.off = Buf::Owned(off);
+                let q = &rows[n * d..][..d];
+                for probes in [0, 3] {
+                    let mut sc = Scratch::default();
+                    assert!(seg.search_also(q, 10, probes, Tolerance::default(), Some(&sparse), 1.0, &[(&none, None), (&e, None)], &mut sc).is_empty() && sc.damage() == Some(Damage::AddedSection { also: 1, section: "offsets" }), "{name}: {what}");
+                    assert!(seg.within_also(q, 1.0, Tolerance::default(), None, &[(&none, None), (&e, None)], &mut sc).is_empty() && sc.damage() == Some(Damage::AddedSection { also: 1, section: "offsets" }), "{name}: {what}");
+                }
+            }
+            // SAFETY: as above.
+            let mut e = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) }.unwrap();
+            let mut ids = e.ids.to_vec();
+            ids[p] ^= 1 << 40;
+            e.ids = Buf::Owned(ids);
+            found(&e, p, Damage::Added { also: 1, row: p, level: nl - 1 }, "an id damaged after");
+            assert!(!unbounded || seg.search_also(&far, 10, 0, Tolerance::default(), None, 1.0, &[(&none, None), (&e, None)], &mut sc).is_empty() && sc.damage() == Some(Damage::AddedSection { also: 1, section: "ids" }), "{name}: every row back");
+            // Undamaged, through the same searches: no damage, and the rows gathered in memory's answers.
+            // SAFETY: as above.
+            let e = unsafe { Extra::from_bytes(&seg, bytes_in(&held, len), false) }.unwrap();
+            for q in [&rows[(n + owned.given(p)) * d..][..d], &far[..]] {
+                for (include, probes) in [(None, 0), (Some(&sparse[..]), 0), (Some(&sparse[..]), seg.lists() / 3)] {
+                    let a = seg.search_also(q, 10, probes, Tolerance::default(), include, 1.0, &[(&none, None), (&owned, None)], &mut sc);
+                    let b = seg.search_also(q, 10, probes, Tolerance::default(), include, 1.0, &[(&none, None), (&e, None)], &mut sc);
+                    assert!(a == b && !b.is_empty() && sc.damage().is_none(), "{name}");
+                }
+            }
+        }
     }
 }

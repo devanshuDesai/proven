@@ -96,6 +96,14 @@ pub enum Damage {
     /// A row's numbers and codes at a level (with its id, at the last level), in the segment's row
     /// order; `copy` for a second copy (in the copies' order).
     Row { row: usize, level: usize, copy: bool },
+    /// Rows added since, read from bytes (`Extra::from_bytes`): a row's numbers and codes at a
+    /// level (with its id, at the last level), the row by its place among them (the order of
+    /// `Extra::ids`). `also` is their place among the batches the search or fold was given: the
+    /// host makes those bytes again (or drops them).
+    Added { also: usize, row: usize, level: usize },
+    /// Rows added since, read from bytes: a section read whole (its name: the offsets, the ids,
+    /// the sketches or their numbers).
+    AddedSection { also: usize, section: &'static str },
 }
 
 impl std::fmt::Display for Damage {
@@ -105,6 +113,8 @@ impl std::fmt::Display for Damage {
             Damage::List { list, sketches: false } => write!(f, "proven segment: list {list}'s offsets do not match their checksum"),
             Damage::List { list, sketches: true } => write!(f, "proven segment: list {list}'s sketches do not match their checksum"),
             Damage::Row { row, level, copy } => write!(f, "proven segment: {} {row} at level {level} does not match its checksum", if *copy { "copy" } else { "row" }),
+            Damage::Added { also, row, level } => write!(f, "proven added rows (batch {also}): row {row} at level {level} does not match its checksum"),
+            Damage::AddedSection { also, section } => write!(f, "proven added rows (batch {also}): the {section} do not match their checksum"),
         }
     }
 }

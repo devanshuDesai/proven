@@ -91,7 +91,12 @@ impl Fold<'_> {
 
     /// Writes the segment into `out`, which is `len()` bytes, zeroed. Where the segment keeps read
     /// checks (`check_kind`), `out` must be aligned to 8 bytes, as they are made from a view of it:
-    /// an error (of kind `InvalidInput`) otherwise, with nothing written.
+    /// an error (of kind `InvalidInput`) otherwise, with nothing written. Rows added since that
+    /// were read from bytes (`Extra::from_bytes`) are checked against their read checks as they
+    /// are copied (every row at every level, and the sketches and their numbers whole first): on
+    /// a mismatch, an error of kind `InvalidData` that names it (`Damage::Added`,
+    /// `Damage::AddedSection`, with the batch), and `out` holds part of a segment, to be thrown
+    /// away.
     pub fn write(&self, out: &mut [u8]) -> std::io::Result<()> {
         self.write_with(out, || {})
     }
@@ -115,6 +120,13 @@ impl Fold<'_> {
         out[start(copies_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&vec![0u64; lists + 1]));
         out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&self.sk_off));
         let bmax = self.added.iter().fold(seg.bmax, |m, e| m.max(e.bmax));
+        let damaged = |d: crate::Damage| std::io::Error::new(std::io::ErrorKind::InvalidData, d.to_string());
+        if seg.sketch.is_some() {
+            for (b, e) in self.added.iter().enumerate() {
+                e.check_section(crate::scan::SLOT_SKETCH, b).and_then(|()| e.check_section(crate::scan::SLOT_SKETCH_NUMBERS, b)).map_err(damaged)?;
+            }
+        }
+        let added_levels: Vec<Vec<crate::Level>> = self.added.iter().map(|e| if e.checks.is_some() { e.levels(seg) } else { Vec::new() }).collect();
         for (p, &(b, r)) in self.rows.iter().enumerate() {
             if p % EVERY == EVERY - 1 {
                 every();
@@ -124,7 +136,15 @@ impl Fold<'_> {
             out[start(6) + 8 * p..][..8].copy_from_slice(&id.to_ne_bytes());
             for (li, l) in seg.levels.iter().enumerate() {
                 let w = l.bytes(); // (packed as the segment packs them, the added rows' too)
-                let (codes, meta) = if b == 0 { (l.row(r), *l.num(r)) } else { let e = self.added[b as usize - 1]; (&e.codes[li][r * w..][..w], e.meta[li][r]) };
+                let (codes, meta) = if b == 0 {
+                    (l.row(r), *l.num(r))
+                } else {
+                    let (e, levels) = (self.added[b as usize - 1], &added_levels[b as usize - 1]);
+                    if !levels.is_empty() {
+                        e.check_row(levels, li, r, b as usize - 1).map_err(damaged)?;
+                    }
+                    (&e.codes[li][r * w..][..w], e.meta[li][r])
+                };
                 for (codes_at, numbers_at) in std::iter::once(row_at(&self.words, li, p)).chain(first_at(&self.words, li, p)) {
                     out[codes_at..][..w].copy_from_slice(bytes_of(codes));
                     out[numbers_at..][..16].copy_from_slice(bytes_of(&meta));
