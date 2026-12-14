@@ -991,7 +991,8 @@ fn sketch_sweep(s: &Sketch, list: usize, rows: Range<usize>, q: &QSketch, reach:
         let blocks = s.off[list] as usize..s.off[list + 1] as usize;
         assert!(q.tables.len() == 2 * vecs && blocks.end * bytes <= s.blocks.len() && rows.len() <= 16 * blocks.len());
         let away = (q.head2 - 2.0 * reach).max(0.0).sqrt();
-        // SAFETY: every block read is inside `s.blocks` (asserted), 16 vecs bytes of bits and 128 of numbers each.
+        // SAFETY: every block read is inside `s.blocks` (asserted), 16 vecs bytes of bits and 128 of numbers each;
+        // the numbers are u16 at an even offset of a block that starts on an even address (`parse` checks it).
         unsafe {
             let (lift, drop, base, eps, mid, wide, cuts) = (vdupq_n_f32(q.lift), vdupq_n_f32(-q.drop), vdupq_n_f32(q.base), vdupq_n_f32(q.eps * away), vdupq_n_f32(q.mid), vdupq_n_f32(q.wide), vdupq_n_f32(cut - reach));
             let (low, tables) = (vdupq_n_u8(15), q.tables.as_ptr().cast::<u8>()); // 2 vecs tables of sixteen bytes (asserted)

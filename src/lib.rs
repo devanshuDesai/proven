@@ -457,8 +457,10 @@ impl<'a> Segment<'a> {
             return Err(bad("the copies do not fit the header"));
         }
         let (sk, at) = (h[19] as usize, at + 3 + 2 * nlevels);
+        // (the blocks start on an even address: each block's numbers, at an even offset in it, are read as u16;
+        // the writer puts every section on 64 bytes)
         let s = Sketch { dims: sk, off: view(bytes, t, at)?, blocks: view(bytes, t, at + 1)?, units: std::array::from_fn(|i| f64::from_bits(h[20 + i]) as f32) };
-        if sk > 0 && (sk % 16 != 0 || sk < cd || sk > dp || s.off.len() != lists + 1 || s.off[0] != 0 || off.len() != lists + 1 || (0..lists).any(|i| off[i] > off[i + 1] || s.off[i + 1] != s.off[i] + (off[i + 1] - off[i]).div_ceil(16)) || s.blocks.len() as u64 != s.off[lists] * s.block_bytes() as u64) {
+        if sk > 0 && (sk % 16 != 0 || sk < cd || sk > dp || s.blocks.as_ptr() as usize % 2 != 0 || s.off.len() != lists + 1 || s.off[0] != 0 || off.len() != lists + 1 || (0..lists).any(|i| off[i] > off[i + 1] || s.off[i + 1] != s.off[i] + (off[i + 1] - off[i]).div_ceil(16)) || s.blocks.len() as u64 != s.off[lists] * s.block_bytes() as u64) {
             return Err(bad("the sketches do not fit the lists"));
         }
         let fits = lo == dp && mean.len() == d && basis.len() == dp * d && step.len() == dp && cent.codes.len() == lists * cd && cent.meta.len() == lists && off.len() == lists + 1 && ids.len() == n;
