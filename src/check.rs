@@ -110,6 +110,9 @@ pub(crate) const OFF: usize = 7;
 pub(crate) const COPY_OFF: usize = 8;
 pub(crate) const SK_OFF: usize = 9;
 pub(crate) const IDS: usize = 10;
+/// The int16 copy of the basis (`MAGIC_10`; 0 in a segment without one), checked once a process
+/// where its host locked its pages (`Segment::trust_short_basis`), and read only then.
+pub(crate) const SHORT_BASIS: usize = 11;
 /// Which checksums the rows, sketch blocks and centres have: `KIND_CRC` or `KIND_SUMS` (the
 /// centres' sums then in `CENT_CODES`, A, and `CENT_META`, B).
 pub(crate) const KIND: usize = 15;
@@ -127,7 +130,7 @@ pub(crate) const SMALL: usize = 16;
 pub(crate) const LIST_DIR: usize = 0;
 pub(crate) const LIST_SKETCH: usize = 1;
 pub(crate) const LIST_FIRST: usize = 3;
-pub(crate) const SLOT_NAMES: [&str; 11] = ["mean", "basis", "steps", "centres' codes", "centres' numbers", "copies' rows", "header", "lists' offsets", "copies' offsets", "sketches' offsets", "ids"];
+pub(crate) const SLOT_NAMES: [&str; 12] = ["mean", "basis", "steps", "centres' codes", "centres' numbers", "copies' rows", "header", "lists' offsets", "copies' offsets", "sketches' offsets", "ids", "int16 basis"];
 
 /// A segment's stored checksums (`MAGIC_09`, `MAGIC_07`).
 pub(crate) struct Checks<'a> {
@@ -1188,6 +1191,7 @@ impl<'a> Segment<'a> {
             COPY_OFF => bytes(self.copies.off),
             SK_OFF => self.sketch.as_ref().map_or(&[][..], |s| bytes(s.off)),
             IDS => bytes(self.ids),
+            SHORT_BASIS => self.short.as_ref().map_or(&[][..], |s| s.raw),
             _ => &[],
         }
     }
@@ -1232,6 +1236,38 @@ impl<'a> Segment<'a> {
         p != 0 && p == std::process::id()
     }
 
+    /// The bytes of the basis's int16 copy (`MAGIC_10`; empty for a segment without one): what a
+    /// host locks in memory before it calls `trust_short_basis`.
+    pub fn short_basis_bytes(&self) -> &'a [u8] {
+        self.slot_bytes(SHORT_BASIS)
+    }
+
+    /// Checks the basis's int16 copy once against its checksum and, if it matches (and its numbers
+    /// are a build's), lets this process's later searches rotate with it (`Tail::short_basis`) and
+    /// read it without checking it again. As for `trust_basis`, a host calls this only where those
+    /// bytes cannot change for as long as this process uses the segment: its pages locked in this
+    /// process's memory (`short_basis_bytes`). Without that, searches never read the copy: they
+    /// rotate with the f32 basis, as before it, and check that as they read it. The trust is this
+    /// process's (by its id). Returns whether the copy is now trusted: false for a segment without
+    /// one, and for one that does not match its checksum (searches then use the f32 basis; the
+    /// copy is not read, so it gives no answer, and its damage is for the host to report).
+    pub fn trust_short_basis(&self) -> bool {
+        let (Some(c), Some(short)) = (self.checks.as_ref(), self.short.as_ref()) else { return false };
+        let ok = crc(&[short.raw]) as u64 == c.small[SHORT_BASIS] && short.sane();
+        if ok {
+            self.trusted_short.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// Whether this process checked the int16 copy once where it cannot change
+    /// (`trust_short_basis`).
+    #[inline]
+    pub(crate) fn short_trusted(&self) -> bool {
+        let p = self.trusted_short.load(std::sync::atomic::Ordering::Relaxed);
+        p != 0 && p == std::process::id()
+    }
+
     /// Checks every unit `encode` and `encode_many` read: the mean, the steps, the basis and the
     /// centres (codes and numbers), as a search checks them; the first that does not match its
     /// checksum, if any (none for a segment without read checks, `checked`). Reads the model's
@@ -1273,6 +1309,10 @@ pub(crate) fn sums(seg: &Segment, sums: bool) -> Sealed {
     let mut small = vec![0u64; SMALL];
     for slot in [MEAN, BASIS, STEP, CENT_CODES, CENT_META, COPY_SRC, OFF, COPY_OFF, SK_OFF, IDS] {
         small[slot] = crc(&[seg.slot_bytes(slot)]) as u64;
+    }
+    // (0 where there is no int16 copy, as before it)
+    if seg.short.is_some() {
+        small[SHORT_BASIS] = crc(&[seg.slot_bytes(SHORT_BASIS)]) as u64;
     }
     let lists = if sums {
         small[KIND] = KIND_SUMS;
@@ -1338,16 +1378,18 @@ pub(crate) fn seal(out: &mut [u8], kind: CheckKind) -> std::io::Result<()> {
     };
     let word = |out: &[u8], i: usize| u64::from_ne_bytes(out[8 * i..8 * i + 8].try_into().unwrap()) as usize;
     let base = crate::build::Layout::of(word(out, 0) as u64).sections(word(out, 6));
+    // (the whole table: the int16 basis's section after the checks' too, in `MAGIC_10`)
+    let all = crate::table_sections(word(out, 0) as u64, word(out, 6));
     // (each part where the table puts it, and no longer than its room there, all checked before
     // anything is written: what does not fit is an error, never a part written)
-    let table: Vec<u64> = (0..2 * (base + SECTIONS)).map(|i| word(out, FIXED + i) as u64).collect();
+    let table: Vec<u64> = (0..2 * all).map(|i| word(out, FIXED + i) as u64).collect();
     let [small_at, lists_at, rows_at, copies_at] = std::array::from_fn(|s| table[2 * (base + s)] as usize);
     in_rooms(&table, out.len(), base, [8 * SMALL, sealed.lists.len(), sealed.rows.len(), sealed.copies.len()])?;
     out[lists_at..][..sealed.lists.len()].copy_from_slice(&sealed.lists);
     out[rows_at..][..sealed.rows.len()].copy_from_slice(&sealed.rows);
     out[copies_at..][..sealed.copies.len()].copy_from_slice(&sealed.copies);
     let mut small = sealed.small;
-    small[HEAD] = crc(&[&out[..8 * (FIXED + 2 * (base + SECTIONS))]]) as u64;
+    small[HEAD] = crc(&[&out[..8 * (FIXED + 2 * all)]]) as u64;
     out[small_at..][..8 * SMALL].copy_from_slice(bytes(&small));
     Ok(())
 }
@@ -1669,6 +1711,112 @@ mod tests {
         assert!(Segment::from_bytes(view(&old)).unwrap().trust_basis());
     }
 
+    /// The basis's int16 copy (`BuildOptions::short_basis`, PROVEN10): stored with its proved
+    /// bound and its checksum, the very copy `ShortMade` makes of the stored basis, beside the same
+    /// model and rows a build without it stores (PROVEN09, as before); read only once this process
+    /// trusts it (`trust_short_basis`), and then in place of the basis, which is no longer read or
+    /// checked, with the same rows found (exact searches, of every list or under a filter); a
+    /// damaged copy is not trusted and harms nothing (the f32 basis is used); folds keep it (copied
+    /// where sound, made again from the basis where damaged), and the model's reencoder makes the
+    /// same bytes again.
+    #[test]
+    fn the_int16_basis_is_stored_trusted_and_kept() {
+        let (n, d) = (3000, 96);
+        let rows = data(n, d, 13);
+        let ids: Vec<u64> = (0..n as u64).map(|i| 1000 + i).collect();
+        let mut o = BuildOptions::default();
+        (o.metric, o.lists, o.sketch) = (Metric::Cosine, 30, Some(32));
+        let plain = words(&build(&rows, d, &ids, &o).unwrap());
+        assert_eq!(&view(&plain)[..8], b"PROVEN09");
+        o.short_basis = true;
+        let built = words(&build(&rows, d, &ids, &o).unwrap());
+        let base = view(&built);
+        assert_eq!(&base[..8], b"PROVEN10");
+        let (seg, old) = (Segment::from_bytes(base).unwrap(), Segment::from_bytes(view(&plain)).unwrap());
+        assert!(seg.basis == old.basis && seg.ids == old.ids && seg.mean == old.mean, "the same model and rows");
+        let made = crate::scan::ShortMade::of(seg.basis, d).unwrap();
+        assert!(seg.short.as_ref().unwrap().raw == &made.section()[..], "the copy the basis makes");
+        assert_eq!(seg.short_basis_bytes().len(), crate::scan::short_section_bytes(seg.basis.len() / d, d));
+        assert!(old.short_basis_bytes().is_empty() && !old.trust_short_basis() && !seg.short_trusted());
+        // (the query: the row at place p, which the filter keeps)
+        let p = 123;
+        let query = &rows[(seg.ids[p] - 1000) as usize * d..][..d];
+        let mut keep = vec![0u64; n.div_ceil(64)];
+        (0..n).filter(|&r| r % 40 == 3 || r == p).for_each(|r| keep[r / 64] |= 1 << (r % 64));
+        let tail = |share: f64| Tail { short_basis: true, half_basis: false, ..Tail::from(share) };
+        let ids_of = |hits: &[crate::Hit]| hits.iter().map(|h| h.id).collect::<Vec<u64>>();
+        // (the 5 smallest cosine distances among the rows `ids`, in f64)
+        let nearest = |ids: &[u64]| {
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum::<f64>();
+            let mut all: Vec<f64> = ids.iter().map(|&id| {
+                let r = &rows[(id - 1000) as usize * d..][..d];
+                1.0 - dot(query, r) / (dot(query, query).sqrt() * dot(r, r).sqrt())
+            }).collect();
+            all.sort_by(f64::total_cmp);
+            all.truncate(5);
+            all
+        };
+        let run = |s: &Segment, share: f64, filter: Option<&[u64]>| {
+            let mut sc = Scratch::default();
+            let hits = s.search_with(query, 5, if share < 1.0 { 8 } else { 0 }, Tolerance::default(), filter, tail(share), &mut sc);
+            assert!(sc.damage().is_none() && !hits.is_empty() && hits[0].id == seg.ids[p], "share {share}: {:?}", sc.damage());
+            (ids_of(&hits), sc.checked)
+        };
+        let before: Vec<(Vec<u64>, u64)> = [(1.0, None), (1.0, Some(&keep[..])), (0.5, None)].iter().map(|&(t, f)| run(&seg, t, f)).collect();
+        assert!(seg.trust_short_basis() && seg.short_trusted() && !seg.basis_trusted());
+        #[cfg(target_arch = "x86_64")]
+        let rotates_short = crate::scan::x86_has_rotate_short();
+        #[cfg(not(target_arch = "x86_64"))]
+        let rotates_short = false;
+        for (i, &(t, f)) in [(1.0, None), (1.0, Some(&keep[..])), (0.5, None)].iter().enumerate() {
+            let (hits, checked) = run(&seg, t, f);
+            // (a search hands back every row that may be among the 5, so the wider bounds may hand
+            // back one more; the 5 nearest of them are the same)
+            if t == 1.0 {
+                assert_eq!(nearest(&hits), nearest(&before[i].0), "share {t}: the same answer, rotated with the int16 copy");
+            }
+            // (the f32 basis is neither read nor checked; a row more or less among the hits moves
+            // the rest by a few hundred bytes)
+            if rotates_short {
+                let (saved, basis) = (before[i].1 as i64 - checked as i64, seg.basis_bytes().len() as i64);
+                assert!((saved - basis).abs() < basis / 8, "share {t}: {saved} bytes fewer checked, the basis is {basis}");
+            }
+        }
+        // A damaged copy is not trusted; searches then rotate with the f32 basis, unharmed.
+        let mut damaged = built.clone();
+        let short_at = at(base, seg.short_basis_bytes().as_ptr());
+        view_mut(&mut damaged)[short_at + seg.short_basis_bytes().len() - 7] ^= 0x10;
+        let hurt = Segment::from_bytes(view(&damaged)).unwrap();
+        assert!(!hurt.trust_short_basis() && !hurt.short_trusted());
+        for (i, &(t, f)) in [(1.0, None), (1.0, Some(&keep[..])), (0.5, None)].iter().enumerate() {
+            assert_eq!(run(&hurt, t, f), before[i], "share {t}: a damaged copy is not read");
+        }
+        // Folds keep it: copied where it is sound, made again where it is not.
+        for (name, from) in [("sound", &seg), ("damaged", &hurt)] {
+            let fold = from.fold(None, &[]);
+            let mut out = vec![0u64; fold.len().div_ceil(8)];
+            fold.write(&mut view_mut(&mut out)[..fold.len()]).unwrap();
+            assert_eq!(&view(&out)[..8], b"PROVEN10", "{name}");
+            let folded = Segment::from_bytes(&view(&out)[..fold.len()]).unwrap();
+            assert!(folded.short.as_ref().unwrap().raw == &made.section()[..] && folded.trust_short_basis(), "{name}: the sound copy");
+        }
+        // The model says so, and its reencoder makes the same bytes again.
+        let m = model_of(&seg);
+        let model = crate::Model::from_bytes(&view(&m)[..seg.model_len()]).unwrap();
+        let input = Placed(&rows, d, seg.ids.iter().map(|&id| (id - 1000) as usize).collect());
+        struct Words(Vec<u64>, usize);
+        impl AsMut<[u8]> for Words {
+            fn as_mut(&mut self) -> &mut [u8] {
+                &mut view_mut(&mut self.0)[..self.1]
+            }
+        }
+        assert_eq!(model.segment_len(), base.len());
+        let again = model.reencode_to(seg.ids, &input, |len| Ok(Words(vec![0u64; len.div_ceil(8)], len))).unwrap().0;
+        assert!(view(&again)[..base.len()] == *base, "made again from its model, the same bytes");
+        let m_old = model_of(&old);
+        assert_eq!(crate::Model::from_bytes(&view(&m_old)[..old.model_len()]).unwrap().segment_len(), view(&plain).len(), "a model without it makes none");
+    }
+
     /// The magic of the same bytes read without read checks: PROVEN07's is PROVEN06, PROVEN09's
     /// PROVEN08.
     fn unchecked_magic(magic: u64) -> u64 {
@@ -1831,9 +1979,10 @@ mod tests {
             sketch: seg.sketch.as_ref().map(|s| crate::Sketch { dims: s.dims, off: mv(s.off, a, b), blocks: mv(s.blocks, a, b), units: s.units }),
             empty: seg.empty.clone(),
             half: std::sync::OnceLock::new(),
-            short: std::sync::OnceLock::new(),
+            short: seg.short.as_ref().map(|s| crate::scan::ShortBasis::view(mv(s.raw, a, b), seg.basis.len() / seg.d, seg.d).unwrap()),
             lead: std::sync::OnceLock::new(),
             trusted: std::sync::atomic::AtomicU32::new(0),
+            trusted_short: std::sync::atomic::AtomicU32::new(0),
             checks: seg.checks.as_ref().map(|c| Checks {
                 small: mv(c.small, a, b),
                 stored: match c.stored {

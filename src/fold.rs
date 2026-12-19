@@ -25,6 +25,8 @@ pub struct Fold<'s> {
     sk_off: Vec<u64>,
     words: Vec<u64>,
     len: usize,
+    /// The int16 copy of the basis's section, where the segment keeps one (`MAGIC_10`).
+    short: Option<Vec<u8>>,
 }
 
 impl<'s> Segment<'s> {
@@ -56,8 +58,14 @@ impl<'s> Segment<'s> {
         // this one; read checks of the segment's kind, so a fold keeps its format: PROVEN08 stays
         // PROVEN08)
         let laid = if sk > 0 { Layout::FirstTwice } else { Layout::Sections };
-        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), laid, self.check_kind());
-        Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len }
+        // (the int16 copy of the basis where the segment keeps one: copied where it matches its
+        // checksum, else made again from the basis, so that damage there is not sealed over)
+        let short = self.short.as_ref().and_then(|s| {
+            let sound = self.checks.as_ref().is_some_and(|c| crate::check::crc(&[s.raw]) as u64 == c.small[crate::check::SHORT_BASIS]) && s.sane();
+            if sound { Some(s.raw.to_vec()) } else { crate::scan::ShortMade::of(self.basis, self.d).map(|m| m.section()) }
+        });
+        let (words, len) = layout(head, &widths, &bits, rows.len(), 0, sk_off[lists] as usize * (2 * sk + 128), laid, self.check_kind(), short.is_some());
+        Fold { seg: self, added: added.iter().map(|a| a.0).collect(), rows, off, sk_off, words, len, short }
     }
 }
 
@@ -119,6 +127,9 @@ impl Fold<'_> {
         }
         out[start(copies_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&vec![0u64; lists + 1]));
         out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&self.sk_off));
+        if let (Some(at), Some(b)) = (crate::build::short_at(&self.words), &self.short) {
+            out[at..][..b.len()].copy_from_slice(b);
+        }
         let bmax = self.added.iter().fold(seg.bmax, |m, e| m.max(e.bmax));
         let damaged = |d: crate::Damage| std::io::Error::new(std::io::ErrorKind::InvalidData, d.to_string());
         if seg.sketch.is_some() {

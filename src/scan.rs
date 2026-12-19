@@ -1745,8 +1745,11 @@ impl HalfBasis {
 /// The basis as int16 codes with one scale a row (B~ = scale m, m in -32767..=32767), for any
 /// search, proofs included: the rotation reads the whole basis for every query (1.5 MB at 768
 /// dimensions in f32, most of what a filtered search reads), and this copy is half its bytes.
-/// Made from the stored f32 basis the first time a search asks for it, checked then, and kept
-/// beside it (dp x d x 2 bytes); the stored format is the same.
+/// Made by the build from the f32 basis (`ShortMade`) and stored in the segment, in a section of
+/// its own after the read checks' (`MAGIC_10`, `BuildOptions::short_basis`), with its proved
+/// bound: every process that maps the segment reads the same pages, and none makes a copy. A
+/// search reads it only where its host locked its pages and the kernel checked it once
+/// (`Segment::trust_short_basis`); elsewhere it rotates with the f32 basis, as before.
 ///
 /// What it changes in A is E a, E = B - B~, and |E a| <= |E| |a| with |E| the spectral norm.
 /// Unlike the f16 copy's, this one is proved, not estimated: `error` is an upper bound on |E|,
@@ -1757,45 +1760,97 @@ impl HalfBasis {
 /// rounding does (`rotation_error`).
 ///
 /// The sums are `rotate`'s, on the codes (exact in f32) instead of the entries, so they owe what
-/// `rotate` owes on rows of length |B~_i|, which `of` holds within 1e-3 of |B_i| (the 1.01 in
-/// `rotation_error` covers it); each coordinate is then its f32 sum times the row's scale, an
-/// f32 too, so the product is exact in f64.
+/// `rotate` owes on rows of length |B~_i|, which `ShortMade::of` holds within 1e-3 of |B_i| (the
+/// 1.01 in `rotation_error` covers it); each coordinate is then its f32 sum times the row's scale,
+/// an f32 too, so the product is exact in f64.
+///
+/// The section, `short_section_bytes(dp, d)` long: |E| at most (an f64), the dp scales (f32),
+/// zeros to the next 64 bytes, then the dp x d codes (i16), row after row.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) struct ShortBasis {
-    /// Made here, or (where the host shares them: `share_short_codes`) the host's one copy of
-    /// the same codes for all its processes, checked equal to those made here.
-    codes: std::borrow::Cow<'static, [i16]>,
-    scale: Vec<f32>,
+pub(crate) struct ShortBasis<'a> {
+    codes: &'a [i16],
+    scale: &'a [f32],
     /// |E| at most: |E a| <= error |a| for every a.
+    pub(crate) error: f64,
+    /// The section's bytes, as stored (what a fold copies, and what the read checks cover).
+    pub(crate) raw: &'a [u8],
+}
+
+/// Where the codes start in the section of a basis of `dp` rows.
+fn short_codes_at(dp: usize) -> usize {
+    (8 + 4 * dp).next_multiple_of(64)
+}
+
+/// Bytes of the section that holds the int16 copy of a basis of `dp` rows of `d` entries.
+pub(crate) fn short_section_bytes(dp: usize, d: usize) -> usize {
+    short_codes_at(dp) + 2 * dp * d
+}
+
+impl<'a> ShortBasis<'a> {
+    /// The copy in its section's bytes (`raw`), for a basis of `dp` rows of `d` entries: an error
+    /// for a section of another length or not aligned to 8. Its numbers are not looked at here:
+    /// a search reads them only once they match their checksum (`Segment::trust_short_basis`).
+    pub(crate) fn view(raw: &'a [u8], dp: usize, d: usize) -> std::io::Result<ShortBasis<'a>> {
+        let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("proven segment: the int16 basis {what}"));
+        let at = short_codes_at(dp);
+        if dp.checked_mul(d).and_then(|x| x.checked_mul(2)).and_then(|x| x.checked_add(at)) != Some(raw.len()) {
+            return Err(bad("does not fit the header"));
+        }
+        if raw.as_ptr() as usize % 8 != 0 {
+            return Err(bad("is not aligned to 8 bytes"));
+        }
+        // SAFETY: in bounds (the length is checked above); aligned (the section to 8, the scales at
+        // byte 8, the codes at a multiple of 64); i16 and f32 are valid for any bits.
+        let (scale, codes) = unsafe { (std::slice::from_raw_parts(raw.as_ptr().add(8).cast::<f32>(), dp), std::slice::from_raw_parts(raw.as_ptr().add(at).cast::<i16>(), dp * d)) };
+        let error = f64::from_le_bytes(raw[..8].try_into().unwrap());
+        Ok(ShortBasis { codes, scale, error, raw })
+    }
+
+    /// Whether its numbers are what a build writes: |E| finite and not negative, each scale
+    /// finite and not negative. (Checked once the section matches its checksum: a build writes
+    /// no other.)
+    pub(crate) fn sane(&self) -> bool {
+        self.error.is_finite() && self.error >= 0.0 && self.scale.iter().all(|s| s.is_finite() && *s >= 0.0)
+    }
+
+    /// A from this copy (`rotate_short_plain`'s sums, on a kernel); `None` where there is none.
+    fn rotate(&self, a: &[f32]) -> Option<Vec<f64>> {
+        #[cfg(target_arch = "x86_64")]
+        return x86::rotate_short(x86::isa(), self.codes, self.scale, a);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = a;
+            None
+        }
+    }
+}
+
+/// Whether this machine has a kernel that rotates with the int16 copy (for tests).
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn x86_has_rotate_short() -> bool {
+    x86::has_rotate_short(x86::isa())
+}
+
+/// The int16 copy of a basis as a build makes it, before it is stored (`section`).
+pub(crate) struct ShortMade {
+    codes: Vec<i16>,
+    scale: Vec<f32>,
     error: f64,
 }
 
-/// Where the host keeps one copy of a basis's int16 codes for all its processes (`ShortBasis`):
-/// given the codes made here, the same codes in memory that does not change while the process
-/// lives, or `None`. The copy is checked equal to the codes made here before it is used.
-pub type ShareCodes = fn(&[i16]) -> Option<&'static [i16]>;
-
-static SHARE_CODES: std::sync::OnceLock<ShareCodes> = std::sync::OnceLock::new();
-
-/// Sets where the int16 copies of bases share their codes (`ShareCodes`); once a process.
-pub fn share_short_codes(share: ShareCodes) {
-    let _ = SHARE_CODES.set(share);
-}
-
 /// The most work (n^2 k multiply-adds for the Gram matrix of a dp x d basis, n the smaller of
-/// the two) that making a `ShortBasis` may cost: about 25 ms in all at 768 dimensions (512 rows,
-/// Cohere's basis, in a Postgres backend), growing with n^2 k. Past it, no copy is made and the
-/// f32 basis is used.
+/// the two) that making the copy may cost: about 25 ms in all at 768 dimensions (512 rows,
+/// Cohere's basis), growing with n^2 k. Past it, the build stores no copy and searches rotate
+/// with the f32 basis.
 const SHORT_WORK: f64 = 2e9;
 
 /// Power-iteration steps for the estimate of |E|^2 that `spectral_bound` then proves.
 const POWER_STEPS: usize = 120;
 
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-impl ShortBasis {
+impl ShortMade {
     /// `None` for a basis with an entry not finite, a row the codes would lengthen by more than
     /// 1e-3, too much work (`SHORT_WORK`), or no bound proved.
-    fn of(basis: &[f32], d: usize) -> Option<ShortBasis> {
+    pub(crate) fn of(basis: &[f32], d: usize) -> Option<ShortMade> {
         if d == 0 || basis.len() % d != 0 || basis.iter().any(|x| !x.is_finite()) {
             return None;
         }
@@ -1829,23 +1884,22 @@ impl ShortBasis {
             scale.push(s);
         }
         let error = spectral_bound(&e, rows, d)?;
-        // (the host's copy only where it is the same codes, so the bound holds for it too)
-        let codes = match SHARE_CODES.get().and_then(|share| share(&codes)) {
-            Some(shared) if shared == &codes[..] => std::borrow::Cow::Borrowed(shared),
-            _ => std::borrow::Cow::Owned(codes),
-        };
-        Some(ShortBasis { codes, scale, error })
+        Some(ShortMade { codes, scale, error })
     }
 
-    /// A from this copy (`rotate_short_plain`'s sums, on a kernel); `None` where there is none.
-    fn rotate(&self, a: &[f32]) -> Option<Vec<f64>> {
-        #[cfg(target_arch = "x86_64")]
-        return x86::rotate_short(x86::isa(), &self.codes, &self.scale, a);
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = a;
-            None
+    /// Its section's bytes (`ShortBasis`): `short_section_bytes(dp, d)` of them.
+    pub(crate) fn section(&self) -> Vec<u8> {
+        let dp = self.scale.len();
+        let mut out = vec![0u8; short_codes_at(dp) + 2 * self.codes.len()];
+        out[..8].copy_from_slice(&self.error.to_le_bytes());
+        for (i, s) in self.scale.iter().enumerate() {
+            out[8 + 4 * i..][..4].copy_from_slice(&s.to_le_bytes());
         }
+        let at = short_codes_at(dp);
+        for (i, c) in self.codes.iter().enumerate() {
+            out[at + 2 * i..][..2].copy_from_slice(&c.to_le_bytes());
+        }
+        out
     }
 }
 
@@ -2996,23 +3050,23 @@ impl Segment<'_> {
         None
     }
 
-    /// The basis's int16 copy (`ShortBasis`), made the first time a search asks for it; `None`
-    /// where no kernel reads one or no bound was proved (there the f32 basis is used).
-    fn short_basis(&self) -> Option<&ShortBasis> {
+    /// The basis's int16 copy (`ShortBasis`), if the segment keeps one (`MAGIC_10`), a kernel
+    /// reads it, and this process checked it once where its pages cannot change
+    /// (`trust_short_basis`); `None` otherwise (there the f32 basis is used, and checked as before).
+    fn short_basis(&self) -> Option<&ShortBasis<'_>> {
         #[cfg(target_arch = "x86_64")]
-        if x86::has_rotate_short(x86::isa()) {
-            // (made from the stored basis once, checked then, as the f16 copy is)
-            return self.short.get_or_init(|| self.checks.as_ref().is_none_or(|c| check::crc(&[self.slot_bytes(check::BASIS)]) as u64 == c.small[check::BASIS]).then(|| ShortBasis::of(self.basis, self.d)).flatten()).as_ref();
+        if x86::has_rotate_short(x86::isa()) && self.short_trusted() {
+            return self.short.as_ref();
         }
         None
     }
 
     /// What rotating with the int16 copy adds, for a look from outside: (its proved |E|, what f32
-    /// rounding is charged (`rotation_error`), kappa), the first two as shares of |a|; making the
-    /// copy if it is not made yet. `None` where none is made.
+    /// rounding is charged (`rotation_error`), kappa), the first two as shares of |a|. `None` for a
+    /// segment that keeps no copy.
     #[doc(hidden)]
     pub fn short_basis_error(&self) -> Option<(f64, f64, f64)> {
-        let error = self.short_basis()?.error;
+        let error = self.short.as_ref()?.error;
         Some((error, rotation_error(self.d, self.basis.len() / self.d, self.kappa).0, self.kappa))
     }
 
@@ -5860,24 +5914,35 @@ mod tests {
         assert!(HalfBasis::of(&[0.5, 2.5], 2).is_none() && HalfBasis::of(&[0.5, f32::NAN], 2).is_none());
     }
 
+    /// `bytes` in a buffer aligned to 8 (with 8 bytes to spare after them), as a segment's are.
+    fn aligned(bytes: &[u8]) -> Vec<u64> {
+        let mut words = vec![0u64; bytes.len().div_ceil(8) + 1];
+        // SAFETY: the words hold the bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+        words
+    }
+
+    /// The int16 copy's section reads back as it was made: the same codes, scales and bound;
+    /// one of another length, or not aligned to 8, is refused.
     #[test]
-    fn the_short_basis_takes_the_hosts_codes_only_where_they_are_the_same() {
-        // a host whose copy is right, except at one shape, where one code is off by one
-        fn share(codes: &[i16]) -> Option<&'static [i16]> {
-            let mut copy = codes.to_vec();
-            if codes.len() == 40 * 24 {
-                copy[3] = copy[3].wrapping_add(1);
-            }
-            Some(Box::leak(copy.into_boxed_slice()))
-        }
-        share_short_codes(share);
+    fn the_short_basis_section_reads_back_as_made() {
         let mut next = rng(0xbb67_ae85_84ca_a73b);
-        for (d, dp, shared) in [(24, 32, true), (24, 40, false), (64, 64, true)] {
+        for (d, dp) in [(24, 32), (64, 64), (100, 112)] {
             let basis: Vec<f32> = (0..dp * d).map(|i| if i / d >= d { 0.0 } else { (unit(&mut next) * 2.0 - 1.0) / (d as f32).sqrt() }).collect();
-            let short = ShortBasis::of(&basis, d).unwrap();
-            assert_eq!(matches!(short.codes, std::borrow::Cow::Borrowed(_)), shared, "d = {d}, {dp} rows");
-            let want: Vec<i16> = basis.chunks_exact(d).zip(&short.scale).flat_map(|(row, &s)| row.iter().map(move |&x| if s == 0.0 { 0 } else { (x as f64 / s as f64).round() as i16 })).collect();
-            assert_eq!(&short.codes[..], &want[..], "d = {d}, {dp} rows: the codes made here, whatever the host's copy");
+            let made = ShortMade::of(&basis, d).unwrap();
+            let bytes = made.section();
+            assert_eq!(bytes.len(), short_section_bytes(dp, d));
+            let words = aligned(&bytes);
+            // SAFETY: the words' bytes.
+            let all: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 8 * words.len()) };
+            let view = ShortBasis::view(&all[..bytes.len()], dp, d).unwrap();
+            assert!(view.codes == &made.codes[..] && view.scale == &made.scale[..] && view.error.to_bits() == made.error.to_bits() && view.sane(), "d = {d}");
+            assert!(ShortBasis::view(&all[..bytes.len() + 8], dp, d).is_err() && ShortBasis::view(&all[..bytes.len() - 2], dp, d).is_err(), "d = {d}: another length");
+            assert!(ShortBasis::view(&all[4..bytes.len() + 4], dp, d).is_err(), "d = {d}: not aligned");
+            let mut bad = words.clone();
+            bad[0] = f64::NAN.to_bits();
+            // SAFETY: as above.
+            assert!(!ShortBasis::view(unsafe { &std::slice::from_raw_parts(bad.as_ptr().cast::<u8>(), 8 * bad.len())[..bytes.len()] }, dp, d).unwrap().sane());
         }
     }
 
@@ -5899,7 +5964,7 @@ mod tests {
                 })
                 .collect();
             let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
-            let short = ShortBasis::of(&basis, d).unwrap();
+            let short = ShortMade::of(&basis, d).unwrap();
             let mut e = vec![0f64; dp * d];
             for (r, row) in basis.chunks_exact(d).enumerate() {
                 let s = short.scale[r] as f64;
@@ -5918,7 +5983,11 @@ mod tests {
             for isa in kernels().into_iter().filter(|&isa| x86::has_rotate_short(isa)) {
                 assert_eq!(want, x86::rotate_short(isa, &short.codes, &short.scale, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
             }
-            if let Some(got) = short.rotate(&a) {
+            let section = short.section();
+            let words = aligned(&section);
+            // SAFETY: the words' bytes.
+            let stored = ShortBasis::view(unsafe { &std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 8 * words.len())[..section.len()] }, dp, d).unwrap();
+            if let Some(got) = stored.rotate(&a) {
                 assert_eq!(want, got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}");
             }
             // and A from the copy is within what the scan charges for it, of A in f64
@@ -5930,8 +5999,8 @@ mod tests {
             let longest = basis.chunks_exact(d).map(|r| r.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt()).fold(0f64, f64::max);
             assert!(off <= rel * longest * an + abs + short.error * an, "d = {d}: A off by {off}");
         }
-        assert!(ShortBasis::of(&[0.5, f32::NAN], 2).is_none() && ShortBasis::of(&[0.5, f32::INFINITY], 2).is_none());
-        let zeros = ShortBasis::of(&[0.0; 64], 16).unwrap();
+        assert!(ShortMade::of(&[0.5, f32::NAN], 2).is_none() && ShortMade::of(&[0.5, f32::INFINITY], 2).is_none());
+        let zeros = ShortMade::of(&[0.0; 64], 16).unwrap();
         assert_eq!(zeros.error, 0.0);
     }
 

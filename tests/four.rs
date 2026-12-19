@@ -305,7 +305,7 @@ fn refuses_levels_it_cannot_read() {
         assert!(Segment::from_bytes(bytes(&bad)).is_err(), "word {word} = {value:x}");
     }
     let mut bad = words.clone();
-    bad[0] = u64::from_le_bytes(*b"PROVEN10");
+    bad[0] = u64::from_le_bytes(*b"PROVEN11");
     let err = Segment::from_bytes(bytes(&bad)).err().unwrap();
     assert!(err.to_string().contains("format version"), "{err}");
     assert!(proven::ids_at(bytes(&bad)).is_err());

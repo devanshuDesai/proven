@@ -21,7 +21,7 @@ mod scan;
 pub use build::{build, build_rows, build_to, nearest_rows, BuildOptions, Rows};
 pub use fold::{Fold, Source};
 pub use model::{Model, Reencoder, MODEL_VERSION};
-pub use scan::{share_short_codes, Added, Encoded, Extra, Hit, Scratch, ShareCodes, Tail, Tolerance};
+pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tail, Tolerance};
 #[cfg(feature = "pages")]
 pub use scan::touched;
 
@@ -59,16 +59,29 @@ const MAGIC_08: u64 = u64::from_le_bytes(*b"PROVEN08");
 /// the same checksums. A row's first level is one unit in both its places, which hold the same
 /// bytes: one checksum, checked in whichever place a search reads it.
 const MAGIC_09: u64 = u64::from_le_bytes(*b"PROVEN09");
+/// `MAGIC_09`'s layout (its table's sections, byte for byte, the read checks' four included) and
+/// one more section after them: the basis's int16 copy (`scan::ShortBasis`: its proved |E|, a
+/// scale a row, the codes), which the build makes from the f32 basis
+/// (`BuildOptions::short_basis`) and the read checks cover (`check::SHORT_BASIS`). A search that may
+/// rotate with it reads it once its host has locked its pages and the kernel has checked it
+/// (`Segment::trust_short_basis`). Readers of `MAGIC_09` refuse it by its magic.
+const MAGIC_10: u64 = u64::from_le_bytes(*b"PROVEN10");
 /// Header words before the section table.
 const FIXED: usize = 24;
 const MAX_LEVELS: usize = 8;
 
 /// Every magic this reader reads.
-const MAGICS: [u64; 6] = [MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAGIC_08, MAGIC_09];
+const MAGICS: [u64; 7] = [MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAGIC_08, MAGIC_09, MAGIC_10];
 
 /// Whether a segment of this magic keeps read checks.
 fn checked_magic(magic: u64) -> bool {
-    magic == MAGIC_07 || magic == MAGIC_09
+    magic == MAGIC_07 || magic == MAGIC_09 || magic == MAGIC_10
+}
+
+/// Sections in the table of a segment of this magic and `nl` levels: its layout's, then the read
+/// checks', then the int16 basis's (`MAGIC_10`).
+pub(crate) fn table_sections(magic: u64, nl: usize) -> usize {
+    build::Layout::of(magic).sections(nl) + if checked_magic(magic) { check::SECTIONS } else { 0 } + (magic == MAGIC_10) as usize
 }
 
 /// The read checks a segment keeps (`Segment::check_kind`), chosen at its build
@@ -158,8 +171,8 @@ pub struct Segment<'a> {
     /// held here, never stored. (Read only where a kernel reads the copy: x86.)
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) half: std::sync::OnceLock<Option<scan::HalfBasis>>,
-    /// The basis's int16 copy (`scan::ShortBasis`), made the first time a search asks for it.
-    pub(crate) short: std::sync::OnceLock<Option<scan::ShortBasis>>,
+    /// The basis's int16 copy (`scan::ShortBasis`), where the segment keeps one (`MAGIC_10`).
+    pub(crate) short: Option<scan::ShortBasis<'a>>,
     /// The centres' leading coordinates again, made by the first `encode` that may use them
     /// (`scan::Lead`): held here, never stored. (Made only where a kernel reads them: x86.)
     pub(crate) lead: std::sync::OnceLock<Option<scan::Lead>>,
@@ -169,6 +182,9 @@ pub struct Segment<'a> {
     /// (`Segment::trust_basis`), or 0: that process's searches read the basis without checking it
     /// again.
     pub(crate) trusted: std::sync::atomic::AtomicU32,
+    /// The same for the int16 copy of the basis (`Segment::trust_short_basis`): that process's
+    /// searches may rotate with it.
+    pub(crate) trusted_short: std::sync::atomic::AtomicU32,
     /// The levels as a search reads them when it sweeps the first level of whole lists: `levels`,
     /// but the first from its own sections where the segment keeps it there too (`MAGIC_08`).
     pub(crate) swept: Vec<Level<'a>>,
@@ -338,14 +354,14 @@ pub fn ids_at(head: &[u8]) -> io::Result<(usize, usize)> {
 pub const HEAD_BYTES: usize = 8 * (FIXED + 14);
 
 /// Whether the segment that starts with `head` (its first 8 bytes at least) keeps read checks, by
-/// its magic (`PROVEN07` or `PROVEN09`; `Segment::checked` once it is read): for a host that keeps
+/// its magic (`PROVEN07`, `PROVEN09` or `PROVEN10`; `Segment::checked` once it is read): for a host that keeps
 /// data of its own beside the segment, with checksums of its own only where the segment's searches
 /// check what they read, and must know which before it reads the segment.
 pub fn checks_at(head: &[u8]) -> bool {
     head.get(..8).is_some_and(|m| checked_magic(u64::from_le_bytes(m.try_into().unwrap())))
 }
 
-/// Makes a segment's read checks (`MAGIC_07`, `MAGIC_09`) again, of the kind it has, after its host
+/// Makes a segment's read checks (`MAGIC_07`, `MAGIC_09`, `MAGIC_10`) again, of the kind it has, after its host
 /// changed bytes they cover: a host that builds with each row named by its place and writes its own
 /// ids in after (at `ids_at`) calls this next, or every search that reads a row's last level
 /// reports it damaged. Bytes it writes the checks over are trusted as they are. A segment without
@@ -364,14 +380,14 @@ pub fn reseal(bytes: &mut [u8]) -> io::Result<()> {
 
 impl<'a> Segment<'a> {
     /// Reads a segment from bytes aligned to 8. Checks the header and that every array fits; reads
-    /// nothing else. A segment with read checks (`MAGIC_07`, `MAGIC_09`) has its header and section
+    /// nothing else. A segment with read checks (`MAGIC_07`, `MAGIC_09`, `MAGIC_10`) has its header and section
     /// table checked against their checksum here (once: what is read of them is kept), and every
     /// other unit when a search reads it (`Scratch::damage`).
     pub fn from_bytes(bytes: &'a [u8]) -> io::Result<Self> {
         Self::parse(bytes, true)
     }
 
-    /// Whether the segment keeps read checks (`MAGIC_07`, `MAGIC_09`): its searches check what
+    /// Whether the segment keeps read checks (`MAGIC_07`, `MAGIC_09`, `MAGIC_10`): its searches check what
     /// they read.
     pub fn checked(&self) -> bool {
         self.checks.is_some()
@@ -397,7 +413,7 @@ impl<'a> Segment<'a> {
         if nlevels == 0 || nlevels > MAX_LEVELS || dp % 16 != 0 || dp == 0 || cd > dp || cd == 0 || cd % 16 != 0 || lists == 0 {
             return Err(bad("inconsistent header"));
         }
-        let sections = laid.sections(nlevels) + if checked { check::SECTIONS } else { 0 };
+        let sections = table_sections(h[0], nlevels);
         if bytes.len() < 8 * (FIXED + 2 * sections) {
             return Err(bad("truncated section table"));
         }
@@ -512,7 +528,9 @@ impl<'a> Segment<'a> {
         } else {
             None
         };
-        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), short: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks, trusted: std::sync::atomic::AtomicU32::new(0), swept, records })
+        // The int16 copy of the basis, after the read checks' sections (`MAGIC_10`).
+        let short = if h[0] == MAGIC_10 { Some(scan::ShortBasis::view(view::<u8>(bytes, t, sections - 1)?, dp, d)?) } else { None };
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), short, lead: std::sync::OnceLock::new(), checks, trusted: std::sync::atomic::AtomicU32::new(0), trusted_short: std::sync::atomic::AtomicU32::new(0), swept, records })
     }
 
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`

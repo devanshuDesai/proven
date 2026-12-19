@@ -4,7 +4,7 @@
 //! rotated coordinates, what each code got wrong, the norms of the uncovered coordinates, and how
 //! far the stored basis is from orthonormal.
 
-use crate::{pack4, CheckKind, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAGIC_08, MAGIC_09, MAX_LEVELS};
+use crate::{pack4, CheckKind, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAGIC_08, MAGIC_09, MAGIC_10, MAX_LEVELS};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rayon::prelude::*;
@@ -116,6 +116,15 @@ pub struct BuildOptions {
     /// 116%; sums 6% to 18%, and 16%. Alternated batch by batch in one process, which is steadier:
     /// sums 11% to 14%, and 13% to 15%.
     pub check_sums: bool,
+    /// With `checks` (and rows in records), also store the basis as int16 codes with a scale a row
+    /// and a proved bound on what they change (`scan::ShortBasis`), in a section of its own
+    /// (`MAGIC_10`, which readers of `MAGIC_09` refuse): a search whose host has locked those
+    /// pages in memory and had them checked (`Segment::trust_short_basis`) may then rotate with it
+    /// (`Tail::short_basis`), reading half the bytes of the f32 basis. Every process that maps the
+    /// segment reads the same copy. Making it costs about 25 ms at 768 dimensions; past a bound
+    /// on that work (`scan::SHORT_WORK`), or where no bound is proved, none is stored. Off by
+    /// default. Folds of the segment and the reencoder of its model keep it.
+    pub short_basis: bool,
 }
 
 impl BuildOptions {
@@ -131,7 +140,7 @@ impl BuildOptions {
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0, checks: true, check_sums: true }
+        BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0, checks: true, check_sums: true, short_basis: false }
     }
 }
 
@@ -656,7 +665,7 @@ impl Layout {
     pub(crate) fn of(magic: u64) -> Layout {
         match magic {
             MAGIC_06 | MAGIC_07 => Layout::Records,
-            MAGIC_08 | MAGIC_09 => Layout::FirstTwice,
+            MAGIC_08 | MAGIC_09 | MAGIC_10 => Layout::FirstTwice,
             _ => Layout::Sections,
         }
     }
@@ -672,14 +681,15 @@ impl Layout {
         12 + 4 * nl + if self == Layout::FirstTwice { 2 } else { 0 }
     }
 
-    /// Its magic, with read checks or without.
-    fn magic(self, checks: bool, four: bool) -> u64 {
+    /// Its magic, with read checks or without, and with the basis's int16 copy (which only
+    /// `FirstTwice` with read checks keeps: `MAGIC_10`) or without.
+    fn magic(self, checks: bool, four: bool, short: bool) -> u64 {
         match (self, checks) {
             (Layout::Sections, _) => if four { MAGIC } else { MAGIC_04 },
             (Layout::Records, false) => MAGIC_06,
             (Layout::Records, true) => MAGIC_07,
             (Layout::FirstTwice, false) => MAGIC_08,
-            (Layout::FirstTwice, true) => MAGIC_09,
+            (Layout::FirstTwice, true) => if short { MAGIC_10 } else { MAGIC_09 },
         }
     }
 }
@@ -706,18 +716,23 @@ impl Layout {
 /// eight u64 for sums), per row and per copy (a u32 a level for CRCs, a u64 for sums), which
 /// `check::seal` fills once the rest is written. A row's first level has one checksum for both of
 /// its places, which hold the same bytes.
+///
+/// With `short` (and read checks, in `Layout::FirstTwice`), `MAGIC_10`: one more section after
+/// the checks', of `scan::short_section_bytes(dp, d)` bytes, for the basis's int16 copy, which the
+/// caller writes (`short_at`) before the segment is sealed. Elsewhere `short` is ignored.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, laid: Layout, kind: CheckKind) -> (Vec<u64>, usize) {
+pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize, n2: usize, sketch_bytes: usize, laid: Layout, kind: CheckKind, short: bool) -> (Vec<u64>, usize) {
     let (d, dp, lists, cd, nl) = (head[2] as usize, head[3] as usize, head[4] as usize, head[5] as usize, levels.len());
     let row = |i: usize| levels[i] * bits[i] / 8; // code bytes a row
     let checks = kind != CheckKind::None && laid.records();
+    let short = short && checks && laid == Layout::FirstTwice;
     // (per list four u32 for CRCs, eight u64 for sums: `check::Stored`; per row and level a u32 or a u64)
     let (list_bytes, unit_bytes) = if kind == CheckKind::Sums { (64, 8) } else { (16, 4) };
-    let sections = laid.sections(nl) + if checks { crate::check::SECTIONS } else { 0 };
+    let sections = laid.sections(nl) + if checks { crate::check::SECTIONS } else { 0 } + short as usize;
     let mut words = vec![0u64; FIXED + 2 * sections];
     words[..8].copy_from_slice(&head);
     let four = bits.iter().any(|&b| b != 8);
-    words[0] = laid.magic(checks, four);
+    words[0] = laid.magic(checks, four, short);
     levels.iter().zip(bits).enumerate().for_each(|(i, (&w, &b))| words[8 + i] = if words[0] != MAGIC_04 { w as u64 | (b as u64) << 32 } else { w as u64 });
     let mut at = (8 * words.len()).next_multiple_of(64);
     let mut next = 0; // the next section
@@ -770,8 +785,18 @@ pub(crate) fn layout(head: [u64; 8], levels: &[usize], bits: &[usize], n: usize,
         put!(&mut words, unit_bytes * n * nl, n * nl);
         put!(&mut words, unit_bytes * n2 * nl, n2 * nl);
     }
+    if short {
+        let b = crate::scan::short_section_bytes(dp, d);
+        put!(&mut words, b, b);
+    }
     assert_eq!(next, sections);
     (words, at)
+}
+
+/// Where a segment laid out by `layout` keeps the basis's int16 copy, if it does (`MAGIC_10`):
+/// the byte offset of its section, the last in the table.
+pub(crate) fn short_at(words: &[u64]) -> Option<usize> {
+    (words[0] == MAGIC_10).then(|| words[FIXED + 2 * (crate::table_sections(MAGIC_10, words[6] as usize) - 1)] as usize)
 }
 
 /// Where a segment laid out by `layout` keeps row p's codes and numbers of level `li`: byte
@@ -1004,7 +1029,10 @@ pub(crate) fn build_laid<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64
     let nl = levels.len();
     let small: [&[u8]; 6] = [bytes_of(&mean), bytes_of(&basis), bytes_of(&step), bytes_of(&cent_codes), bytes_of(&cent_meta), bytes_of(&off)];
     let laid = if o.records && sk > 0 { laid } else { Layout::Sections };
-    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes, laid, o.check_kind());
+    // (the int16 copy of the basis, where asked and where the segment keeps read checks in
+    // records with the first level twice: `MAGIC_10`; none where no bound is proved)
+    let short = (o.short_basis && o.check_kind() != CheckKind::None && laid == Layout::FirstTwice).then(|| crate::scan::ShortMade::of(&basis, d)).flatten().map(|s| s.section());
+    let (words, len) = layout([0, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, o.metric as u64], &levels, &bits, n, n2, blocks * block_bytes, laid, o.check_kind(), short.is_some());
     let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
     let start = |section: usize| words[FIXED + 2 * section] as usize;
     let mut made = make(len)?;
@@ -1015,6 +1043,9 @@ pub(crate) fn build_laid<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64
     out[start(copies_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&off2));
     out[start(copies_at + 2)..][..4 * n2].copy_from_slice(bytes_of(&src));
     out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
+    if let (Some(at), Some(b)) = (short_at(&words), &short) {
+        out[at..][..b.len()].copy_from_slice(b);
+    }
 
     // Pass 2: rotate again and encode each row straight into its place in list order.
     let mut coder = Coder::new(words, o.metric, kappa, &mean, basis64, &step, levels, bits, decoded, &cent_meta, &off, &sk_off, sk, cancel);

@@ -817,15 +817,18 @@ fn the_half_basis_switch_changes_no_proof_and_keeps_bounds_true() {
 #[test]
 fn the_short_basis_switch_changes_no_proof_and_keeps_bounds_true() {
     // On a machine with an int16 kernel, a search asked to rotates with the int16 copy of the
-    // basis, proofs included: the same rows come back from a proof (its bounds a little wider),
-    // each row handed back holds its true distance, and recall moves by little.
+    // basis that the build stored (PROVEN10), once the host trusts it, proofs included: the same
+    // rows come back from a proof (its bounds a little wider), each row handed back holds its true
+    // distance, and recall moves by little.
     for (n, d, metric) in [(6000, 96, Metric::L2), (4000, 200, Metric::Cosine), (3000, 768, Metric::Cosine)] {
         let rows = data(n, d, 67, 1.0);
         let ids: Vec<u64> = (0..n as u64).collect();
         let mut o = BuildOptions::default();
         o.metric = metric;
+        o.short_basis = true;
         let words = aligned(&build(&rows, d, &ids, &o).unwrap());
         let seg = segment(&words);
+        assert!(seg.trust_short_basis(), "the build stored a sound int16 copy (d {d})");
         let mut scratch = Scratch::default();
         let (mut with, mut without) = (0usize, 0usize);
         let mut widths = [0f64; 2];

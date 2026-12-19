@@ -14,6 +14,9 @@
 //! which the reencoder makes again (a model keeps no checksums: one that says sums gets this
 //! reader's sums, whatever sums its segment had). A model of a segment without read checks is
 //! written as version 1, byte for byte as before; a version 1 model reads as one of no checks.
+//! In version 2, bit 8 of that word (`KIND_SHORT`) says the segment keeps the basis's int16 copy
+//! (`MAGIC_10`), which the reencoder makes again from the basis; readers before it refuse such a
+//! model, as they refuse the segment.
 //!
 //! Making the rows again is the build's own second pass (`build::Coder`), not a copy of it.
 
@@ -29,6 +32,8 @@ const TAIL: u64 = u64::from_le_bytes(*b"PRVMODEL");
 pub const MODEL_VERSION: u64 = 2;
 /// Words of a version 1 tail before the lists' offsets: tag, version, the tail's bytes, rows.
 const TAIL_HEAD: usize = 4;
+/// The bit of the kind's word that says the segment keeps the basis's int16 copy (`MAGIC_10`).
+const KIND_SHORT: u64 = 1 << 8;
 
 /// A segment's model, read from bytes (`Model::from_bytes`) or viewed in a segment (`Segment::model`).
 pub struct Model<'a> {
@@ -38,6 +43,9 @@ pub struct Model<'a> {
     sk_off: Vec<u64>,
     /// The segment's read checks, which the reencoder makes again.
     kind: CheckKind,
+    /// Whether the segment keeps the basis's int16 copy (`MAGIC_10`), which the reencoder makes
+    /// again.
+    short: bool,
 }
 
 /// The kind's word in a version 2 tail.
@@ -54,7 +62,7 @@ fn empty_layout(seg: &Segment) -> (Vec<u64>, usize) {
     let levels: Vec<usize> = seg.levels.iter().map(|l| l.hi - l.lo).collect();
     let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
     let dp = levels.iter().sum::<usize>() as u64;
-    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, Layout::Sections, CheckKind::None);
+    let (mut words, len) = layout([MAGIC, 0, seg.d as u64, dp, seg.lists() as u64, seg.cd as u64, levels.len() as u64, seg.metric as u64], &levels, &bits, 0, 0, 0, Layout::Sections, CheckKind::None, false);
     let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
     let units = seg.sketch.as_ref().map_or([0f32; 4], |s| s.units);
     (words[16], words[17], words[18], words[19]) = (seg.kappa.to_bits(), seg.bmax.to_bits(), 0, sk as u64);
@@ -87,6 +95,7 @@ impl<'a> Segment<'a> {
         let kind = self.check_kind();
         let tail_len = tail_len(lists, kind);
         let version = if kind == CheckKind::None { 1 } else { 2 };
+        let short = if self.short.is_some() { KIND_SHORT } else { 0 };
         let tail = &mut out[len..];
         for (i, w) in [TAIL, version, tail_len as u64, self.n as u64].into_iter().enumerate() {
             tail[8 * i..][..8].copy_from_slice(&w.to_ne_bytes());
@@ -95,7 +104,7 @@ impl<'a> Segment<'a> {
         tail[at..][..8 * (lists + 1)].copy_from_slice(bytes_of(self.off));
         tail[at + 8 * (lists + 1)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
         if version == 2 {
-            tail[at + 16 * (lists + 1)..][..8].copy_from_slice(&kind_word(kind).to_ne_bytes());
+            tail[at + 16 * (lists + 1)..][..8].copy_from_slice(&(kind_word(kind) | short).to_ne_bytes());
         }
         Ok(())
     }
@@ -103,7 +112,7 @@ impl<'a> Segment<'a> {
     /// This segment's model, viewed in its bytes.
     pub fn model(&self) -> Model<'a> {
         let sk_off: Vec<u64> = self.sketch.as_ref().map_or(vec![0u64; self.lists() + 1], |s| s.off.to_vec());
-        Model { seg: hollow(self, self.n, &[], self.off), off: self.off.to_vec(), sk_off, kind: self.check_kind() }
+        Model { seg: hollow(self, self.n, &[], self.off), off: self.off.to_vec(), sk_off, kind: self.check_kind(), short: self.short.is_some() }
     }
 
     /// This segment made again from its rows' vectors (row p, in `ids()` order, is `input.row(p)`):
@@ -185,10 +194,11 @@ fn hollow<'a>(seg: &Segment<'a>, n: usize, sk_off: &'a [u64], off: &'a [u64]) ->
         sketch: seg.sketch.as_ref().map(|s| Sketch { dims: s.dims, off: if sk_off.is_empty() { s.off } else { sk_off }, blocks: &[], units: s.units }),
         empty: Vec::new(),
         half: std::sync::OnceLock::new(),
-        short: std::sync::OnceLock::new(),
+        short: None,
         lead: std::sync::OnceLock::new(),
         checks: None,
         trusted: std::sync::atomic::AtomicU32::new(0),
+        trusted_short: std::sync::atomic::AtomicU32::new(0),
         records: None,
     }
 }
@@ -215,12 +225,17 @@ impl<'a> Model<'a> {
         let tail = bytes.get(len..len.saturating_add(head_word(2) as usize)).filter(|t| t.len() >= fields).ok_or_else(|| bad("a model's tail is cut short"))?;
         let word = |i: usize| u64::from_ne_bytes(tail[8 * i..8 * i + 8].try_into().unwrap());
         let n = word(3) as usize;
-        let kind = match (version == 2).then(|| word(TAIL_HEAD + 2 * (lists + 1))) {
+        let kind_word = (version == 2).then(|| word(TAIL_HEAD + 2 * (lists + 1)));
+        let short = kind_word.is_some_and(|w| w & KIND_SHORT != 0);
+        let kind = match kind_word.map(|w| w & !KIND_SHORT) {
             None | Some(0) => CheckKind::None,
             Some(1) => CheckKind::Crc,
             Some(2) => CheckKind::Sums,
             Some(_) => return Err(bad("a model's kind of read checks is unknown")),
         };
+        if short && kind == CheckKind::None {
+            return Err(bad("a model's int16 basis without read checks"));
+        }
         let off: Vec<u64> = (0..=lists).map(|i| word(TAIL_HEAD + i)).collect();
         let sk_off: Vec<u64> = (0..=lists).map(|i| word(TAIL_HEAD + 1 + lists + i)).collect();
         let sk = empty.sketch.as_ref().map_or(0, |s| s.dims);
@@ -228,7 +243,7 @@ impl<'a> Model<'a> {
             return Err(bad("a model's lists do not fit its rows"));
         }
         // (the offsets are owned by the model: the segment's views of them are filled in below)
-        let mut model = Model { seg: hollow(&empty, n, &[], empty.off), off, sk_off, kind };
+        let mut model = Model { seg: hollow(&empty, n, &[], empty.off), off, sk_off, kind, short };
         // SAFETY: the vectors live as long as the model and are never changed or moved (a Vec's
         // buffer stays where it is when the Vec is moved); the views are dropped with it.
         unsafe {
@@ -292,7 +307,7 @@ impl<'a> Model<'a> {
         let levels: Vec<usize> = self.seg.levels.iter().map(|l| l.hi - l.lo).collect();
         let bits: Vec<usize> = self.seg.levels.iter().map(|l| l.bits).collect();
         let sk = self.seg.sketch.as_ref().map_or(0, |s| s.dims);
-        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), laid(sk), self.kind).1
+        layout(self.head(), &levels, &bits, self.seg.n, 0, self.sk_off[self.lists()] as usize * (2 * sk + 128), laid(sk), self.kind, self.short).1
     }
 
     fn head(&self) -> [u64; 8] {
@@ -314,12 +329,20 @@ impl<'a> Model<'a> {
         let bits: Vec<usize> = seg.levels.iter().map(|l| l.bits).collect();
         let nl = levels.len();
         let sk = seg.sketch.as_ref().map_or(0, |s| s.dims);
-        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), laid(sk), self.kind);
+        let (words, len) = layout(self.head(), &levels, &bits, n, 0, self.sk_off[lists] as usize * (2 * sk + 128), laid(sk), self.kind, self.short);
+        // (the int16 copy made again from the basis, as the build made it: the same arithmetic)
+        let short = match crate::build::short_at(&words) {
+            Some(at) => Some((at, crate::scan::ShortMade::of(seg.basis, seg.d).ok_or_else(|| bad("the basis's int16 copy could not be made again"))?.section())),
+            None => None,
+        };
         let start = |section: usize| words[FIXED + 2 * section] as usize;
         let out = &mut out[..len];
         let small: [&[u8]; 6] = [bytes_of(seg.mean), bytes_of(seg.basis), bytes_of(seg.step), bytes_of(seg.cent.codes), bytes_of(seg.cent.meta), bytes_of(&self.off)];
         for (i, b) in small.iter().enumerate() {
             out[start(i)..][..b.len()].copy_from_slice(b);
+        }
+        if let Some((at, b)) = &short {
+            out[*at..][..b.len()].copy_from_slice(b);
         }
         let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
         out[start(copies_at)..][..8 * (lists + 1)].fill(0);
