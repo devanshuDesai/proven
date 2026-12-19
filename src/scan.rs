@@ -1762,10 +1762,24 @@ impl HalfBasis {
 /// f32 too, so the product is exact in f64.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct ShortBasis {
-    codes: Vec<i16>,
+    /// Made here, or (where the host shares them: `share_short_codes`) the host's one copy of
+    /// the same codes for all its processes, checked equal to those made here.
+    codes: std::borrow::Cow<'static, [i16]>,
     scale: Vec<f32>,
     /// |E| at most: |E a| <= error |a| for every a.
     error: f64,
+}
+
+/// Where the host keeps one copy of a basis's int16 codes for all its processes (`ShortBasis`):
+/// given the codes made here, the same codes in memory that does not change while the process
+/// lives, or `None`. The copy is checked equal to the codes made here before it is used.
+pub type ShareCodes = fn(&[i16]) -> Option<&'static [i16]>;
+
+static SHARE_CODES: std::sync::OnceLock<ShareCodes> = std::sync::OnceLock::new();
+
+/// Sets where the int16 copies of bases share their codes (`ShareCodes`); once a process.
+pub fn share_short_codes(share: ShareCodes) {
+    let _ = SHARE_CODES.set(share);
 }
 
 /// The most work (n^2 k multiply-adds for the Gram matrix of a dp x d basis, n the smaller of
@@ -1815,6 +1829,11 @@ impl ShortBasis {
             scale.push(s);
         }
         let error = spectral_bound(&e, rows, d)?;
+        // (the host's copy only where it is the same codes, so the bound holds for it too)
+        let codes = match SHARE_CODES.get().and_then(|share| share(&codes)) {
+            Some(shared) if shared == &codes[..] => std::borrow::Cow::Borrowed(shared),
+            _ => std::borrow::Cow::Owned(codes),
+        };
         Some(ShortBasis { codes, scale, error })
     }
 
@@ -5839,6 +5858,27 @@ mod tests {
             }
         }
         assert!(HalfBasis::of(&[0.5, 2.5], 2).is_none() && HalfBasis::of(&[0.5, f32::NAN], 2).is_none());
+    }
+
+    #[test]
+    fn the_short_basis_takes_the_hosts_codes_only_where_they_are_the_same() {
+        // a host whose copy is right, except at one shape, where one code is off by one
+        fn share(codes: &[i16]) -> Option<&'static [i16]> {
+            let mut copy = codes.to_vec();
+            if codes.len() == 40 * 24 {
+                copy[3] = copy[3].wrapping_add(1);
+            }
+            Some(Box::leak(copy.into_boxed_slice()))
+        }
+        share_short_codes(share);
+        let mut next = rng(0xbb67_ae85_84ca_a73b);
+        for (d, dp, shared) in [(24, 32, true), (24, 40, false), (64, 64, true)] {
+            let basis: Vec<f32> = (0..dp * d).map(|i| if i / d >= d { 0.0 } else { (unit(&mut next) * 2.0 - 1.0) / (d as f32).sqrt() }).collect();
+            let short = ShortBasis::of(&basis, d).unwrap();
+            assert_eq!(matches!(short.codes, std::borrow::Cow::Borrowed(_)), shared, "d = {d}, {dp} rows");
+            let want: Vec<i16> = basis.chunks_exact(d).zip(&short.scale).flat_map(|(row, &s)| row.iter().map(move |&x| if s == 0.0 { 0 } else { (x as f64 / s as f64).round() as i16 })).collect();
+            assert_eq!(&short.codes[..], &want[..], "d = {d}, {dp} rows: the codes made here, whatever the host's copy");
+        }
     }
 
     /// The hand-written rotations of the int16 copy give the plain one's bits; every entry is

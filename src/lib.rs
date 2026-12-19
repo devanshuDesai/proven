@@ -21,7 +21,7 @@ mod scan;
 pub use build::{build, build_rows, build_to, nearest_rows, BuildOptions, Rows};
 pub use fold::{Fold, Source};
 pub use model::{Model, Reencoder, MODEL_VERSION};
-pub use scan::{Added, Encoded, Extra, Hit, Scratch, Tail, Tolerance};
+pub use scan::{share_short_codes, Added, Encoded, Extra, Hit, Scratch, ShareCodes, Tail, Tolerance};
 #[cfg(feature = "pages")]
 pub use scan::touched;
 
