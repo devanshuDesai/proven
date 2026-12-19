@@ -163,6 +163,10 @@ pub struct Segment<'a> {
     pub(crate) lead: std::sync::OnceLock<Option<scan::Lead>>,
     /// The stored checksums of what a search reads (`MAGIC_09`, `MAGIC_07`), if the segment keeps them.
     pub(crate) checks: Option<check::Checks<'a>>,
+    /// The process that checked the stored basis once while its host kept it from changing
+    /// (`Segment::trust_basis`), or 0: that process's searches read the basis without checking it
+    /// again.
+    pub(crate) trusted: std::sync::atomic::AtomicU32,
     /// The levels as a search reads them when it sweeps the first level of whole lists: `levels`,
     /// but the first from its own sections where the segment keeps it there too (`MAGIC_08`).
     pub(crate) swept: Vec<Level<'a>>,
@@ -506,7 +510,7 @@ impl<'a> Segment<'a> {
         } else {
             None
         };
-        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks, swept, records })
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks, trusted: std::sync::atomic::AtomicU32::new(0), swept, records })
     }
 
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`

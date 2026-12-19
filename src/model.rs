@@ -187,6 +187,7 @@ fn hollow<'a>(seg: &Segment<'a>, n: usize, sk_off: &'a [u64], off: &'a [u64]) ->
         half: std::sync::OnceLock::new(),
         lead: std::sync::OnceLock::new(),
         checks: None,
+        trusted: std::sync::atomic::AtomicU32::new(0),
         records: None,
     }
 }

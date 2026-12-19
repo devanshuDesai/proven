@@ -1053,9 +1053,11 @@ impl<'s, 'a> Guard<'s, 'a> {
     /// in cache, so the basis (2.4 MB at 768 dimensions, more than a core's second-level cache) is
     /// read from memory once, not once to check and again to rotate. A row's coordinate is its own
     /// (the same, bit for bit, in pieces), and none is used unless the whole basis matches.
+    /// Where this process checked the basis once and its pages cannot change (`trust_basis`), it is
+    /// read with no check.
     fn rotated(&self, a: &[f32]) -> Option<Vec<f64>> {
         let basis = self.seg.basis;
-        let Some(c) = self.checks else { return Some(rotate(basis, a)) };
+        let Some(c) = self.checks.filter(|_| !self.seg.basis_trusted()) else { return Some(rotate(basis, a)) };
         let (mut out, mut reg) = (Vec::with_capacity(basis.len() / a.len().max(1)), !0u32);
         for piece in basis.chunks(ROTATE_PIECE * a.len().max(1)) {
             reg = check::update(reg, check::bytes(piece));

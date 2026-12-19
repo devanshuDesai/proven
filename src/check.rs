@@ -7,7 +7,8 @@
 //! wrong answers with no error. So every unit a search reads is checked as it is read:
 //! - the sections every search reads whole: the mean, the steps, the centres' codes and numbers,
 //!   the basis (where a search rotates with it, a few rows at a time as it rotates, so that it is
-//!   read once; the f16 copy is made from it once, checked then);
+//!   read once; the f16 copy is made from it once, checked then; and where the host has locked its
+//!   pages in memory, so that they are never read again, checked once, `Segment::trust_basis`);
 //!   under a filter also the lists' offsets, and where there are copies the copies' offsets and
 //!   rows (`SMALL` slots: a segment without copies has copies' offsets of 0, which no search reads);
 //! - per list, its offsets (the three pairs: rows, copies, sketch blocks), once a search, where
@@ -1196,6 +1197,41 @@ impl<'a> Segment<'a> {
         self.checks.as_ref().map_or(CheckKind::None, |c| c.kind())
     }
 
+    /// The stored basis's bytes: what a search that rotates with it reads whole, and checks as it
+    /// reads them, unless the basis is trusted (`trust_basis`).
+    pub fn basis_bytes(&self) -> &'a [u8] {
+        self.slot_bytes(BASIS)
+    }
+
+    /// Checks the stored basis once against its checksum and, if it matches, lets this process's
+    /// later searches read it without checking it again (`check_model`, which a host calls once to
+    /// copy the model, still checks it). Read checks find bytes
+    /// that change under a map after they were checked: a page the system dropped and read again
+    /// from a damaged block. So a host calls this only where the basis's bytes cannot change for as
+    /// long as this process uses the segment: its pages locked in this process's memory (`mlock`,
+    /// which keeps the system from dropping them, so from reading them again). The basis is the
+    /// largest unit such a search reads whole (a row a vector long for each coded coordinate: 1.5 MB
+    /// for Cohere's 768 dimensions at 512), and in Postgres its check was 12% of a backend's samples
+    /// under a filter that kept one row in 1,000. A child process does
+    /// not keep its parent's locks: the trust is this process's (by its id), and searches in any
+    /// other check the basis as before. Returns whether it matched (true for a segment without read
+    /// checks); where it did not, nothing changes: searches check the basis, and report the damage.
+    pub fn trust_basis(&self) -> bool {
+        let Some(c) = self.checks.as_ref() else { return true };
+        let ok = crc(&[self.slot_bytes(BASIS)]) as u64 == c.small[BASIS];
+        if ok {
+            self.trusted.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// Whether this process checked the basis once where it cannot change (`trust_basis`).
+    #[inline]
+    pub(crate) fn basis_trusted(&self) -> bool {
+        let p = self.trusted.load(std::sync::atomic::Ordering::Relaxed);
+        p != 0 && p == std::process::id()
+    }
+
     /// Checks every unit `encode` and `encode_many` read: the mean, the steps, the basis and the
     /// centres (codes and numbers), as a search checks them; the first that does not match its
     /// checksum, if any (none for a segment without read checks, `checked`). Reads the model's
@@ -1566,6 +1602,73 @@ mod tests {
         damage_is_reported(true, Layout::Records);
     }
 
+    /// A basis trusted where it was sound (`trust_basis`): searches give the same answers as with
+    /// the check, read the basis unchecked, and so do not see damage done to it after (the host has
+    /// promised there is none); one trusted by another process (a fork that does not keep the
+    /// locks) is checked as before; and a damaged basis is not trusted.
+    #[test]
+    fn a_trusted_basis_is_checked_once() {
+        let (n, d) = (3000, 96);
+        let rows = data(n, d, 11);
+        let ids: Vec<u64> = (0..n as u64).map(|i| 1000 + i).collect();
+        let mut o = BuildOptions::default();
+        (o.metric, o.lists) = (Metric::Cosine, 30);
+        let built = words(&build(&rows, d, &ids, &o).unwrap());
+        let base = view(&built);
+        let seg = Segment::from_bytes(base).unwrap();
+        assert!(seg.checked() && !seg.basis_trusted());
+        assert_eq!(seg.basis_bytes().len(), 4 * seg.basis.len());
+        // (the query: the row at place p of the segment, which the filter keeps)
+        let p = 123;
+        let query = &rows[(seg.ids[p] - 1000) as usize * d..][..d];
+        let mut keep = vec![0u64; n.div_ceil(64)];
+        (0..n).filter(|&r| r % 40 == 3 || r == p).for_each(|r| keep[r / 64] |= 1 << (r % 64));
+        let exact = |s: &Segment, sc: &mut Scratch| s.search(query, 5, 0, Tolerance::default(), None, sc);
+        let kept = |s: &Segment, sc: &mut Scratch| s.search(query, 5, 0, Tolerance::default(), Some(&keep), sc);
+        let some = |s: &Segment, sc: &mut Scratch| s.search_with(query, 5, 8, Tolerance::default(), None, Tail::from(0.5), sc);
+        type Search<'s> = &'s dyn Fn(&Segment, &mut Scratch) -> Vec<crate::Hit>;
+        let searches: [(&str, Search); 3] = [("exact", &exact), ("under a filter", &kept), ("of some lists", &some)];
+        let before: Vec<(Vec<crate::Hit>, u64)> = searches.iter().map(|(_, f)| {
+            let mut sc = Scratch::default();
+            (f(&seg, &mut sc), sc.checked)
+        }).collect();
+        assert!(seg.trust_basis() && seg.basis_trusted());
+        assert!(seg.check_model().is_none());
+        for ((name, f), (hits, checked)) in searches.iter().zip(&before) {
+            let mut sc = Scratch::default();
+            assert_eq!(&f(&seg, &mut sc), hits, "{name}: the same answer, trusted");
+            assert!(sc.damage().is_none() && !hits.is_empty() && hits[0].id == seg.ids[p], "{name}");
+            // (an exact search rotates with the stored basis: now unchecked)
+            if *name != "of some lists" {
+                assert_eq!(sc.checked + seg.basis_bytes().len() as u64, *checked, "{name}: the basis not checked");
+            }
+        }
+        // Damage after the trust: unseen in this process (the host keeps the bytes from changing),
+        // seen where another process trusted it, and a damaged basis is not trusted.
+        let mut damaged = built.clone();
+        view_mut(&mut damaged)[at(base, seg.basis.as_ptr()) + 4 * d + 2] ^= 0x20;
+        let after = rebase(&seg, base, view(&damaged));
+        after.trusted.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
+        let mut sc = Scratch::default();
+        assert!(!exact(&after, &mut sc).is_empty() && sc.damage().is_none(), "trusted: not checked again");
+        assert_eq!(after.check_model(), Some(Damage::Section("basis")), "a copy of the model is checked whole, trusted or not");
+        after.trusted.store(std::process::id().wrapping_add(1).max(1), std::sync::atomic::Ordering::Relaxed);
+        assert!(!after.basis_trusted());
+        for (name, f) in &searches[..2] {
+            let mut sc = Scratch::default();
+            assert!(f(&after, &mut sc).is_empty() && sc.damage() == Some(Damage::Section("basis")), "{name}: another process's trust: {:?}", sc.damage());
+        }
+        assert_eq!(after.check_model(), Some(Damage::Section("basis")));
+        let fresh = rebase(&seg, base, view(&damaged));
+        assert!(!fresh.trust_basis() && !fresh.basis_trusted(), "a damaged basis is not trusted");
+        let mut sc = Scratch::default();
+        assert!(exact(&fresh, &mut sc).is_empty() && sc.damage() == Some(Damage::Section("basis")));
+        // (a segment without read checks: nothing to check, true)
+        let mut old = built.clone();
+        old[0] = unchecked_magic(built[0]);
+        assert!(Segment::from_bytes(view(&old)).unwrap().trust_basis());
+    }
+
     /// The magic of the same bytes read without read checks: PROVEN07's is PROVEN06, PROVEN09's
     /// PROVEN08.
     fn unchecked_magic(magic: u64) -> u64 {
@@ -1729,6 +1832,7 @@ mod tests {
             empty: seg.empty.clone(),
             half: std::sync::OnceLock::new(),
             lead: std::sync::OnceLock::new(),
+            trusted: std::sync::atomic::AtomicU32::new(0),
             checks: seg.checks.as_ref().map(|c| Checks {
                 small: mv(c.small, a, b),
                 stored: match c.stored {
