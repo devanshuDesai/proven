@@ -159,7 +159,7 @@ fn approximate_bounds_hold_for_any_share_and_hedge() {
                                     if ti == 1 && (hedge != 0.25 || fi == 2) {
                                         continue;
                                     }
-                                    let tail = Tail { share, hedge };
+                                    let tail = Tail { share, hedge, half_basis: true };
                                     let what = format!("{} k={k} probes={probes} filter={fi} share={share} hedge={hedge} tol={ti}", c.name);
                                     let hits = seg.search_with(q, k, probes, tol, inc, tail, &mut s);
                                     let also = seg.search_also(q, k, probes, tol, inc, tail, &[(&extra, if fi == 0 { None } else { Some(&extra_half[..]) })], &mut s);
@@ -206,7 +206,7 @@ fn a_proof_ignores_any_hedge() {
                 let plain = key(&seg.search(q, 10, probes, Tolerance::default(), None, &mut s));
                 for share in [1.0, f64::NAN, 1.5, f64::INFINITY] {
                     for hedge in [0.0, 1.0, f64::NAN, -5.0, 7.0, f64::NEG_INFINITY] {
-                        let h = key(&seg.search_with(q, 10, probes, Tolerance::default(), None, Tail { share, hedge }, &mut s));
+                        let h = key(&seg.search_with(q, 10, probes, Tolerance::default(), None, Tail { share, hedge, half_basis: true }, &mut s));
                         assert_eq!(h, plain, "{} share {share} hedge {hedge} probes {probes}", c.name);
                     }
                 }
@@ -296,7 +296,7 @@ fn a_fold_that_empties_lists_and_fills_others() {
     let extra = extra_of(&seg, &added, 1 << 40);
     let fold = seg.fold(Some(&keep), &[(&extra, None)]);
     let mut out = vec![0u8; fold.len()];
-    fold.write(&mut out);
+    fold.write(&mut out).unwrap();
     let words2 = aligned(&out);
     let seg2 = segment(&words2);
     let kept: Vec<(u64, Vec<f32>)> = (0..n).filter(|i| i % 6 != 0).map(|i| (i as u64, rows[i * d..][..d].to_vec())).chain(added.iter().enumerate().map(|(i, v)| ((1 << 40) + i as u64, v.clone()))).collect();
@@ -367,7 +367,7 @@ fn a_segment_with_every_list_empty_finds_rows_added_since() {
     let none = vec![0u64; n.div_ceil(64)];
     let fold = seg.fold(Some(&none), &[]);
     let mut out = vec![0u8; fold.len()];
-    fold.write(&mut out);
+    fold.write(&mut out).unwrap();
     let words2 = aligned(&out);
     let empty = segment(&words2);
     assert_eq!(empty.rows(), 0);

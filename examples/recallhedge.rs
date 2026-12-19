@@ -14,7 +14,7 @@ fn main() {
     let tails: Vec<(f64, f64)> = std::env::args().skip(1).map(|a| { let (t, h) = a.split_once(':').unwrap(); (t.parse().unwrap(), h.parse().unwrap()) }).collect();
     let mut nearest = |q: usize, probes: usize, tail: (f64, f64), s: &mut Scratch| -> Vec<u64> {
         let query = &rows[q * d..][..d];
-        let mut scored: Vec<(f64, u64)> = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: tail.0, hedge: tail.1 }, s).iter().filter(|h| h.id != q as u64).map(|h| (dist(&rows[h.id as usize * d..][..d], query), h.id)).collect();
+        let mut scored: Vec<(f64, u64)> = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: tail.0, hedge: tail.1, half_basis: true }, s).iter().filter(|h| h.id != q as u64).map(|h| (dist(&rows[h.id as usize * d..][..d], query), h.id)).collect();
         scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
         scored.truncate(10);
         scored.into_iter().map(|x| x.1).collect()
