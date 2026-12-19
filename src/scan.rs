@@ -88,11 +88,18 @@ pub struct Tail {
     /// that each process holds for a segment once it has searched it so (dp x d x 2 bytes: 17 MB
     /// at 3,072 dimensions, 0.8 MB at 768). `From<f64>` says yes. A search that proves ignores it.
     pub half_basis: bool,
+    /// Whether the query may be rotated with the basis's int16 copy (`ShortBasis`) where the
+    /// machine has a kernel for it and the f16 copy is not used: half the bytes of the f32 basis,
+    /// with an error that is proved, so a search that proves may use it too. Memory each process
+    /// holds for a segment once it has searched it so (dp x d x 2 bytes), and a one-time cost to
+    /// make it (its error bound: a Gram matrix and a Cholesky factor of dp or d squared). Off by
+    /// default (`From<f64>` says no).
+    pub short_basis: bool,
 }
 
 impl From<f64> for Tail {
     fn from(share: f64) -> Tail {
-        Tail { share, hedge: HEDGE, half_basis: true }
+        Tail { share, hedge: HEDGE, half_basis: true, short_basis: false }
     }
 }
 
@@ -102,7 +109,7 @@ impl Tail {
     /// wastes reads.
     fn sane(self) -> Tail {
         let sane = |x: f64| if x.is_nan() { 1.0 } else { x.clamp(0.0, 1.0) };
-        Tail { share: sane(self.share), hedge: sane(self.hedge), half_basis: self.half_basis }
+        Tail { share: sane(self.share), hedge: sane(self.hedge), half_basis: self.half_basis, short_basis: self.short_basis }
     }
 }
 
@@ -1735,6 +1742,235 @@ impl HalfBasis {
     }
 }
 
+/// The basis as int16 codes with one scale a row (B~ = scale m, m in -32767..=32767), for any
+/// search, proofs included: the rotation reads the whole basis for every query (1.5 MB at 768
+/// dimensions in f32, most of what a filtered search reads), and this copy is half its bytes.
+/// Made from the stored f32 basis the first time a search asks for it, checked then, and kept
+/// beside it (dp x d x 2 bytes); the stored format is the same.
+///
+/// What it changes in A is E a, E = B - B~, and |E a| <= |E| |a| with |E| the spectral norm.
+/// Unlike the f16 copy's, this one is proved, not estimated: `error` is an upper bound on |E|,
+/// found when the copy is made (`spectral_bound`). Each entry is off by at most half its row's
+/// scale, and the entries' errors are close to independent, so |E| is near the root of their
+/// mean square times sqrt(dp) + sqrt(d); the cheap bounds (|E|_F, or the largest row's sum) are
+/// 10 to 20 times that, and charged so they would widen every bound by more than f32's own
+/// rounding does (`rotation_error`).
+///
+/// The sums are `rotate`'s, on the codes (exact in f32) instead of the entries, so they owe what
+/// `rotate` owes on rows of length |B~_i|, which `of` holds within 1e-3 of |B_i| (the 1.01 in
+/// `rotation_error` covers it); each coordinate is then its f32 sum times the row's scale, an
+/// f32 too, so the product is exact in f64.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) struct ShortBasis {
+    codes: Vec<i16>,
+    scale: Vec<f32>,
+    /// |E| at most: |E a| <= error |a| for every a.
+    error: f64,
+}
+
+/// The most work (n^2 k multiply-adds for the Gram matrix of a dp x d basis, n the smaller of
+/// the two) that making a `ShortBasis` may cost: about 25 ms in all at 768 dimensions (512 rows,
+/// Cohere's basis, in a Postgres backend), growing with n^2 k. Past it, no copy is made and the
+/// f32 basis is used.
+const SHORT_WORK: f64 = 2e9;
+
+/// Power-iteration steps for the estimate of |E|^2 that `spectral_bound` then proves.
+const POWER_STEPS: usize = 120;
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+impl ShortBasis {
+    /// `None` for a basis with an entry not finite, a row the codes would lengthen by more than
+    /// 1e-3, too much work (`SHORT_WORK`), or no bound proved.
+    fn of(basis: &[f32], d: usize) -> Option<ShortBasis> {
+        if d == 0 || basis.len() % d != 0 || basis.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        let rows = basis.len() / d;
+        let (n, k) = (rows.min(d) as f64, rows.max(d) as f64);
+        if n * n * k > SHORT_WORK {
+            return None;
+        }
+        let (mut codes, mut scale, mut e) = (Vec::with_capacity(basis.len()), Vec::with_capacity(rows), Vec::with_capacity(basis.len()));
+        for row in basis.chunks_exact(d) {
+            let most = row.iter().fold(0f32, |m, &x| m.max(x.abs()));
+            // (one step up, so that no entry divided by it rounds past 32767)
+            let s = if most == 0.0 { 0f32 } else { ((most as f64 / 32767.0) as f32).next_up() };
+            let (mut long, mut short) = (0f64, 0f64);
+            for &x in row {
+                let m = if s == 0.0 { 0.0 } else { (x as f64 / s as f64).round() };
+                if !(m.abs() <= 32767.0) {
+                    return None;
+                }
+                codes.push(m as i16);
+                // s m is exact in f64 (24 bits by 16); the difference is rounded once, at most
+                // by 2^-53 of itself (`spectral_bound` charges it)
+                let t = s as f64 * m;
+                e.push(x as f64 - t);
+                long += x as f64 * x as f64;
+                short += t * t;
+            }
+            if short > long * (1.0 + 2e-3) {
+                return None;
+            }
+            scale.push(s);
+        }
+        let error = spectral_bound(&e, rows, d)?;
+        Some(ShortBasis { codes, scale, error })
+    }
+
+    /// A from this copy (`rotate_short_plain`'s sums, on a kernel); `None` where there is none.
+    fn rotate(&self, a: &[f32]) -> Option<Vec<f64>> {
+        #[cfg(target_arch = "x86_64")]
+        return x86::rotate_short(x86::isa(), &self.codes, &self.scale, a);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = a;
+            None
+        }
+    }
+}
+
+/// <x, y> in f64 in eight running sums (the order, and whether a product is fused into its sum,
+/// do not matter to the bounds that use it). On x86 with FMA, compiled for it, chosen when the
+/// program runs: a host built for the baseline would otherwise make each `mul_add` a library call
+/// (it made a 768-dimension `ShortBasis` take 6.6 s instead of 30 ms).
+fn dot64(x: &[f64], y: &[f64]) -> f64 {
+    #[inline(always)]
+    fn sums(x: &[f64], y: &[f64], fused: bool) -> f64 {
+        let mut s = [0f64; 8];
+        let (cx, cy) = (x.chunks_exact(8), y.chunks_exact(8));
+        let tail: f64 = cx.remainder().iter().zip(cy.remainder()).map(|(a, b)| a * b).sum();
+        for (a, b) in cx.zip(cy) {
+            for i in 0..8 {
+                s[i] = if fused { a[i].mul_add(b[i], s[i]) } else { s[i] + a[i] * b[i] };
+            }
+        }
+        s.iter().sum::<f64>() + tail
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn fused(x: &[f64], y: &[f64]) -> f64 {
+            sums(x, y, true)
+        }
+        static FMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FMA.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            // SAFETY: the machine has AVX2 and FMA (checked).
+            return unsafe { fused(x, y) };
+        }
+    }
+    sums(x, y, cfg!(any(target_arch = "aarch64", target_feature = "fma")))
+}
+
+/// Cholesky of the n x n symmetric matrix `m` (row-major; the lower triangle is read and left
+/// holding the factor R', row by row), in plain inner products: true if every pivot was positive.
+/// Then R'R = m + dm with |dm| <= gamma_(n+1) |R'| |R| entry by entry (Higham, Accuracy and
+/// Stability, theorem 10.3), whatever order each inner product is summed in.
+fn cholesky(m: &mut [f64], n: usize) -> bool {
+    for j in 0..n {
+        let (done, rest) = m.split_at_mut(j * n);
+        let row = &mut rest[..n];
+        for k in 0..j {
+            let rk = &done[k * n..k * n + k];
+            row[k] = (row[k] - dot64(&row[..k], rk)) / done[k * n + k];
+        }
+        let p = row[j] - dot64(&row[..j], &row[..j]);
+        if !(p > 0.0 && p.is_finite()) {
+            return false;
+        }
+        row[j] = p.sqrt();
+    }
+    true
+}
+
+/// An upper bound on the spectral norm of the rows x d matrix `e` (row-major), proved in floating
+/// point: G = E E' (or E' E, the smaller; the same largest eigenvalue, |E|^2) in f64, an estimate
+/// t of its largest eigenvalue from power iteration, and then a Cholesky factor of t I - G, which
+/// exists only if t is at least that eigenvalue (else t grows by 3% and it tries again). What the
+/// arithmetic can be off by is charged: the products in G by gamma_k |E|_F^2 (k the inner
+/// dimension), the factor by gamma_(n+1) |R|_F^2, the diagonal t - G_ii by its own rounding, and
+/// the entries of `e` by their one rounding each. `None` if no factor is found in 40 tries.
+fn spectral_bound(e: &[f64], rows: usize, d: usize) -> Option<f64> {
+    use faer::linalg::matmul::matmul;
+    use faer::{Accum, Mat, MatRef, Par};
+    let (n, k) = (rows.min(d), rows.max(d));
+    if n == 0 {
+        return Some(0.0);
+    }
+    let em = MatRef::from_row_major_slice(e, rows, d);
+    let mut gm = Mat::<f64>::zeros(n, n);
+    // (one thread: this runs inside a database backend)
+    if rows <= d {
+        matmul(gm.as_mut(), Accum::Replace, em, em.transpose(), 1.0, Par::Seq);
+    } else {
+        matmul(gm.as_mut(), Accum::Replace, em.transpose(), em, 1.0, Par::Seq);
+    }
+    // symmetric, row-major (the lower triangle's copy, so both halves are the same numbers)
+    let g: Vec<f64> = (0..n * n).map(|x| { let (i, j) = (x / n, x % n); if j <= i { gm[(i, j)] } else { gm[(j, i)] } }).collect();
+    drop(gm);
+    let gamma = |m: usize| {
+        let x = m as f64 * f64::EPSILON / 2.0;
+        x / (1.0 - x)
+    };
+    let frob2: f64 = e.iter().map(|v| v * v).sum::<f64>() * (1.0 + gamma(e.len() + 1));
+    if !frob2.is_finite() {
+        return None;
+    }
+    if frob2 == 0.0 {
+        return Some(0.0);
+    }
+    // the estimate (from a fixed start of signs, unlikely to be at right angles to the top
+    // eigenvector; the Rayleigh quotient is below the largest eigenvalue of G, so it is only where
+    // to start)
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut v: Vec<f64> = (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            if state & 1 == 1 { 1.0 } else { -1.0 }
+        })
+        .collect();
+    let mut w = vec![0f64; n];
+    let mut estimate = 0f64;
+    for _ in 0..POWER_STEPS {
+        let len = dot64(&v, &v).sqrt();
+        v.iter_mut().for_each(|x| *x /= len);
+        w.iter_mut().zip(g.chunks_exact(n)).for_each(|(o, row)| *o = dot64(row, &v));
+        estimate = estimate.max(dot64(&v, &w));
+        std::mem::swap(&mut v, &mut w);
+    }
+    let product = gamma(k + 2) * frob2 * (1.0 + 1e-6);
+    let mut t = (estimate * 1.03).max(frob2 / n as f64).max(f64::MIN_POSITIVE);
+    let mut m = vec![0f64; n * n];
+    for _ in 0..40 {
+        m.iter_mut().zip(&g).for_each(|(o, &x)| *o = -x);
+        let mut diag = 0f64;
+        for i in 0..n {
+            m[i * n + i] = t - g[i * n + i];
+            diag = diag.max(m[i * n + i].abs());
+        }
+        if cholesky(&mut m, n) {
+            let r2: f64 = (0..n).map(|i| dot64(&m[i * n..i * n + i + 1], &m[i * n..i * n + i + 1])).sum::<f64>() * (1.0 + 1e-6);
+            // lambda_max(G) <= t + gamma |R|_F^2 + (rounding of t - G_ii) + (the products in G);
+            // gamma of 4 n, not n + 1, for any factor-order difference in what Higham assumes
+            let most = t + gamma(4 * n + 4) * r2 + 2.0 * f64::EPSILON * diag + product;
+            // |E| <= |E^| + |E - E^| (each entry of e rounded once: at most 2^-53 |E|_F)
+            let bound = most.sqrt() * (1.0 + 1e-12) + f64::EPSILON * frob2.sqrt();
+            return bound.is_finite().then_some(bound);
+        }
+        t *= 1.03;
+    }
+    None
+}
+
+/// `rotate` of the int16 copy in plain loops: each row widened to f32 (exactly), `dot_f32`'s
+/// sums, then times the row's scale in f64 (exactly).
+#[cfg(test)]
+fn rotate_short_plain(codes: &[i16], scale: &[f32], a: &[f32]) -> Vec<f64> {
+    codes.chunks_exact(a.len()).zip(scale).map(|(row, &s)| dot_f32(&row.iter().map(|&m| m as f32).collect::<Vec<f32>>(), a) as f64 * s as f64).collect()
+}
+
 /// Leading coordinates of the centres that `Lead` keeps.
 const LEAD: usize = 64;
 /// Fewer lists than this are ranked whole to file a new row: that costs little.
@@ -2741,6 +2977,26 @@ impl Segment<'_> {
         None
     }
 
+    /// The basis's int16 copy (`ShortBasis`), made the first time a search asks for it; `None`
+    /// where no kernel reads one or no bound was proved (there the f32 basis is used).
+    fn short_basis(&self) -> Option<&ShortBasis> {
+        #[cfg(target_arch = "x86_64")]
+        if x86::has_rotate_short(x86::isa()) {
+            // (made from the stored basis once, checked then, as the f16 copy is)
+            return self.short.get_or_init(|| self.checks.as_ref().is_none_or(|c| check::crc(&[self.slot_bytes(check::BASIS)]) as u64 == c.small[check::BASIS]).then(|| ShortBasis::of(self.basis, self.d)).flatten()).as_ref();
+        }
+        None
+    }
+
+    /// What rotating with the int16 copy adds, for a look from outside: (its proved |E|, what f32
+    /// rounding is charged (`rotation_error`), kappa), the first two as shares of |a|; making the
+    /// copy if it is not made yet. `None` where none is made.
+    #[doc(hidden)]
+    pub fn short_basis_error(&self) -> Option<(f64, f64, f64)> {
+        let error = self.short_basis()?.error;
+        Some((error, rotation_error(self.d, self.basis.len() / self.d, self.kappa).0, self.kappa))
+    }
+
     /// The share of the lists with rows (the segment's, or rows added since) that a search of
     /// `probes` lists reads: 1 for all of them (0 is all).
     fn read_share(&self, probes: usize, also: &[(&Extra, Option<&[u64]>)]) -> f64 {
@@ -2790,7 +3046,7 @@ impl Segment<'_> {
         scratch.used_some = false; // (until it is known which lists it reads: `lists_used`)
         scratch.every_kept = false;
         let asked = tail;
-        let Tail { share: tail, hedge, half_basis } = tail;
+        let Tail { share: tail, hedge, half_basis, short_basis } = tail;
         // The largest |row - mean| among everything read: the built rows' and the added rows'.
         let bmax = also.iter().fold(self.bmax, |m, (extra, _)| m.max(extra.bmax));
         for (extra, bits) in also {
@@ -2847,12 +3103,17 @@ impl Segment<'_> {
         // the basis's f16 copy where the machine has a kernel for it (`HalfBasis`: half the bytes),
         // with its `sigma` and `column` (both 0 for the f32 basis, which every proof uses, and
         // with it what the search owes as it always was).
+        // Otherwise, if asked, with the int16 copy (`ShortBasis`), with `short`, its proved |E|
+        // (0 for the others).
         let approximate = half_basis && tail < 1.0 && radius.is_none();
-        let (rot, sigma, column) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
-            Some(rotated) => rotated,
-            None => match checks.rotated(&a32) {
-                Some(rotated) => (rotated, 0.0, 0.0),
-                None => return Vec::new(),
+        let (rot, sigma, column, short) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
+            Some((rot, sigma, column)) => (rot, sigma, column, 0.0),
+            None => match short_basis.then(|| self.short_basis()).flatten().and_then(|s| Some((s.rotate(&a32)?, s.error))) {
+                Some((rot, error)) => (rot, 0.0, 0.0, error),
+                None => match checks.rotated(&a32) {
+                    Some(rotated) => (rotated, 0.0, 0.0, 0.0),
+                    None => return Vec::new(),
+                },
             },
         };
         let weights: Vec<f64> = rot.iter().zip(self.step).map(|(&y, &s)| y * s as f64).collect();
@@ -2884,6 +3145,9 @@ impl Segment<'_> {
         // past column |a| + HALF_DEVIATIONS sigma |a| with odds of e^-18 at most.)
         let (rot_rel, rot_abs) = rotation_error(d, self.basis.len() / d, self.kappa);
         let moved = if sigma > 0.0 { rot_rel * an2.sqrt() + rot_abs + (column + HALF_DEVIATIONS * sigma) * an2.sqrt() } else { rot_rel * an2.sqrt() + rot_abs };
+        // (Rotated with the int16 copy, its sums owe what f32's do, on rows within 1e-3 of the f32
+        // basis's (the 1.01 covers it), and A is moved by |E a| <= short |a| more.)
+        let moved = moved + short * an2.sqrt() * (1.0 + 1e-9);
         let out2 = crate::build::uncoded(&rot, an2, self.kappa, moved);
         let past = |from: usize| (rot[from..].iter().map(|v| v * v).sum::<f64>() + out2).sqrt();
         let ql: Vec<QLevel> = self
@@ -2919,6 +3183,8 @@ impl Segment<'_> {
         // part of its rounding: sigma |a| |y| at most, and |y| <= sqrt(1 + kappa) bmax.
         let guard = (2.0 * self.kappa * (1.0 + self.kappa) + rot_rel) * an2.sqrt() * bmax + rot_abs * bmax + 1e-5 * (an2.sqrt() * bmax + bmax * bmax) + (d as f64 + 8.0) * f64::EPSILON * (an2 + bmax * bmax) + f64::MIN_POSITIVE;
         let guard = if sigma > 0.0 { guard + HALF_DEVIATIONS * sigma * (1.0 + self.kappa).sqrt() * an2.sqrt() * bmax } else { guard };
+        // Rotated with the int16 copy, <E a, y> at most: short |a| |y|, |y| <= sqrt(1 + kappa) bmax.
+        let guard = guard + short * (1.0 + 1e-9) * (1.0 + self.kappa).sqrt() * an2.sqrt() * bmax;
         // (and the variance of that part of a row's <A, y>, per unit of |y|^2, for `spread`)
         let basis_var = sigma * sigma * (1.0 + self.kappa) * an2;
         let bounder = Bounder { weights32: &weights32, ql: &ql, guard, bmax, out2, an2, tol };
@@ -5573,6 +5839,82 @@ mod tests {
             }
         }
         assert!(HalfBasis::of(&[0.5, 2.5], 2).is_none() && HalfBasis::of(&[0.5, f32::NAN], 2).is_none());
+    }
+
+    /// The hand-written rotations of the int16 copy give the plain one's bits; every entry is
+    /// within half its row's scale; and the proved bound on |E| is above |E| (from an SVD) and
+    /// within 5% of it.
+    #[test]
+    fn the_short_rotation_kernels_match_the_plain_one_and_its_bound_holds() {
+        let mut next = rng(0x6a09_e667_f3bc_c908);
+        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (200, 208), (768, 512), (768, 768), (1000, 1008)] {
+            // entries of a unit row's size, a few large, a few tiny and zeros, and the padding
+            // rows past d all zeros (as a built basis has them)
+            let basis: Vec<f32> = (0..dp * d)
+                .map(|i| match (i / d >= d, i % 97) {
+                    (true, _) | (_, 0) => 0.0,
+                    (_, 1) => (unit(&mut next) - 0.5) * 1e-5,
+                    (_, 2) => (unit(&mut next) * 2.0 - 1.0) * 0.5,
+                    _ => (unit(&mut next) * 2.0 - 1.0) / (d as f32).sqrt(),
+                })
+                .collect();
+            let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
+            let short = ShortBasis::of(&basis, d).unwrap();
+            let mut e = vec![0f64; dp * d];
+            for (r, row) in basis.chunks_exact(d).enumerate() {
+                let s = short.scale[r] as f64;
+                for (j, &x) in row.iter().enumerate() {
+                    let off = x as f64 - s * short.codes[r * d + j] as f64;
+                    assert!(off.abs() <= s / 2.0 * (1.0 + 1e-9) + 1e-300, "d = {d}: {x} as {} x {s}", short.codes[r * d + j]);
+                    e[r * d + j] = off;
+                }
+            }
+            let svd = faer::MatRef::from_row_major_slice(&e, dp, d).singular_values().unwrap();
+            let true_norm = svd.iter().fold(0f64, |m, &x| m.max(x));
+            assert!(short.error >= true_norm, "d = {d}: bound {} below |E| = {true_norm}", short.error);
+            assert!(short.error <= true_norm * 1.05, "d = {d}: bound {} against |E| = {true_norm}", short.error);
+            let want: Vec<u64> = rotate_short_plain(&short.codes, &short.scale, &a).iter().map(|x| x.to_bits()).collect();
+            #[cfg(target_arch = "x86_64")]
+            for isa in kernels().into_iter().filter(|&isa| x86::has_rotate_short(isa)) {
+                assert_eq!(want, x86::rotate_short(isa, &short.codes, &short.scale, &a).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}, {isa:?}");
+            }
+            if let Some(got) = short.rotate(&a) {
+                assert_eq!(want, got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "d = {d}");
+            }
+            // and A from the copy is within what the scan charges for it, of A in f64
+            let exact: Vec<f64> = basis.chunks_exact(d).map(|row| row.iter().zip(&a).map(|(&b, &x)| b as f64 * x as f64).sum()).collect();
+            let an = a.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+            let (rel, abs) = rotation_error(d, dp, 0.0);
+            let off = exact.iter().zip(rotate_short_plain(&short.codes, &short.scale, &a)).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt();
+            // (rows here are not unit: charge the longest)
+            let longest = basis.chunks_exact(d).map(|r| r.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt()).fold(0f64, f64::max);
+            assert!(off <= rel * longest * an + abs + short.error * an, "d = {d}: A off by {off}");
+        }
+        assert!(ShortBasis::of(&[0.5, f32::NAN], 2).is_none() && ShortBasis::of(&[0.5, f32::INFINITY], 2).is_none());
+        let zeros = ShortBasis::of(&[0.0; 64], 16).unwrap();
+        assert_eq!(zeros.error, 0.0);
+    }
+
+    /// `spectral_bound` against known norms: a diagonal matrix, a rank-one matrix, and zeros.
+    #[test]
+    fn the_spectral_bound_holds_on_known_norms() {
+        let d = 40;
+        let mut diag = vec![0f64; d * d];
+        (0..d).for_each(|i| diag[i * d + i] = 1e-6 * (1.0 + i as f64 / 10.0));
+        let b = spectral_bound(&diag, d, d).unwrap();
+        let want = 1e-6 * (1.0 + 39.0 / 10.0);
+        assert!(b >= want && b <= want * 1.05, "{b} against {want}");
+        // u v' with |u| = |v| = 1 scaled by 3e-7: norm 3e-7, Frobenius the same
+        let (rows, cols) = (30, 70);
+        let u: Vec<f64> = (0..rows).map(|i| (i * 7 % 11) as f64 - 5.0).collect();
+        let v: Vec<f64> = (0..cols).map(|j| (j * 5 % 13) as f64 - 6.0).collect();
+        let (nu, nv) = (u.iter().map(|x| x * x).sum::<f64>().sqrt(), v.iter().map(|x| x * x).sum::<f64>().sqrt());
+        let m: Vec<f64> = (0..rows * cols).map(|x| 3e-7 * u[x / cols] / nu * v[x % cols] / nv).collect();
+        let b = spectral_bound(&m, rows, cols).unwrap();
+        assert!(b >= 3e-7 && b <= 3e-7 * 1.05, "{b}");
+        let b = spectral_bound(&m.iter().copied().collect::<Vec<_>>(), cols, rows).unwrap(); // the same numbers read as 70 x 30
+        assert!(b.is_finite());
+        assert_eq!(spectral_bound(&vec![0f64; 12], 3, 4), Some(0.0));
     }
 
     /// `half_of` rounds as the machine's own conversion does (to nearest, ties to even), and

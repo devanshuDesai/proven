@@ -1174,6 +1174,90 @@ pub(super) fn has_rotate_half(isa: Isa) -> bool {
     isa == Isa::Vnni || (isa == Isa::Avx2 && is_x86_feature_detected!("f16c"))
 }
 
+/// `rotate_avx512` on the basis's int16 copy (`super::ShortBasis`): each sixteen codes of a row
+/// widened to f32 (exactly: |code| <= 32767) as they are loaded, the same sums in the same order,
+/// then each coordinate times its row's scale in f64 (exact: two f32s), so each is bit for bit
+/// `super::rotate_short_plain`'s. Half the bytes of the f32 basis.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn rotate_short_avx512(codes: &[i16], scale: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    let mut rest = [0f32; 16];
+    for (block, scale) in codes.chunks_exact(4 * d).zip(scale.chunks_exact(4)) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [_mm512_setzero_ps(); 4];
+        let mut j = 0;
+        // SAFETY: every load is of 16 floats or 16 codes starting at most d - 16 in `a` or a
+        // d-long row of the block.
+        while j + 16 <= d {
+            let av = _mm512_loadu_ps(q.add(j));
+            for (r, s) in s.iter_mut().enumerate() {
+                *s = fma16(*s, _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(r * d + j).cast()))), av);
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm512_storeu_ps(lanes.as_mut_ptr(), *s);
+            let tail = &mut rest[..d - j];
+            tail.iter_mut().zip(&block[r * d + j..(r + 1) * d]).for_each(|(x, &m)| *x = m as f32);
+            out.push(super::finish_dot(&lanes, tail, &a[j..]) as f64 * scale[r] as f64);
+        }
+    }
+}
+
+/// `rotate_short_avx512` with a row's sixteen running sums in two 256-bit registers.
+#[target_feature(enable = "avx2")]
+unsafe fn rotate_short_avx2(codes: &[i16], scale: &[f32], a: &[f32], out: &mut Vec<f64>) {
+    let d = a.len();
+    let mut rest = [0f32; 16];
+    for (block, scale) in codes.chunks_exact(4 * d).zip(scale.chunks_exact(4)) {
+        let (p, q) = (block.as_ptr(), a.as_ptr());
+        let mut s = [[_mm256_setzero_ps(); 2]; 4];
+        let mut j = 0;
+        // SAFETY: every load is of 8 floats or 8 codes starting at most d - 8 in `a` or a d-long
+        // row of the block.
+        while j + 16 <= d {
+            let av = [_mm256_loadu_ps(q.add(j)), _mm256_loadu_ps(q.add(j + 8))];
+            for (r, s) in s.iter_mut().enumerate() {
+                for h in 0..2 {
+                    s[h] = fma8(s[h], _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(r * d + j + 8 * h).cast()))), av[h]);
+                }
+            }
+            j += 16;
+        }
+        for (r, s) in s.iter().enumerate() {
+            let mut lanes = [0f32; 16];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), s[0]);
+            _mm256_storeu_ps(lanes.as_mut_ptr().add(8), s[1]);
+            let tail = &mut rest[..d - j];
+            tail.iter_mut().zip(&block[r * d + j..(r + 1) * d]).for_each(|(x, &m)| *x = m as f32);
+            out.push(super::finish_dot(&lanes, tail, &a[j..]) as f64 * scale[r] as f64);
+        }
+    }
+}
+
+/// Whether `rotate_short` has a kernel for `isa`.
+pub(super) fn has_rotate_short(isa: Isa) -> bool {
+    isa >= Isa::Avx2
+}
+
+/// `super::rotate_short_plain` on the kernel `isa` picks, if it has one; `None` otherwise.
+pub(super) fn rotate_short(isa: Isa, codes: &[i16], scale: &[f32], a: &[f32]) -> Option<Vec<f64>> {
+    assert!(isa <= self::isa());
+    if !has_rotate_short(isa) || a.is_empty() || codes.len() % (4 * a.len()) != 0 || codes.len() / a.len() != scale.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(scale.len());
+    // SAFETY: the machine has what the kernel is compiled for (asserted; `Vnni` implies AVX-512F).
+    unsafe {
+        match isa {
+            Isa::Vnni => rotate_short_avx512(codes, scale, a, &mut out),
+            _ => rotate_short_avx2(codes, scale, a, &mut out),
+        }
+    }
+    Some(out)
+}
+
 /// `super::rotate_half_plain` on the kernel `isa` picks, if it has one; `None` otherwise.
 pub(super) fn rotate_half(isa: Isa, basis: &[u16], a: &[f32]) -> Option<Vec<f64>> {
     assert!(isa <= self::isa());

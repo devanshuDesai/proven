@@ -1831,6 +1831,7 @@ mod tests {
             sketch: seg.sketch.as_ref().map(|s| crate::Sketch { dims: s.dims, off: mv(s.off, a, b), blocks: mv(s.blocks, a, b), units: s.units }),
             empty: seg.empty.clone(),
             half: std::sync::OnceLock::new(),
+            short: std::sync::OnceLock::new(),
             lead: std::sync::OnceLock::new(),
             trusted: std::sync::atomic::AtomicU32::new(0),
             checks: seg.checks.as_ref().map(|c| Checks {

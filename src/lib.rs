@@ -158,6 +158,8 @@ pub struct Segment<'a> {
     /// held here, never stored. (Read only where a kernel reads the copy: x86.)
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) half: std::sync::OnceLock<Option<scan::HalfBasis>>,
+    /// The basis's int16 copy (`scan::ShortBasis`), made the first time a search asks for it.
+    pub(crate) short: std::sync::OnceLock<Option<scan::ShortBasis>>,
     /// The centres' leading coordinates again, made by the first `encode` that may use them
     /// (`scan::Lead`): held here, never stored. (Made only where a kernel reads them: x86.)
     pub(crate) lead: std::sync::OnceLock<Option<scan::Lead>>,
@@ -510,7 +512,7 @@ impl<'a> Segment<'a> {
         } else {
             None
         };
-        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks, trusted: std::sync::atomic::AtomicU32::new(0), swept, records })
+        Ok(Segment { n, d, cd, metric, kappa: f64::from_bits(h[16]), bmax: f64::from_bits(h[17]), levels, mean, basis, step, cent, off, ids, copies, sketch: (sk > 0).then_some(s), empty, half: std::sync::OnceLock::new(), short: std::sync::OnceLock::new(), lead: std::sync::OnceLock::new(), checks, trusted: std::sync::atomic::AtomicU32::new(0), swept, records })
     }
 
     /// Each level's codes and numbers as bytes, the first level first, in builds with the `pages`

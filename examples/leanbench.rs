@@ -75,7 +75,7 @@ fn main() {
     let mut s = Scratch::default();
     let qrows: Vec<f32> = if queries { floats(&dir.join("queries.f32"))[..nq * d].to_vec() } else { (0..nq).flat_map(|i| rows[((i * 7919 + 3) % n) * d..][..d].iter().copied()).collect() };
     let query = |i: usize| &qrows[i * d..][..d];
-    let tails = Tail { share: tail, hedge: 0.4, half_basis: true };
+    let tails = Tail { share: tail, hedge: 0.4, half_basis: true, short_basis: false };
     for &p in &probes {
         if recall {
             // (once, untimed: the rows handed back rescored, the k nearest of them against the truth)

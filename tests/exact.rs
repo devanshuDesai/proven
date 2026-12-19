@@ -801,17 +801,67 @@ fn the_half_basis_switch_changes_no_proof_and_keeps_bounds_true() {
         let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
         truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for (half_basis, found) in [(true, &mut with), (false, &mut without)] {
-            let hits = seg.search_with(q, 10, seg.lists() / 4, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4, half_basis }, &mut scratch);
+            let hits = seg.search_with(q, 10, seg.lists() / 4, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4, half_basis, short_basis: false }, &mut scratch);
             for h in &hits {
                 let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
                 assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} (half_basis {half_basis})", h.lower, h.upper);
             }
             *found += truth[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
-            let proof = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge: 0.4, half_basis }, &mut scratch);
+            let proof = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge: 0.4, half_basis, short_basis: false }, &mut scratch);
             assert_eq!(key(&proof), key(&seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch)), "a proof with half_basis {half_basis}");
         }
     }
     assert!(with.abs_diff(without) * 100 <= without.max(1), "the f16 basis moved recall from {without} to {with} neighbours");
+}
+
+#[test]
+fn the_short_basis_switch_changes_no_proof_and_keeps_bounds_true() {
+    // On a machine with an int16 kernel, a search asked to rotates with the int16 copy of the
+    // basis, proofs included: the same rows come back from a proof (its bounds a little wider),
+    // each row handed back holds its true distance, and recall moves by little.
+    for (n, d, metric) in [(6000, 96, Metric::L2), (4000, 200, Metric::Cosine), (3000, 768, Metric::Cosine)] {
+        let rows = data(n, d, 67, 1.0);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut o = BuildOptions::default();
+        o.metric = metric;
+        let words = aligned(&build(&rows, d, &ids, &o).unwrap());
+        let seg = segment(&words);
+        let mut scratch = Scratch::default();
+        let (mut with, mut without) = (0usize, 0usize);
+        let mut widths = [0f64; 2];
+        for q in rows.chunks_exact(d).step_by(n / 60) {
+            let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, metric), id)).collect();
+            truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mut proofs = Vec::new();
+            for (short_basis, found) in [(true, &mut with), (false, &mut without)] {
+                let hits = seg.search_with(q, 10, seg.lists() / 4, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4, half_basis: false, short_basis }, &mut scratch);
+                for h in &hits {
+                    let true_d = dist2(q, &rows[h.id as usize * d..][..d], metric);
+                    assert!(h.lower <= true_d && true_d <= h.upper, "bounds {}..{} miss the distance {true_d} (short_basis {short_basis}, d {d})", h.lower, h.upper);
+                }
+                *found += truth[..10].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
+                let proof = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge: 0.4, half_basis: false, short_basis }, &mut scratch);
+                for h in &proof {
+                    let true_d = dist2(q, &rows[h.id as usize * d..][..d], metric);
+                    assert!(h.lower <= true_d && true_d <= h.upper, "a proof's bounds {}..{} miss the distance {true_d} (short_basis {short_basis}, d {d})", h.lower, h.upper);
+                }
+                widths[short_basis as usize] += proof.iter().filter(|h| h.upper.is_finite()).map(|h| h.upper - h.lower).sum::<f64>();
+                let mut got: Vec<u64> = proof.iter().map(|h| h.id).collect();
+                got.sort_unstable();
+                proofs.push(got);
+            }
+            // (a proof hands back every row that may be among the 10; each holds the true 10)
+            for p in &proofs {
+                assert!(truth[..10].iter().all(|t| p.contains(&t.1)), "a proof missed a neighbour (d {d})");
+            }
+        }
+        assert!(with.abs_diff(without) * 100 <= without.max(1), "the int16 basis moved recall from {without} to {with} neighbours (d {d})");
+        // (and the copy was used where there is a kernel for it: its error widens the bounds)
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert!(widths[1] > widths[0], "the int16 basis left the bounds as they were (d {d}): {widths:?}");
+        }
+    }
 }
 
 #[test]
@@ -832,7 +882,7 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
         let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
         truth.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for (&hedge, (handed, found)) in hedges.iter().zip(&mut tally) {
-            let hits = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge, half_basis: true }, &mut scratch);
+            let hits = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge, half_basis: true, short_basis: false }, &mut scratch);
             assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower));
             for h in &hits {
                 let true_d = dist2(q, &rows[h.id as usize * d..][..d], Metric::L2);
@@ -843,14 +893,14 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
         }
         // An f64 is the default hedge; a NaN hedge is the widest; a proof does not use the hedge.
         let plain = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, 0.5, &mut scratch);
-        let default = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4, half_basis: true }, &mut scratch);
+        let default = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.4, half_basis: true, short_basis: false }, &mut scratch);
         assert_eq!(key(&plain), key(&default), "an f64 tail hedges at 0.4");
-        let nan = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: f64::NAN, half_basis: true }, &mut scratch);
-        let whole = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 1.0, half_basis: true }, &mut scratch);
+        let nan = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: f64::NAN, half_basis: true, short_basis: false }, &mut scratch);
+        let whole = seg.search_with(q, 10, seg.lists() / 3, Tolerance::default(), None, Tail { share: 0.5, hedge: 1.0, half_basis: true, short_basis: false }, &mut scratch);
         assert_eq!(key(&nan), key(&whole), "a NaN hedge is searched as 1");
         let proving = seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch);
         for hedge in [0.0, 0.6, f64::NAN] {
-            let hedged = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge, half_basis: true }, &mut scratch);
+            let hedged = seg.search_with(q, 10, 0, Tolerance::default(), None, Tail { share: 1.0, hedge, half_basis: true, short_basis: false }, &mut scratch);
             assert_eq!(key(&hedged), key(&proving), "a proof with hedge {hedge}");
         }
     }
@@ -895,7 +945,7 @@ fn approximate_recall_rises_with_the_lists_read() {
             }
             let proof = seg.search(query, 11, 0, Tolerance::default(), None, &mut scratch);
             for probes in [0, lists] {
-                let all = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.0, half_basis: true }, &mut scratch);
+                let all = seg.search_with(query, 11, probes, Tolerance::default(), None, Tail { share: 0.5, hedge: 0.0, half_basis: true, short_basis: false }, &mut scratch);
                 assert_eq!(key(&all), key(&proof), "a search of all {lists} lists at tail 0.5 is the proof ({n} rows, probes {probes})");
             }
         }
