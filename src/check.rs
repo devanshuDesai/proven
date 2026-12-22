@@ -1711,6 +1711,45 @@ mod tests {
         assert!(Segment::from_bytes(view(&old)).unwrap().trust_basis());
     }
 
+    /// Rows of any size and queries of any size f32 holds: a search that proves hands back the
+    /// nearest rows, with the int16 copy and without, and one that may guess still finds most of
+    /// them (red team round 39, B1: with the copy, a query of 1e34 against rows of 1e-6 overflowed
+    /// the rotation's f32 sums, and every row was lost, with no error; guesses lost rows at 1e38
+    /// with the f32 basis too).
+    #[test]
+    fn no_size_of_rows_or_query_loses_rows() {
+        let (n, d, k) = (1500usize, 48usize, 5usize);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let unit = data(n, d, 39);
+        let directions = data(6, d, 40);
+        for s in [1e-9f64, 1e-6, 1e-3, 1.0, 1e3] {
+            let rows: Vec<f32> = unit.iter().map(|&v| (v as f64 * s) as f32).collect();
+            let mut o = BuildOptions::default();
+            (o.lists, o.short_basis, o.sketch) = (24, true, Some(32));
+            let built = words(&build(&rows, d, &ids, &o).unwrap());
+            let seg = Segment::from_bytes(view(&built)).unwrap();
+            assert!(seg.trust_short_basis());
+            for size in [1.0f64, 1e10, 1e20, 1e25, 1e29, 1e31, 1e33, 1e34, 1e36, 1e37, 1e38, 3e38] {
+                let mut found = [0usize; 4];
+                for q in directions.chunks_exact(d) {
+                    let most = q.iter().fold(0f32, |m, &x| m.max(x.abs())) as f64;
+                    let query: Vec<f32> = q.iter().map(|&v| (v as f64 / most * size) as f32).collect();
+                    // (|q - r|^2 less |q|^2, which f64 would lose the rows under)
+                    let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(0..).map(|(r, i)| (r.iter().zip(&query).map(|(&x, &y)| x as f64 * x as f64 - 2.0 * x as f64 * y as f64).sum(), i)).collect();
+                    truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (i, (share, short_basis)) in [(1.0, false), (1.0, true), (0.35, false), (0.35, true)].into_iter().enumerate() {
+                        let tail = Tail { short_basis, half_basis: false, ..Tail::from(share) };
+                        let hits = seg.search_with(&query, k, if share < 1.0 { 12 } else { 0 }, Tolerance::default(), None, tail, &mut Scratch::default());
+                        found[i] += truth[..k].iter().filter(|t| hits.iter().any(|h| h.id == t.1)).count();
+                    }
+                }
+                let all = k * directions.len() / d;
+                assert!(found[0] == all && found[1] == all, "rows of {s:e}, queries of {size:e}: exact searches found {} and {} (int16 copy) of {all}", found[0], found[1]);
+                assert!(found[2] * 2 > all && found[3] * 2 > all, "rows of {s:e}, queries of {size:e}: guessed searches found {} and {} (int16 copy) of {all}", found[2], found[3]);
+            }
+        }
+    }
+
     /// The basis's int16 copy (`BuildOptions::short_basis`, PROVEN10): stored with its proved
     /// bound and its checksum, the very copy `ShortMade` makes of the stored basis, beside the same
     /// model and rows a build without it stores (PROVEN09, as before); read only once this process

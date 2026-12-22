@@ -90,10 +90,11 @@ pub struct Tail {
     pub half_basis: bool,
     /// Whether the query may be rotated with the basis's int16 copy (`ShortBasis`) where the
     /// machine has a kernel for it and the f16 copy is not used: half the bytes of the f32 basis,
-    /// with an error that is proved, so a search that proves may use it too. Memory each process
-    /// holds for a segment once it has searched it so (dp x d x 2 bytes), and a one-time cost to
-    /// make it (its error bound: a Gram matrix and a Cholesky factor of dp or d squared). Off by
-    /// default (`From<f64>` says no).
+    /// with an error that is proved, so a search that proves may use it too. The copy is part of the
+    /// segment (`BuildOptions::short_basis`), and a search reads it only in a process that trusts it
+    /// (`Segment::trust_short_basis`, once its host has locked `short_basis_bytes` in memory):
+    /// otherwise, and for a query 1e30 or more from the rows' mean, it uses the f32 basis, with no
+    /// other sign. Off by default (`From<f64>` says no).
     pub short_basis: bool,
 }
 
@@ -3175,6 +3176,13 @@ impl Segment<'_> {
         let a: Vec<f64> = query.iter().zip(self.mean).map(|(&x, &m)| x as f64 * scale - m as f64).collect();
         let an2: f64 = a.iter().map(|v| v * v).sum();
         let a32: Vec<f32> = a.iter().map(|&v| v as f32).collect();
+        // A query this far away (|a| of 1e30; the guard below is on |a| bmax, which rows close to
+        // their mean keep small) overflows f32 where the f32 basis's proofs do not: in the int16
+        // copy's sums, codes up to 32,767 times |a| before a row's scale (every row was lost, by
+        // proofs too: red team round 39, B1), and in the numbers a guess weighs. So it proves, and
+        // rotates with the f32 basis.
+        let far = !(an2.sqrt() < 1e30);
+        let (tail, hedge) = if far { (1.0, 1.0) } else { (tail, hedge) };
         // A search that need not prove (`tail` below 1 still, after `read`; no radius) rotates with
         // the basis's f16 copy where the machine has a kernel for it (`HalfBasis`: half the bytes),
         // with its `sigma` and `column` (both 0 for the f32 basis, which every proof uses, and
@@ -3184,7 +3192,7 @@ impl Segment<'_> {
         let approximate = half_basis && tail < 1.0 && radius.is_none();
         let (rot, sigma, column, short) = match approximate.then(|| self.half_basis()).flatten().and_then(|h| Some((h.rotate(&a32)?, h.sigma, h.column))) {
             Some((rot, sigma, column)) => (rot, sigma, column, 0.0),
-            None => match short_basis.then(|| self.short_basis()).flatten().and_then(|s| Some((s.rotate(&a32)?, s.error))) {
+            None => match (short_basis && !far).then(|| self.short_basis()).flatten().and_then(|s| Some((s.rotate(&a32)?, s.error))) {
                 Some((rot, error)) => (rot, 0.0, 0.0, error),
                 None => match checks.rotated(&a32) {
                     Some(rotated) => (rotated, 0.0, 0.0, 0.0),
