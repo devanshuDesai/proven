@@ -554,6 +554,30 @@ fn a_fold_written_with_a_callback_is_the_same() {
     assert!(plain == with, "the same bytes");
     // 17 for the rows; for the sketches, one per 8,192 lanes (each list's rows, padded to 16)
     assert!((33..=36).contains(&calls), "{calls} calls for {n} rows");
+
+    // `write_on` gives its last step to the host's own pool: the step runs once, on that pool's
+    // threads and no others, and the bytes are the same.
+    let named = |b: rayon::ThreadPoolBuilder| b.num_threads(3).thread_name(|i| format!("host {i}")).build().unwrap();
+    let pool = named(rayon::ThreadPoolBuilder::new());
+    let (mut on, mut runs) = (vec![0u8; fold.len()], 0);
+    fold.write_on(&mut on, || {}, |last| {
+        runs += 1;
+        pool.install(|| {
+            assert!(std::thread::current().name().unwrap().starts_with("host "));
+            last()
+        })
+    })
+    .unwrap();
+    assert!(plain == on && runs == 1, "the same bytes, in one step ({runs})");
+    let e = fold.write_on(&mut on, || {}, |_| Err(std::io::Error::other("no pool"))).unwrap_err();
+    assert_eq!(e.to_string(), "no pool", "the host's error is the fold's");
+    // (a segment that keeps no read checks has no such step)
+    let mut o = BuildOptions::default();
+    o.checks = false;
+    let words = aligned(&build(&rows[..5000 * d], d, &ids[..5000], &o).unwrap());
+    let seg = segment(&words);
+    let fold = seg.fold(None, &[]);
+    fold.write_on(&mut vec![0u8; fold.len()], || {}, |_| panic!("a step for read checks it does not keep")).unwrap();
 }
 
 /// Rows added after the build, folded into a segment of their own with some old and some added

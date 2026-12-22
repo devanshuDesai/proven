@@ -112,7 +112,23 @@ impl Fold<'_> {
     /// `write`, calling `every` after each 8,192 rows written (and each 8,192 sketch lanes): a
     /// host that must answer a cancel or a termination in time checks for it there. If `every`
     /// does not return (it unwinds), `out` holds part of a segment, to be thrown away.
-    pub fn write_with(&self, out: &mut [u8], mut every: impl FnMut()) -> std::io::Result<()> {
+    pub fn write_with(&self, out: &mut [u8], every: impl FnMut()) -> std::io::Result<()> {
+        self.write_on(out, every, |last| last())
+    }
+
+    /// `write_with`, with its last step given to `run`. That step makes the new segment's read
+    /// checks, and shares the work between the threads of the rayon pool it runs in: called
+    /// outside a pool, rayon's global one, which this process then keeps. A host that must choose
+    /// its threads (how many, or with the signals its own thread handles blocked in them) runs the
+    /// step in a pool of its own: `|last| pool.install(last)`. `run` is not called for a segment
+    /// that keeps no read checks. It must call the step and return what the step returns: without
+    /// it, `out` holds no segment a search can read.
+    pub fn write_on(
+        &self,
+        out: &mut [u8],
+        mut every: impl FnMut(),
+        run: impl FnOnce(Box<dyn FnOnce() -> std::io::Result<()> + Send + '_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         const EVERY: usize = 1 << 13;
         assert_eq!(out.len(), self.len, "the planned length");
         if crate::checked_magic(self.words[0]) && out.as_ptr() as usize % 8 != 0 {
@@ -217,7 +233,8 @@ impl Fold<'_> {
         if crate::checks_at(out) {
             // ponytail: the rows copied from the old segment are not checked as they are read here,
             // so bytes damaged there would be sealed with fresh checksums; check them first.
-            crate::check::seal(out, seg.check_kind())?;
+            let kind = seg.check_kind();
+            run(Box::new(move || crate::check::seal(out, kind)))?;
         }
         Ok(())
     }
