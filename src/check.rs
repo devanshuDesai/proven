@@ -1764,10 +1764,7 @@ mod tests {
         };
         let before: Vec<(Vec<u64>, u64)> = [(1.0, None), (1.0, Some(&keep[..])), (0.5, None)].iter().map(|&(t, f)| run(&seg, t, f)).collect();
         assert!(seg.trust_short_basis() && seg.short_trusted() && !seg.basis_trusted());
-        #[cfg(target_arch = "x86_64")]
-        let rotates_short = crate::scan::x86_has_rotate_short();
-        #[cfg(not(target_arch = "x86_64"))]
-        let rotates_short = false;
+        let rotates_short = crate::rotates_short();
         for (i, &(t, f)) in [(1.0, None), (1.0, Some(&keep[..])), (0.5, None)].iter().enumerate() {
             let (hits, checked) = run(&seg, t, f);
             // (a search hands back every row that may be among the 5, so the wider bounds may hand

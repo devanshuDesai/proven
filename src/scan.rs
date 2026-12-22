@@ -1825,10 +1825,14 @@ impl<'a> ShortBasis<'a> {
     }
 }
 
-/// Whether this machine has a kernel that rotates with the int16 copy (for tests).
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) fn x86_has_rotate_short() -> bool {
-    x86::has_rotate_short(x86::isa())
+/// Whether searches on this machine can rotate the query with a basis's int16 copy (x86 with AVX2:
+/// the only kernels there are). Elsewhere a stored copy is never read, so a host need not have a
+/// build store one (`BuildOptions::short_basis`) nor lock one in memory (`Segment::short_basis_bytes`).
+pub fn rotates_short() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return x86::has_rotate_short(x86::isa());
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// The int16 copy of a basis as a build makes it, before it is stored (`section`).
@@ -3054,8 +3058,7 @@ impl Segment<'_> {
     /// reads it, and this process checked it once where its pages cannot change
     /// (`trust_short_basis`); `None` otherwise (there the f32 basis is used, and checked as before).
     fn short_basis(&self) -> Option<&ShortBasis<'_>> {
-        #[cfg(target_arch = "x86_64")]
-        if x86::has_rotate_short(x86::isa()) && self.short_trusted() {
+        if rotates_short() && self.short_trusted() {
             return self.short.as_ref();
         }
         None
