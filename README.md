@@ -5,7 +5,7 @@ lower and an upper bound on its true distance, and a search of every list return
 provably holds the true top k. It is built to be hosted: it holds no files, locks or vectors, and
 reads a segment from bytes the host owns. [`pg_proven`](https://github.com/devanshuDesai/pg_proven)
 hosts it as a Postgres index access method for pgvector columns. Measurements against pgvector
-HNSW, VectorChord, PRISM and pgvectorscale, and what it does worse, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md) (private for now).
+HNSW, VectorChord, PRISM and pgvectorscale, and what it does worse, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md).
 
 ## How it works
 
