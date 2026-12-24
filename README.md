@@ -146,6 +146,32 @@ cd lab && cargo build --release
 target/release/provenlab <dataset dir> --cosine --probes 0,64,256 --tail 0.5 --nq 500 --passes 3
 ```
 
+## Checking the unsafe code
+
+The kernels are `unsafe` code: SIMD loads through pointers, over bytes a host hands in. `./miri.sh`
+runs small tests of it (`tests/miri.rs`, and the kernels' unit tests at small sizes) under
+[Miri](https://github.com/rust-lang/miri), for each set of CPU features there are kernels for: `base`
+(plain x86-64), `avx2`, `avx512`, `neon` and `dot` (aarch64 without and with `dotprod`). It needs a
+nightly toolchain with Miri, no ARM or AVX-512 machine, and one to three hours a configuration.
+
+```bash
+rustup toolchain install nightly --component miri,rust-src
+./miri.sh base neon                 # or none: all five
+STACKED=1 ./miri.sh avx2            # Stacked Borrows instead of Tree Borrows
+```
+
+What it does not see: rayon and faer, which `src/miri.rs` stands in for under Miri (on one thread, so
+no data race is looked for); the instructions Miri does not know, given by that file on registers
+alone (four of AVX-512, and `sdot`; the ARM prefetches are left out); and the tests that build
+thousands of rows, which are marked as ignored under Miri and run in `cargo test`. AddressSanitizer
+covers those, on the kernels of the machine it runs on:
+
+```bash
+RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" CARGO_PROFILE_RELEASE_LTO=false \
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true ASAN_OPTIONS=detect_leaks=0 \
+cargo +nightly test --release --target x86_64-unknown-linux-gnu --tests
+```
+
 ## Not yet
 
 - Checksums on the segment.

@@ -9,6 +9,8 @@
 
 use super::{grow, Level, QLevel, QSketch};
 use crate::check::{self, Sums};
+#[cfg(miri)]
+use crate::miri::avx512::{_mm512_cmp_ps_mask, _mm512_cvtph_ps, _mm512_permutex2var_ps};
 use crate::{Sketch, NIBBLE};
 use std::arch::x86_64::*;
 use std::ops::Range;

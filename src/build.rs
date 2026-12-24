@@ -5,8 +5,14 @@
 //! far the stored basis is from orthonormal.
 
 use crate::{pack4, CheckKind, Metric, FIXED, MAGIC, MAGIC_04, MAGIC_06, MAGIC_07, MAGIC_08, MAGIC_09, MAGIC_10, MAX_LEVELS};
+#[cfg(miri)]
+use crate::miri::{matmul, prelude::*};
+#[cfg(not(miri))]
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
+#[cfg(not(miri))]
+use faer::Side;
+use faer::{Accum, Mat, MatMut, MatRef, Par};
+#[cfg(not(miri))]
 use rayon::prelude::*;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,6 +148,12 @@ impl Default for BuildOptions {
     fn default() -> Self {
         BuildOptions { metric: Metric::L2, lists: 0, levels: Vec::new(), clip: 4.0, bits: Vec::new(), four_bit_tail: false, copies: 0.0, sketch: None, rest: 0.006, order: true, cancel: None, records: true, window: 0, checks: true, check_sums: true, short_basis: false }
     }
+}
+
+/// faer on every thread of the rayon pool it runs in (under Miri, no pool is started).
+#[inline(always)]
+fn threads() -> Par {
+    if cfg!(miri) { Par::Seq } else { Par::rayon(0) }
 }
 
 /// Has the host asked the build to stop?
@@ -301,7 +313,7 @@ macro_rules! times_transposed {
                 out[..k].copy_from_slice(&both[..k]);
                 return;
             }
-            matmul(MatMut::from_row_major_slice_mut(out, rows, k), Accum::Replace, MatRef::from_row_major_slice(x, rows, d), MatRef::from_row_major_slice(b, k, d).transpose(), 1.0, Par::rayon(0));
+            matmul(MatMut::from_row_major_slice_mut(out, rows, k), Accum::Replace, MatRef::from_row_major_slice(x, rows, d), MatRef::from_row_major_slice(b, k, d).transpose(), 1.0, threads());
         }
     };
 }
@@ -916,12 +928,16 @@ pub(crate) fn build_laid<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64
         check(cancel)?;
         block(input, chunk.iter().copied(), o.metric, Some(&mean), &mut v, &mut buf)?;
         let a = MatRef::from_row_major_slice(&buf, chunk.len(), d);
-        matmul(cov.as_mut(), Accum::Add, a.transpose(), a, 1.0 / sampled.len() as f64, Par::rayon(0));
+        matmul(cov.as_mut(), Accum::Add, a.transpose(), a, 1.0 / sampled.len() as f64, threads());
     }
     check(cancel)?;
+    #[cfg(not(miri))]
     let evd = cov.as_ref().self_adjoint_eigen(Side::Lower).map_err(|e| io::Error::other(format!("eigendecomposition failed: {e:?}")))?;
     check(cancel)?;
+    #[cfg(not(miri))]
     let (u, s) = (evd.U(), evd.S().column_vector());
+    #[cfg(miri)]
+    let (u, s) = crate::miri::eigen(&cov);
     let mut order: Vec<usize> = (0..d).collect();
     order.sort_by(|&a, &b| s[b].partial_cmp(&s[a]).unwrap());
     if o.levels.is_empty() && o.rest > 0.0 {
@@ -976,7 +992,7 @@ pub(crate) fn build_laid<R: Rows + ?Sized, B: AsMut<[u8]>>(input: &R, ids: &[u64
     let real = dp.min(d);
     let mut gram = Mat::<f64>::zeros(real, real);
     let b = MatRef::from_row_major_slice(&basis64[..real * d], real, d);
-    matmul(gram.as_mut(), Accum::Replace, b, b.transpose(), 1.0, Par::rayon(0));
+    matmul(gram.as_mut(), Accum::Replace, b, b.transpose(), 1.0, threads());
     let kappa = (0..real).flat_map(|i| (0..real).map(move |j| (i, j))).map(|(i, j)| (gram[(i, j)] - (i == j) as u8 as f64).powi(2)).sum::<f64>().sqrt();
 
     // Pass 1: rotate every row onto the leading coordinates (the basis's first cd rows), partition on them.
@@ -1463,8 +1479,8 @@ mod nearest_tests {
             state ^= state << 17;
             state
         };
-        for len in [0usize, 1, 5, 15, 16, 17, 31, 32, 33, 100, 1000, 3001] {
-            for case in 0..40 {
+        for &len in if cfg!(miri) { &[0usize, 1, 16, 17, 33][..] } else { &[0, 1, 5, 15, 16, 17, 31, 32, 33, 100, 1000, 3001] } {
+            for case in 0..if cfg!(miri) { 3 } else { 40 } {
                 // few distinct values, so that ties are common; some infinities, NaNs and signed zeros
                 let pick = |r: u64| match r % 23 {
                     0 => f32::NAN,
@@ -1487,7 +1503,7 @@ mod nearest_rows_tests {
 
     #[test]
     fn the_pass_finds_what_a_scan_of_each_query_finds() {
-        let (n, d) = (3000, 40);
+        let (n, d) = if cfg!(miri) { (70, 9) } else { (3000, 40) };
         let mut s = 7u64;
         let mut next = || {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1496,7 +1512,7 @@ mod nearest_rows_tests {
         // clusters, and a few rows twice, so that there are near ties and exact ones
         let centres: Vec<f32> = (0..8 * d).map(|_| 4.0 * next()).collect();
         let mut x: Vec<f32> = (0..n * d).map(|i| centres[(i / d) % 8 * d + i % d] + next()).collect();
-        for r in 0..20 {
+        for r in 0..if cfg!(miri) { 2 } else { 20 } {
             let (a, b) = (r * 37, r * 37 + 1);
             let row = x[a * d..][..d].to_vec();
             x[b * d..][..d].copy_from_slice(&row);
@@ -1510,7 +1526,11 @@ mod nearest_rows_tests {
                 Metric::L2 => 1.0,
                 Metric::Cosine => 1.0 / x[r * d..][..d].iter().map(|&v| v as f64 * v as f64).sum::<f64>().sqrt(),
             };
-            let dist = |a: usize, b: usize| -> f64 { (0..d).map(|i| (x[a * d + i] as f64 * unit(a) - x[b * d + i] as f64 * unit(b)).powi(2)).sum() };
+            // (multiplied, not `powi`, whose last bit Rust leaves open and Miri draws at random: rows
+            // given twice must tie)
+            let dist = |a: usize, b: usize| -> f64 {
+                (0..d).map(|i| x[a * d + i] as f64 * unit(a) - x[b * d + i] as f64 * unit(b)).map(|v| v * v).sum()
+            };
             for (i, &q) in queries.iter().enumerate() {
                 for (which, got) in [(0, &all[i]), (1, &kept[i])] {
                     let mut want: Vec<(f64, usize)> = (0..n).filter(|&r| r != q && (which == 0 || keep[r / 64] >> (r % 64) & 1 == 1)).map(|r| (dist(q, r), r)).collect();
@@ -1531,6 +1551,7 @@ mod window_tests {
     use crate::{build, BuildOptions, Metric};
 
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_window_builds_the_same_bytes() {
         let (n, d) = (6000, 48);
         let mut state = 0x2545_f491_4f6c_dd1du64;
