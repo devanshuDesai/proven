@@ -947,9 +947,10 @@ unsafe fn sketch_sweep_avx512(s: &Sketch, list: usize, rows: Range<usize>, q: &Q
     // Quad j's tables, vec 4 j + l's in lane l (zeros past the last vec), low nibbles' and high's.
     let (mut lows, mut highs) = ([zero; QUADS], [zero; QUADS]);
     for j in 0..quads {
-        // SAFETY: the masks keep the loads inside the 2 vecs tables (asserted).
+        // SAFETY: the masks keep the loads inside the 2 vecs tables (asserted). (The last quad's
+        // second half may start past them, where it loads nothing: hence `wrapping_add`.)
         let a = _mm512_maskz_loadu_epi64(first(2 * vecs - 8 * j), tables.add(128 * j).cast());
-        let b = _mm512_maskz_loadu_epi64(first((2 * vecs).saturating_sub(8 * j + 4)), tables.add(128 * j + 64).cast());
+        let b = _mm512_maskz_loadu_epi64(first((2 * vecs).saturating_sub(8 * j + 4)), tables.wrapping_add(128 * j + 64).cast());
         (lows[j], highs[j]) = (_mm512_shuffle_i64x2::<0b10_00_10_00>(a, b), _mm512_shuffle_i64x2::<0b11_01_11_01>(a, b));
     }
     // SAFETY: every block read is inside `s.blocks` (asserted), 16 vecs bytes of bits (the masks
