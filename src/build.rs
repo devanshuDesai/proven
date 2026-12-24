@@ -829,7 +829,27 @@ pub(crate) fn first_at(words: &[u64], li: usize, p: usize) -> Option<(usize, usi
 
 /// Builds a segment over `vectors` (`ids.len()` rows of `d` floats, row-major); row i is named `ids[i]`.
 pub fn build(vectors: &[f32], d: usize, ids: &[u64], o: &BuildOptions) -> io::Result<Vec<u8>> {
-    build_to(vectors, d, ids, o, |len| Ok(vec![0u8; len]))
+    // A vector of bytes may start at any address (glibc's malloc aligns it to 16; an allocator need
+    // not), and read checks are made from a view of the segment, aligned to 8: it is built from
+    // the first address that is, and moved to the front.
+    struct FromAligned(Vec<u8>, usize);
+    impl AsMut<[u8]> for FromAligned {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0[self.1..]
+        }
+    }
+    let mut len = 0;
+    let FromAligned(mut bytes, at) = build_to(vectors, d, ids, o, |n| {
+        len = n;
+        let bytes = vec![0u8; n + 7];
+        let at = (bytes.as_ptr() as usize).wrapping_neg() % 8;
+        Ok(FromAligned(bytes, at))
+    })?;
+    if at > 0 {
+        bytes.copy_within(at..at + len, 0);
+    }
+    bytes.truncate(len);
+    Ok(bytes)
 }
 
 /// `build`, into a buffer the host makes: `make(len)` returns zeroed bytes, at least `len` of them
