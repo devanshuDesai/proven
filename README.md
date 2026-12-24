@@ -172,6 +172,8 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true ASAN_OPTIONS=detect_leaks=0 \
 cargo +nightly test --release --target x86_64-unknown-linux-gnu --tests
 ```
 
+`.github/workflows/checks.yml` runs both on each pull request that changes the code, and the tests on x86-64 and ARM.
+
 ## Not yet
 
 - Checksums on the segment.
