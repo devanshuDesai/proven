@@ -1557,6 +1557,8 @@ fn dot(a: &[i8], b: &[i8]) -> i32 {
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
     // SAFETY: both runs hold a.len() bytes, a multiple of 16 (asserted), read 16 at a time.
     unsafe {
+        #[cfg(miri)]
+        use crate::miri::vdotq_s32;
         use std::arch::aarch64::*;
         assert!(a.len() == b.len() && a.len() % 16 == 0, "int8 runs of the same length, a multiple of 16");
         let (mut s0, mut s1, mut i) = (vdupq_n_s32(0), vdupq_n_s32(0), 0);
@@ -1969,6 +1971,9 @@ fn cholesky(m: &mut [f64], n: usize) -> bool {
 /// dimension), the factor by gamma_(n+1) |R|_F^2, the diagonal t - G_ii by its own rounding, and
 /// the entries of `e` by their one rounding each. `None` if no factor is found in 40 tries.
 fn spectral_bound(e: &[f64], rows: usize, d: usize) -> Option<f64> {
+    #[cfg(miri)]
+    use crate::miri::matmul;
+    #[cfg(not(miri))]
     use faer::linalg::matmul::matmul;
     use faer::{Accum, Mat, MatRef, Par};
     let (n, k) = (rows.min(d), rows.max(d));
@@ -2051,8 +2056,9 @@ fn rotate_short_plain(codes: &[i16], scale: &[f32], a: &[f32]) -> Vec<f64> {
 
 /// Leading coordinates of the centres that `Lead` keeps.
 const LEAD: usize = 64;
-/// Fewer lists than this are ranked whole to file a new row: that costs little.
-const LEAD_LISTS: usize = 1024;
+/// Fewer lists than this are ranked whole to file a new row: that costs little. (Under Miri, which
+/// has no time for a segment of a thousand lists, few enough for a small one to come here.)
+const LEAD_LISTS: usize = if cfg!(miri) { 32 } else { 1024 };
 
 /// The centres' first `LEAD` coordinates again, so that filing a new row (`Segment::encode`) need
 /// not rank every centre whole, yet files it under the same list as if it had.
@@ -2184,7 +2190,7 @@ fn half_of(x: f32) -> u16 {
 
 /// The f32 an f16's bits stand for (exact: every f16 is an f32).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn from_half(h: u16) -> f32 {
+pub(crate) fn from_half(h: u16) -> f32 {
     let (sign, e, m) = (((h & 0x8000) as u32) << 16, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
     match e {
         0 => f32::from_bits(sign | (m as f32 / 16_777_216.0).to_bits()),
@@ -2295,6 +2301,8 @@ fn dot_codes(codes: &[i8], w: &[f32]) -> f32 {
 unsafe fn dots4<const P: usize>(rows: *const i8, w: &[std::arch::aarch64::int8x16_t; P]) -> std::arch::aarch64::int32x4_t {
     // SAFETY: the caller's.
     unsafe {
+        #[cfg(miri)]
+        use crate::miri::vdotq_s32;
         use std::arch::aarch64::*;
         let mut d = [vdupq_n_s32(0); 4];
         for (i, d) in d.iter_mut().enumerate() {
@@ -2559,6 +2567,8 @@ fn grow(l: &Level, q: &QLevel, r: usize, known: f32, dot: i32, fine: i32) -> (f3
 /// `next_level_with` for a width (16 P) known at compile time, the query's weights in registers.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 fn next_level_c<const P: usize>(l: &Level, q: &QLevel, cut: f32, alive: &mut Vec<(f32, usize, f32)>) {
+    #[cfg(miri)]
+    use crate::miri::vdotq_s32;
     use std::arch::aarch64::*;
     assert!(q.w.len() == 16 * P && l.bytes() == 16 * P);
     // SAFETY: the weights hold 16 P bytes.
@@ -2688,20 +2698,38 @@ fn advise_row(l: &Level, r: usize, advise: fn(&[u8])) {
     advise(crate::build::bytes_of(std::slice::from_ref(l.num(r))));
 }
 
+/// Asks for the cache line at `at` into the first-level cache, or the second (`FAR`). (Miri runs
+/// no assembly: under it, nothing is asked.)
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn prfm<const FAR: bool>(at: *const u8) {
+    #[cfg(not(miri))]
+    // SAFETY: prfm only hints; it reads nothing and cannot fault.
+    unsafe {
+        if FAR {
+            std::arch::asm!("prfm pldl2keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
+        } else {
+            std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
+        }
+    }
+    #[cfg(miri)]
+    let _ = at;
+}
+
 /// Asks for the cache lines of a level's row before they are needed.
 #[inline(always)]
 fn prefetch(l: &Level, r: usize) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: prfm only hints; the addresses are inside the level's arrays.
-    unsafe {
+    {
         let w = l.bytes();
         let (c, m) = (l.row(r).as_ptr(), l.num(r) as *const [f32; 4]);
         let mut o = 0;
         while o < w {
-            std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) c.add(o), options(nostack, preserves_flags, readonly));
+            // SAFETY: o is below the row's bytes.
+            prfm::<false>(unsafe { c.add(o) }.cast());
             o += 64;
         }
-        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) m, options(nostack, preserves_flags, readonly));
+        prfm::<false>(m.cast());
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -2718,10 +2746,7 @@ fn prefetch(l: &Level, r: usize) {
 #[inline(always)]
 fn prefetch_bytes(at: *const u8) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: prfm only hints.
-    unsafe {
-        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
-    }
+    prfm::<false>(at);
     #[cfg(target_arch = "x86_64")]
     x86::prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at);
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -2859,12 +2884,12 @@ fn list_of(off: &[u64], from: usize, r: usize) -> usize {
 #[inline(always)]
 fn prefetch_span<T>(span: &[T]) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: prfm only hints; the addresses are inside the slice. (The step past the last one
-    // wraps rather than `add`s: it can land beyond the end of the allocation.)
-    unsafe {
-        let (mut at, end) = (span.as_ptr().cast::<u8>(), span.as_ptr().add(span.len()).cast::<u8>());
+    {
+        // (The step past the last one wraps rather than `add`s: it can land beyond the end of the
+        // allocation.)
+        let (mut at, end) = (span.as_ptr().cast::<u8>(), span.as_ptr_range().end.cast::<u8>());
         while at < end {
-            std::arch::asm!("prfm pldl2keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
+            prfm::<true>(at);
             at = at.wrapping_add(64);
         }
     }
@@ -5030,7 +5055,7 @@ mod tests {
     #[test]
     fn push_set_finds_every_set_row_in_range() {
         let mut next = rng(0x2545_f491_4f6c_dd1d);
-        for density in [0u64, 1, 3, 64, 1000, 1 << 20, u64::MAX] {
+        for &density in if cfg!(miri) { &[0u64, 20_000, u64::MAX][..] } else { &[0, 1, 3, 64, 1000, 1 << 20, u64::MAX] } {
             let words = 64;
             let bits: Vec<u64> = (0..words).map(|_| (0..64).fold(0u64, |w, i| w | ((next() % 1_000_000 < density.min(1_000_000)) as u64) << i)).collect();
             let mut bits = bits;
@@ -5042,7 +5067,10 @@ mod tests {
             bits[51] = 1 << 17;
             let n = words * 64;
             let mut ranges = vec![(0, n), (0, 0), (5, 5), (3, 60), (60, 70), (64, 128), (63, 129), (100, 3000), (1, n - 1)];
-            ranges.extend((0..200).map(|_| {
+            if cfg!(miri) {
+                ranges = vec![(0, 0), (3, 60), (60, 70), (64, 128), (100, 800)];
+            }
+            ranges.extend((0..if cfg!(miri) { 0 } else { 200 }).map(|_| {
                 let (a, b) = ((next() % (n as u64 + 1)) as usize, (next() % (n as u64 + 1)) as usize);
                 (a.min(b), a.max(b))
             }));
@@ -5063,12 +5091,15 @@ mod tests {
     #[test]
     fn the_sketch_kernel_matches_the_plain_one() {
         let mut next = rng(0x9e37_79b9_7f4a_7c15);
-        let lens: Vec<usize> = (0..=64).chain([100]).collect();
+        // (under Miri, which runs this some 10,000 times slower, the lengths and widths at each
+        // edge of the loops only: the whole set took more than 30 minutes)
+        let lens: Vec<usize> = if cfg!(miri) { vec![0, 1, 16, 17, 31] } else { (0..=64).chain([100]).collect() };
         const WIDEST: usize = 258 * 8; // 258 pieces of at most 254: 65,532
         assert!(!sketch_kernel(WIDEST + 8), "sums past 16 bits");
         #[cfg(target_arch = "aarch64")]
         assert!(sketch_kernel(WIDEST));
-        for dims in [8, 16, 24, 32, 40, 48, 56, 64, 72, 128, 192, 248, 256, 264, 384, WIDEST] {
+        let widths: &[usize] = if cfg!(miri) { &[8, 40, 248, 264] } else { &[8, 16, 24, 32, 40, 48, 56, 64, 72, 128, 192, 248, 256, 264, 384, WIDEST] };
+        for &dims in widths {
             let mut off = vec![0u64];
             lens.iter().for_each(|&l| off.push(off[off.len() - 1] + l.div_ceil(16) as u64));
             let blocks: Vec<u8> = (0..off[lens.len()] as usize * (2 * dims + 128)).map(|_| next() as u8).collect();
@@ -5122,6 +5153,7 @@ mod tests {
     /// to come. Checked against keeping everything, with many ties and with none, and a bar that
     /// rises and falls.
     #[test]
+    #[cfg_attr(miri, ignore = "safe code, and long: nothing for Miri to check")]
     fn the_bars_past_the_nearest_lists_are_those_of_every_row_seen() {
         let mut next = rng(0x2545_f491_4f6c_dd1d);
         for (spread, rank) in [(1 << 30, 1), (1 << 30, 7), (16, 3), (4, 5), (1 << 20, 40)] {
@@ -5154,6 +5186,7 @@ mod tests {
     /// clusters, routes at random (far from any centre), and each centre's own codes (whose ranks
     /// can tie), in a segment of 1,100 lists of 128 centre coordinates.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_new_row_goes_to_the_list_the_whole_ranking_puts_first() {
         let (n, d, clusters) = (24_000, 160, 300);
         let mut next = rng(0x2545_f491_4f6c_dd1d);
@@ -5216,6 +5249,7 @@ mod tests {
     /// a multiple of 16 and one that is not (160 and 100), under L2 and cosine, rows that
     /// cannot be encoded among them, in batches of 1 to 40.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn encoding_rows_many_at_a_time_is_encoding_each_alone() {
         for (d, lists, metric) in [(160, 1100, Metric::L2), (160, 1100, Metric::Cosine), (160, 300, Metric::L2), (100, 1100, Metric::L2)] {
             let (words, rows) = clustered(24_000, d, lists, metric, 0x5851_f42d_4c95_7f2d);
@@ -5353,6 +5387,9 @@ mod tests {
 
     /// Runs of every length to 64: the kernels take four rows at a time, the last four of a run
     /// overlapping the ones before.
+    #[cfg(miri)]
+    const LENGTHS: [usize; 6] = [0, 1, 3, 4, 6, 9]; // (none, a run too short for a kernel, one whole four, and fours overlapping)
+    #[cfg(not(miri))]
     const LENGTHS: [usize; 65] = {
         let mut l = [0; 65];
         let mut i = 0;
@@ -5362,6 +5399,9 @@ mod tests {
         }
         l
     };
+
+    /// Rows a level has where kernels read some of them.
+    const ROWS: usize = if cfg!(miri) { 9 } else { 100 };
 
     /// Each kernel for the first level keeps exactly the rows `first_of` keeps, with the same bits.
     fn first_level_matches<const P: usize>(seed: u64, two: bool) {
@@ -5421,7 +5461,7 @@ mod tests {
     /// Each kernel for rows taken here and there gives exactly what `first_of` gives, row by row.
     fn first_rows_match<const P: usize>(seed: u64, two: bool) {
         let mut next = rng(seed);
-        let n = 100;
+        let n = ROWS;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
         let l = Level::dense(0, 16 * P, 8, &codes, &meta);
         let q = query_level(&mut next, 16 * P, two);
@@ -5456,7 +5496,7 @@ mod tests {
     /// Each kernel for the next level leaves exactly what the plain loop leaves, with the same bits.
     fn next_level_matches<const P: usize>(seed: u64, two: bool) {
         let mut next = rng(seed);
-        let n = 100;
+        let n = ROWS;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
         let l = Level::dense(0, 16 * P, 8, &codes, &meta);
         let q = query_level(&mut next, 16 * P, two);
@@ -5498,7 +5538,7 @@ mod tests {
     /// the bits, that reading each row with its own set of the query's levels does.
     fn next_level_leaning_matches<const P: usize>(seed: u64, two: bool) {
         let mut next = rng(seed);
-        let n = 100;
+        let n = ROWS;
         let (codes, meta) = rows_of(&mut next, n, 16 * P);
         let l = Level::dense(0, 16 * P, 8, &codes, &meta);
         let q = query_level(&mut next, 16 * P, two);
@@ -5568,7 +5608,7 @@ mod tests {
     #[test]
     fn a_rows_list_is_found_from_any_list_before_it() {
         let mut next = rng(0x5851_f42d_4c95_7f2d);
-        for lists in [1usize, 2, 3, 7, 64, 300] {
+        for &lists in if cfg!(miri) { &[1usize, 2, 7][..] } else { &[1, 2, 3, 7, 64, 300] } {
             for empty_one_in in [1000u64, 3, 2] {
                 // (a list is empty one time in `empty_one_in`, and holds up to 5 rows otherwise)
                 let mut off = vec![0u64];
@@ -5592,7 +5632,7 @@ mod tests {
     fn the_next_set_bit_is_found_across_words() {
         let mut next = rng(0x1405_7b7e_f767_814f);
         for one_in in [1u64, 3, 50, 1000] {
-            let n = 700usize;
+            let n = if cfg!(miri) { 70usize } else { 700 };
             let bits: Vec<u64> = (0..n.div_ceil(64)).map(|_| (0..64).fold(0u64, |w, b| w | ((next() % one_in == 0) as u64) << b)).collect();
             let set = |r: usize| bits[r / 64] >> (r % 64) & 1 == 1;
             for from in (0..n).step_by(7) {
@@ -5603,18 +5643,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_level_kernels_match_the_plain_loops() {
-        macro_rules! each {
-            ($f:ident: $($p:literal)*) => { $($f::<$p>(0x2545_f491_4f6c_dd1d ^ $p, false); $f::<$p>(0x2545_f491_4f6c_dd1d ^ $p ^ 0x100, true);)* };
-        }
-        const _: () = assert!(FIRST_PIECES.len() == 12 && FIRST_PIECES[11] == 24);
-        each!(first_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24);
-        each!(first_rows_match: 1 2 3 4 5 6 7 8 10 12 16 24);
-        each!(next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32);
-        each!(next_level_leaning_matches: 1 2 4 8 24);
-        each!(rank_matches: 1 2 3 4 5 6 7 8);
-        each!(next_level4_matches: 2 4 6 8 10 12 16 24 32);
+    /// A test for each kind of level kernel, over the piece counts P it is compiled for (under Miri
+    /// three: one piece, pieces past a whole register, and whole registers).
+    macro_rules! level_kernels {
+        ($($name:ident, $f:ident: $($p:literal)*, under Miri $($q:literal)*;)*) => { $(
+            #[test]
+            fn $name() {
+                #[cfg(not(miri))]
+                { $($f::<$p>(0x2545_f491_4f6c_dd1d ^ $p, false); $f::<$p>(0x2545_f491_4f6c_dd1d ^ $p ^ 0x100, true);)* }
+                #[cfg(miri)]
+                { $($f::<$q>(0x2545_f491_4f6c_dd1d ^ $q, false); $f::<$q>(0x2545_f491_4f6c_dd1d ^ $q ^ 0x100, true);)* }
+            }
+        )* };
+    }
+    const _: () = assert!(FIRST_PIECES.len() == 12 && FIRST_PIECES[11] == 24);
+    level_kernels! {
+        the_first_level_kernels_match_the_plain_loop, first_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24, under Miri 1 3 8;
+        the_first_level_kernels_match_the_plain_loop_on_picked_rows, first_rows_match: 1 2 3 4 5 6 7 8 10 12 16 24, under Miri 1 3 8;
+        the_next_level_kernels_match_the_plain_loop, next_level_matches: 1 2 3 4 5 6 7 8 10 12 16 24 32, under Miri 1 3 8;
+        the_next_level_leaning_matches_each_rows_own, next_level_leaning_matches: 1 2 4 8 24, under Miri 1;
+        the_ranking_kernels_match_the_plain_loop, rank_matches: 1 2 3 4 5 6 7 8, under Miri 1 3 8;
+        the_next_level_kernels_of_four_bits_match_the_plain_loop, next_level4_matches: 2 4 6 8 10 12 16 24 32, under Miri 2 6;
     }
 
     /// Rows of a level of 4 bits, 16 P coordinates (8 P bytes) a row: every nibble from 0 (-8, which
@@ -5644,7 +5693,7 @@ mod tests {
     /// unpacked, with the same bits.
     fn next_level4_matches<const P: usize>(seed: u64, two: bool) {
         let mut next = rng(seed);
-        let n = 100;
+        let n = ROWS;
         let (codes, meta) = rows4_of(&mut next, n, P);
         let l = Level::dense(0, 16 * P, 4, &codes, &meta);
         let q = QLevel { bias: 0, fine_bias: 0, ..query_level(&mut next, 16 * P, two) };
@@ -5693,7 +5742,7 @@ mod tests {
     /// Packing and unpacking a level's codes of 4 bits gives them back, every value in every place.
     #[test]
     fn codes_of_four_bits_pack_and_unpack() {
-        for w in [32, 64, 96, 128, 256, 384] {
+        for &w in if cfg!(miri) { &[32, 96][..] } else { &[32, 64, 96, 128, 256, 384] } {
             let codes: Vec<i8> = (0..w).map(|i| ((i * 7 + i / 16) % 16) as i8 - 8).collect();
             let mut packed = vec![0u8; w / 2];
             pack4(&codes, &mut packed);
@@ -5710,8 +5759,10 @@ mod tests {
     #[test]
     fn the_row_kernels_match_the_plain_ones() {
         let mut next = rng(0x6a09_e667_f3bc_c908);
-        for w in [16, 32, 48, 128, 144, 256, 400, 640, 656, 768] {
-            for _ in 0..50 {
+        // (under Miri: a width of each remainder the kernels take apart, and few cases of each)
+        let few = |n: usize, under_miri: usize| if cfg!(miri) { under_miri } else { n };
+        for &w in if cfg!(miri) { &[16, 32, 80][..] } else { &[16, 32, 48, 128, 144, 256, 400, 640, 656, 768] } {
+            for _ in 0..few(50, 1) {
                 let a: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
                 let b: Vec<i8> = (0..w).map(|_| code(&mut next)).collect();
                 let want = dot(&a, &b);
@@ -5735,8 +5786,8 @@ mod tests {
         }
         // a row of a level of 4 bits against the codes unpacked, at every width the kernels take
         // apart differently (64 bytes at a time, 32, 16 and masked), and at the extremes
-        for h in [16, 32, 48, 64, 80, 96, 112, 128, 144, 192, 256, 320] {
-            for case in 0..60 {
+        for &h in if cfg!(miri) { &[16, 32, 80][..] } else { &[16, 32, 48, 64, 80, 96, 112, 128, 144, 192, 256, 320] } {
+            for case in 0..few(60, 4) {
                 let codes: Vec<i8> = (0..2 * h).map(|_| match case % 4 { 0 => -8, 1 => 7, _ => (next() % 16) as i8 - 8 }).collect();
                 // (weights of -128 too, which no query makes: the packed kernels multiply them exactly)
                 let w: Vec<i8> = (0..2 * h).map(|_| match case % 8 { 0 | 1 => if next() % 2 == 0 { 127 } else { -127 }, 2 => -128, _ => weight(&mut next) }).collect();
@@ -5753,8 +5804,8 @@ mod tests {
             }
         }
         // every level of a row at once, for levels of several shapes
-        for widths in [vec![16], vec![128, 128, 256, 144], vec![16, 32, 48, 64, 80, 96, 112, 128], vec![384, 384]] {
-            let (n, dp) = (5, widths.iter().sum::<usize>());
+        for widths in if cfg!(miri) { vec![vec![16], vec![16, 32, 48, 16, 32, 16, 16, 32]] } else { vec![vec![16], vec![128, 128, 256, 144], vec![16, 32, 48, 64, 80, 96, 112, 128], vec![384, 384]] } {
+            let (n, dp) = (few(5, 2), widths.iter().sum::<usize>());
             let mut lo = 0;
             let parts: Vec<(usize, usize, Vec<i8>, Vec<[f32; 4]>)> = widths
                 .iter()
@@ -5764,7 +5815,7 @@ mod tests {
                 })
                 .collect();
             let levels: Vec<Level> = parts.iter().map(|(lo, hi, codes, meta)| Level::dense(*lo, *hi, 8, codes, meta)).collect();
-            for _ in 0..20 {
+            for _ in 0..few(20, 1) {
                 let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
                 for r in 0..n {
                     let want: Vec<u32> = levels.iter().map(|l| dot_codes(l.row(r), &weights[l.lo..l.hi]).to_bits()).collect();
@@ -5781,8 +5832,8 @@ mod tests {
             }
         }
         // ... and with levels of 4 bits among them: as their codes unpacked
-        for shape in [vec![(128, 8), (128, 8), (256, 4)], vec![(16, 8), (32, 4), (64, 4), (96, 4), (32, 8), (160, 4), (128, 4), (48, 8)], vec![(128, 8), (384, 4)], vec![(32, 8), (32, 4)]] {
-            let (n, dp) = (5, shape.iter().map(|s| s.0).sum::<usize>());
+        for shape in if cfg!(miri) { vec![vec![(16, 8), (32, 4), (64, 4), (32, 8)], vec![(32, 8), (32, 4)]] } else { vec![vec![(128, 8), (128, 8), (256, 4)], vec![(16, 8), (32, 4), (64, 4), (96, 4), (32, 8), (160, 4), (128, 4), (48, 8)], vec![(128, 8), (384, 4)], vec![(32, 8), (32, 4)]] } {
+            let (n, dp) = (few(5, 2), shape.iter().map(|s| s.0).sum::<usize>());
             let mut lo = 0;
             let parts: Vec<(usize, usize, usize, Vec<i8>, Vec<i8>, Vec<[f32; 4]>)> = shape
                 .iter()
@@ -5822,7 +5873,7 @@ mod tests {
                 code_at += l.bytes();
                 Level { lo: l.lo, hi: l.hi, bits: l.bits, codes, meta: &buf[i..][..(n - 1) * rec / 16 + 1], n, stride: rec, mstride: rec / 16 }
             }).collect();
-            for _ in 0..20 {
+            for _ in 0..few(20, 1) {
                 let weights: Vec<f32> = (0..dp).map(|_| (unit(&mut next) * 2.0 - 1.0) * f32::powi(2.0, (next() % 40) as i32 - 30)).collect();
                 for r in 0..n {
                     let want: Vec<u32> = parts.iter().map(|(lo, hi, _, codes, ..)| dot_codes(&codes[r * (hi - lo)..][..hi - lo], &weights[*lo..*hi]).to_bits()).collect();
@@ -5850,7 +5901,7 @@ mod tests {
     #[test]
     fn int8_weights_bound_what_they_leave() {
         let mut next = rng(0x9e37_79b9_7f4a_7c15);
-        for case in 0..400 {
+        for case in 0..if cfg!(miri) { 4 } else { 400 } {
             let (n, dominated) = ([16, 32, 128, 144][case % 4], case % 3 == 0);
             let size = f64::powi(2.0, (next() % 60) as i32 - 40);
             let mut w: Vec<f64> = (0..n).map(|_| (unit(&mut next) as f64 * 2.0 - 1.0) * size).collect();
@@ -5880,7 +5931,7 @@ mod tests {
     #[test]
     fn the_rotation_kernel_matches_the_plain_one() {
         let mut next = rng(0x853c_49e6_748f_ea9b);
-        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (768, 768)] {
+        for &(d, dp) in if cfg!(miri) { &[(16, 16), (20, 32), (37, 48)][..] } else { &[(16, 16), (20, 32), (48, 48), (100, 112), (768, 768)] } {
             let basis: Vec<f32> = (0..dp * d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
             let a: Vec<f32> = (0..d).map(|_| unit(&mut next) * 2.0 - 1.0).collect();
             let want: Vec<u64> = basis.chunks_exact(d).map(|row| (dot_f32(row, &a) as f64).to_bits()).collect();
@@ -5897,7 +5948,7 @@ mod tests {
     #[test]
     fn the_half_rotation_kernels_match_the_plain_one() {
         let mut next = rng(0x2545_f491_4f6c_dd1d);
-        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (768, 768), (1000, 1008)] {
+        for &(d, dp) in if cfg!(miri) { &[(16, 16), (20, 32)][..] } else { &[(16, 16), (20, 32), (48, 48), (100, 112), (768, 768), (1000, 1008)] } {
             // entries of a unit row's size, a few large, a few tiny (f16 subnormals) and zeros
             let basis: Vec<f32> = (0..dp * d)
                 .map(|i| match i % 97 {
@@ -5938,7 +5989,7 @@ mod tests {
     #[test]
     fn the_short_basis_section_reads_back_as_made() {
         let mut next = rng(0xbb67_ae85_84ca_a73b);
-        for (d, dp) in [(24, 32), (64, 64), (100, 112)] {
+        for &(d, dp) in if cfg!(miri) { &[(16, 16), (12, 16)][..] } else { &[(24, 32), (64, 64), (100, 112)] } {
             let basis: Vec<f32> = (0..dp * d).map(|i| if i / d >= d { 0.0 } else { (unit(&mut next) * 2.0 - 1.0) / (d as f32).sqrt() }).collect();
             let made = ShortMade::of(&basis, d).unwrap();
             let bytes = made.section();
@@ -5963,7 +6014,7 @@ mod tests {
     #[test]
     fn the_short_rotation_kernels_match_the_plain_one_and_its_bound_holds() {
         let mut next = rng(0x6a09_e667_f3bc_c908);
-        for (d, dp) in [(16, 16), (20, 32), (48, 48), (100, 112), (200, 208), (768, 512), (768, 768), (1000, 1008)] {
+        for &(d, dp) in if cfg!(miri) { &[(16, 16), (20, 32)][..] } else { &[(16, 16), (20, 32), (48, 48), (100, 112), (200, 208), (768, 512), (768, 768), (1000, 1008)] } {
             // entries of a unit row's size, a few large, a few tiny and zeros, and the padding
             // rows past d all zeros (as a built basis has them)
             let basis: Vec<f32> = (0..dp * d)
@@ -5985,10 +6036,14 @@ mod tests {
                     e[r * d + j] = off;
                 }
             }
-            let svd = faer::MatRef::from_row_major_slice(&e, dp, d).singular_values().unwrap();
-            let true_norm = svd.iter().fold(0f64, |m, &x| m.max(x));
-            assert!(short.error >= true_norm, "d = {d}: bound {} below |E| = {true_norm}", short.error);
-            assert!(short.error <= true_norm * 1.05, "d = {d}: bound {} against |E| = {true_norm}", short.error);
+            // (faer's SVD is not for Miri, which checks the kernels and not the bound)
+            #[cfg(not(miri))]
+            {
+                let svd = faer::MatRef::from_row_major_slice(&e, dp, d).singular_values().unwrap();
+                let true_norm = svd.iter().fold(0f64, |m, &x| m.max(x));
+                assert!(short.error >= true_norm, "d = {d}: bound {} below |E| = {true_norm}", short.error);
+                assert!(short.error <= true_norm * 1.05, "d = {d}: bound {} against |E| = {true_norm}", short.error);
+            }
             let want: Vec<u64> = rotate_short_plain(&short.codes, &short.scale, &a).iter().map(|x| x.to_bits()).collect();
             #[cfg(target_arch = "x86_64")]
             for isa in kernels().into_iter().filter(|&isa| x86::has_rotate_short(isa)) {
@@ -6017,6 +6072,7 @@ mod tests {
 
     /// `spectral_bound` against known norms: a diagonal matrix, a rank-one matrix, and zeros.
     #[test]
+    #[cfg_attr(miri, ignore = "minutes of arithmetic: tests/miri.rs reaches its one unsafe call (dot64)")]
     fn the_spectral_bound_holds_on_known_norms() {
         let d = 40;
         let mut diag = vec![0f64; d * d];
@@ -6040,6 +6096,7 @@ mod tests {
     /// `half_of` rounds as the machine's own conversion does (to nearest, ties to even), and
     /// `from_half` undoes it for every finite f16.
     #[test]
+    #[cfg_attr(miri, ignore = "safe code, and long: nothing for Miri to check")]
     fn halves_round_to_nearest_even() {
         for h in (0..=u16::MAX).filter(|h| (h >> 10) & 0x1f != 0x1f) {
             assert_eq!(half_of(from_half(h)), h, "{h:#06x}");
@@ -6094,6 +6151,7 @@ mod tests {
     /// bound first; a search that proves scores to the true top k, says where it may stop, and
     /// returns the rows with bounds (and their bounds) that the lists did.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn kept_rows_answer_as_the_lists_did() {
         use crate::{Added, BuildOptions, Hit, Tail, Tolerance};
         let (n, d, added) = (2600, 160, 260);
@@ -6274,6 +6332,7 @@ mod tests {
     /// no farther from the mean than the segment's rows, change none of its answers. And rows
     /// encoded for another segment are refused, not read past their end (`Extra::levels`).
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_dense_filter_names_its_lists() {
         use crate::{Added, BuildOptions, Tail, Tolerance};
         let segment = |n: usize, d: usize, seed: u64| -> (Vec<f32>, Vec<u64>) {
@@ -6337,6 +6396,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn every_kept_row_where_that_is_less_work() {
         let (rows, lists) = (1_000_000, 15_627);
         for probes in [1024, 2048, 4096] {
@@ -6360,6 +6420,7 @@ mod tests {
     /// which is read on first (the segment's rows go before the added ones). The search through
     /// the lists (`NO_KEPT`) never returned a row twice; nor does the one that reads the kept rows.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn the_closing_row_is_not_a_row_returned_with_bounds() {
         use crate::{Added, BuildOptions, Tail, Tolerance};
         let (d, base, grid) = (160, 6000, 1200);
@@ -6423,6 +6484,7 @@ mod tests {
     /// search reads every list: approximate searches near such groups were slower than the exact
     /// search (138,000 rows of Cohere 1M with 2,000 groups of 20 near-copies).
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_search_near_copies_closes() {
         use crate::{BuildOptions, Tolerance};
         let (d, base, groups, copies, k) = (160, 6000, 30, 19, 10);
@@ -6600,6 +6662,7 @@ mod tests {
     /// it was written from, and holds the same rows in the same order; with and without the
     /// checksum read; and one of no rows does the same as none at all.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn extra_bytes_round_trip() {
         let (n, added, d) = (2600, 300, 96);
         let (mut sketched, mut four) = (false, false);
@@ -6652,6 +6715,7 @@ mod tests {
     /// owned, byte for byte: all of them, and some of them beside some of the segment's rows and an
     /// empty batch.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn extra_bytes_fold_as_owned() {
         let (n, added, d) = (2600, 300, 96);
         for (ci, (name, o)) in extra_configs().iter().enumerate() {
@@ -6691,6 +6755,7 @@ mod tests {
     /// is not, it is taken only where the structure still holds, and then searches and folds read
     /// it without a panic.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn extra_bytes_refusals() {
         use crate::BuildOptions;
         let (n, added, d) = (800, 41, 64); // (41 rows: order and given end in padding)
@@ -6887,8 +6952,8 @@ mod tests {
     fn extra_bytes_small_round_trip() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<Extra>();
-        let (n, added, d) = (48, 5, 64);
-        let o = crate::BuildOptions { lists: 2, levels: vec![32, 32], bits: vec![8, 4], rest: 0.0, sketch: Some(16), ..Default::default() };
+        let (n, added, d) = if cfg!(miri) { (24, 5, 40) } else { (48, 5, 64) };
+        let o = crate::BuildOptions { lists: 2, levels: vec![if cfg!(miri) { 16 } else { 32 }, 32], bits: vec![8, 4], rest: 0.0, sketch: Some(16), ..Default::default() };
         let rows = cluster_rows(n + added, d, 0x0dd_ba11);
         let words = built_words(&rows, n, d, &o);
         let seg = Segment::from_bytes(bytes_in(&words, words.len() * 8)).unwrap();
@@ -6936,6 +7001,7 @@ mod tests {
     /// the next search, before it reads either. A fold refuses them too. Undamaged, they answer
     /// as the rows gathered in memory do (`extra_bytes_round_trip`).
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn extra_bytes_damage_is_found() {
         let (n, added, d) = (2600, 300, 96);
         for (ci, (name, o)) in extra_configs().iter().enumerate() {

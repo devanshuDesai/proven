@@ -1,0 +1,55 @@
+# The tests on x86-64 and ARM, and the two checks of the unsafe code (README, "Checking the unsafe code"). Miri interprets the
+# program, so its jobs take hours; they run side by side.
+name: checks
+on:
+  pull_request:
+    paths: ["src/**", "tests/**", "miri.sh", "Cargo.toml", "Cargo.lock", ".cargo/**", ".github/workflows/checks.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  NIGHTLY: nightly-2026-12-14
+jobs:
+  tests:
+    name: tests, ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -vV && lscpu | grep -E "Model name|Flags"
+      - run: cargo test --release --no-fail-fast
+  miri:
+    name: Miri, ${{ matrix.config }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [base, avx2, avx512, neon, dot]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - run: TOOLCHAIN="$NIGHTLY" ./miri.sh ${{ matrix.config }}
+  asan:
+    name: AddressSanitizer, x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal && lscpu | grep -E "Model name|Flags"
+      - run: cargo "+$NIGHTLY" test --release --target x86_64-unknown-linux-gnu --tests --no-fail-fast -- --test-threads=2
+        env:
+          RUSTFLAGS: -Zsanitizer=address -C target-cpu=native
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1

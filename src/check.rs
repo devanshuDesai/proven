@@ -552,7 +552,8 @@ pub(crate) fn prime(n: u64) -> bool {
 /// spread at random over them, the same for word p in every table.
 pub(crate) fn mults(len: usize) -> &'static [u32] {
     static TABLES: [OnceLock<Box<[u32]>>; 32] = [const { OnceLock::new() }; 32];
-    let class = len.max(1 << 10).next_power_of_two().trailing_zeros() as usize;
+    // (under Miri no more than are asked for: a read past them is then one it sees)
+    let class = len.max(if cfg!(miri) { 1 } else { 1 << 10 }).next_power_of_two().trailing_zeros() as usize;
     assert!(class < 24, "a unit of fewer than 2^24 words");
     TABLES[class].get_or_init(|| {
         let mut used = std::collections::HashSet::with_capacity(1 << class);
@@ -659,6 +660,8 @@ pub(crate) const CHUNK: usize = 32;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod wide {
     use super::{Sums, CHUNK, HI};
+    #[cfg(miri)]
+    use crate::miri::avx512::_mm512_dpwssd_epi32;
     use std::arch::x86_64::*;
 
     /// The weights of a lane's two halves, as vpmaddwd and vpdpwssd take them (`super::lane`).
@@ -1304,6 +1307,9 @@ pub(crate) struct Sealed {
 
 /// Every unit's checksum of `seg` (whose check sections are not read), of kind `sums` or CRC.
 pub(crate) fn sums(seg: &Segment, sums: bool) -> Sealed {
+    #[cfg(miri)]
+    use crate::miri::prelude::*;
+    #[cfg(not(miri))]
     use rayon::prelude::*;
     let nl = seg.levels.len();
     let mut small = vec![0u64; SMALL];
@@ -1431,6 +1437,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn ids_written_in_after_the_build_are_sealed_by_reseal() {
         for sums in [false, true] {
             let (n, d) = (3000, 48);
@@ -1473,7 +1480,7 @@ mod tests {
     /// list under this kind), and a seal of sums into a layout made for CRCs.
     #[test]
     fn earlier_kinds_and_check_sections_past_their_rooms_are_refused() {
-        let (n, d, lists) = (3000, 64, 40);
+        let (n, d, lists) = if cfg!(miri) { (24, 16, 3) } else { (3000, 64, 40) };
         let rows = data(n, d, 12);
         let ids: Vec<u64> = (0..n as u64).collect();
         let mut o = BuildOptions::default();
@@ -1527,6 +1534,7 @@ mod tests {
     /// damage to them changes nothing; the same answer as without checks, with many kept rows or
     /// a few. A search of some lists ranks the centres, and damage to a centre is reported.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn under_a_filter_offsets_are_checked_whole_and_damage_is_reported() {
         let (n, d) = (6000, 160);
         let rows = data(n, d, 9);
@@ -1627,11 +1635,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_damaged_byte_in_any_unit_a_search_reads_is_reported() {
         damage_is_reported(false, Layout::FirstTwice);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_damaged_byte_in_any_unit_a_search_reads_is_reported_with_lane_sums() {
         damage_is_reported(true, Layout::FirstTwice);
     }
@@ -1639,6 +1649,7 @@ mod tests {
     /// In a segment of the format before (PROVEN07: the first level in the records alone), as in
     /// the new one: every unit's damage reported, of either kind.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_damaged_byte_in_the_format_before_is_reported() {
         damage_is_reported(false, Layout::Records);
         damage_is_reported(true, Layout::Records);
@@ -1649,6 +1660,7 @@ mod tests {
     /// promised there is none); one trusted by another process (a fork that does not keep the
     /// locks) is checked as before; and a damaged basis is not trusted.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_trusted_basis_is_checked_once() {
         let (n, d) = (3000, 96);
         let rows = data(n, d, 11);
@@ -1717,6 +1729,7 @@ mod tests {
     /// the rotation's f32 sums, and every row was lost, with no error; guesses lost rows at 1e38
     /// with the f32 basis too).
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn no_size_of_rows_or_query_loses_rows() {
         let (n, d, k) = (1500usize, 48usize, 5usize);
         let ids: Vec<u64> = (0..n as u64).collect();
@@ -1759,6 +1772,7 @@ mod tests {
     /// where sound, made again from the basis where damaged), and the model's reencoder makes the
     /// same bytes again.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn the_int16_basis_is_stored_trusted_and_kept() {
         let (n, d) = (3000, 96);
         let rows = data(n, d, 13);
@@ -2062,9 +2076,15 @@ mod tests {
         // (the paths held throughout: what is meant for the widest takes it)
         let paths = Paths::hold();
         let mut rng = Rng(99);
-        let data: Vec<u8> = (0..1 << 17).map(|_| rng.next() as u8).collect();
-        // (shapes of a unit's three pieces: codes, numbers, id; past 768 bytes too)
-        for shape in [[128usize, 16, 0], [384, 16, 8], [80, 16, 8], [640, 0, 0], [1024, 16, 8], [3072, 16, 0], [6272, 0, 0], [8, 0, 0], [0, 0, 0], [5, 3, 1]] {
+        let data: Vec<u8> = (0..1 << if cfg!(miri) { 15 } else { 17 }).map(|_| rng.next() as u8).collect();
+        // (shapes of a unit's three pieces: codes, numbers, id; past 768 bytes too. Under Miri, fewer
+        // and smaller, and fewer units of each.)
+        let few = |n: usize, under_miri: usize| if cfg!(miri) { n.min(under_miri) } else { n };
+        #[cfg(miri)]
+        let shapes = [[128usize, 16, 0], [80, 16, 8], [700, 16, 8], [8, 0, 0], [0, 0, 0], [5, 3, 1]];
+        #[cfg(not(miri))]
+        let shapes = [[128usize, 16, 0], [384, 16, 8], [80, 16, 8], [640, 0, 0], [1024, 16, 8], [3072, 16, 0], [6272, 0, 0], [8, 0, 0], [0, 0, 0], [5, 3, 1]];
+        for shape in shapes {
             let stride = shape.iter().sum::<usize>() + 13;
             let unit_of = |u: usize| -> [&[u8]; 3] {
                 let at = u * stride;
@@ -2091,7 +2111,7 @@ mod tests {
         // runs longer than a chunk, of the widest units a group adds up as lanes and wider
         for shape in [[64 * RUN_VECS, 0, 0], [64 * RUN_VECS - 8, 16, 8], [64 * RUN_VECS + 4, 0, 0], [16, 0, 0]] {
             let stride = shape.iter().sum::<usize>();
-            let count = (data.len() / stride).min(3 * CHUNK + 5);
+            let count = (data.len() / stride).min(few(3 * CHUNK + 5, if stride < 64 { CHUNK + 3 } else { 2 }));
             let unit_of = |u: usize| -> [&[u8]; 3] {
                 let at = u * stride;
                 [&data[at..][..shape[0]], &data[at + shape[0]..][..shape[1]], &data[at + shape[0] + shape[1]..][..shape[2]]]
@@ -2101,33 +2121,36 @@ mod tests {
             let want = (0..count).fold(Sums::default(), |mut s, u| (s.add(u, unit_soft(&unit_of(u), mults_for(&unit_of(u)))), s).1);
             assert_eq!(s, want, "{shape:?}: a run of {count}");
         }
-        // the multipliers: distinct primes between 2^30 and 2^31, the same in every table
-        let m = mults(1 << 14);
-        assert!(m.iter().all(|&m| m > 1 << 30 && prime(m as u64)) && mults(1)[..] == m[..1024]);
-        let mut sorted = m.to_vec();
-        sorted.sort_unstable();
-        assert!(sorted.windows(2).all(|w| w[0] != w[1]), "no two places share a multiplier");
-        assert!([2u64, 3, 61, 1_000_003, 2_147_483_647].iter().all(|&p| prime(p)) && ![1u64, 9, 561, 1_000_001, 2_147_483_649, 3_215_031_751].iter().any(|&n| prime(n)));
-        // a lane: one to four bits flipped in a word always change it
-        for bits in 1..=4usize {
-            let mut idx = vec![0usize; bits];
-            fn each(idx: &mut [usize], at: usize, from: usize, f: &mut dyn FnMut(&[usize])) {
-                if at == idx.len() {
-                    return f(idx);
+        // (safe code and minutes of it: not under Miri)
+        if !cfg!(miri) {
+            // the multipliers: distinct primes between 2^30 and 2^31, the same in every table
+            let m = mults(1 << 14);
+            assert!(m.iter().all(|&m| m > 1 << 30 && prime(m as u64)) && mults(1)[..] == m[..1024]);
+            let mut sorted = m.to_vec();
+            sorted.sort_unstable();
+            assert!(sorted.windows(2).all(|w| w[0] != w[1]), "no two places share a multiplier");
+            assert!([2u64, 3, 61, 1_000_003, 2_147_483_647].iter().all(|&p| prime(p)) && ![1u64, 9, 561, 1_000_001, 2_147_483_649, 3_215_031_751].iter().any(|&n| prime(n)));
+            // a lane: one to four bits flipped in a word always change it
+            for bits in 1..=4usize {
+                let mut idx = vec![0usize; bits];
+                fn each(idx: &mut [usize], at: usize, from: usize, f: &mut dyn FnMut(&[usize])) {
+                    if at == idx.len() {
+                        return f(idx);
+                    }
+                    for b in from..32 {
+                        idx[at] = b;
+                        each(idx, at + 1, b + 1, f);
+                    }
                 }
-                for b in from..32 {
-                    idx[at] = b;
-                    each(idx, at + 1, b + 1, f);
-                }
+                each(&mut idx, 0, 0, &mut |flips| {
+                    // every word of these bits' values before (the other bits do not matter: the lane is linear)
+                    for before in 0..1u32 << flips.len() {
+                        let w = flips.iter().enumerate().fold(0u32, |w, (i, &b)| w | (before >> i & 1) << b);
+                        let after = flips.iter().fold(w, |w, &b| w ^ 1 << b);
+                        assert_ne!(lane(w.to_le_bytes()), lane(after.to_le_bytes()), "bits {flips:?} of {w:#x}");
+                    }
+                });
             }
-            each(&mut idx, 0, 0, &mut |flips| {
-                // every word of these bits' values before (the other bits do not matter: the lane is linear)
-                for before in 0..1u32 << flips.len() {
-                    let w = flips.iter().enumerate().fold(0u32, |w, (i, &b)| w | (before >> i & 1) << b);
-                    let after = flips.iter().fold(w, |w, &b| w ^ 1 << b);
-                    assert_ne!(lane(w.to_le_bytes()), lane(after.to_le_bytes()), "bits {flips:?} of {w:#x}");
-                }
-            });
         }
         // without AVX-512: the same sums
         let (spans, units) = ([&data[..1000], &data[1000..1016], &data[1016..1024]], |u: usize| [&data[24 * u..][..16], &data[24 * u + 16..][..8]]);
@@ -2154,8 +2177,9 @@ mod tests {
         }
         assert_eq!(st, want, "a stream");
         // units laid end to end in spans (`blocks`): what `group` gives for them, on every path
-        for size in [512usize, 528, 64, 16, 640, 64 * RUN_VECS, 64 * RUN_VECS + 16, 2000] {
-            let spans: Vec<&[u8]> = [3usize, 1, 0, 40, 7].iter().scan(0, |at, &n| {
+        let sizes = if cfg!(miri) { &[528usize, 64, 16][..] } else { &[512, 528, 64, 16, 640, 64 * RUN_VECS, 64 * RUN_VECS + 16, 2000] };
+        for &size in sizes {
+            let spans: Vec<&[u8]> = [3usize, 1, 0, if cfg!(miri) { CHUNK } else { 40 }, 7].iter().scan(0, |at, &n| {
                 let span = &data[*at..][..n * size];
                 *at += n * size + 64;
                 Some(span)
@@ -2183,6 +2207,7 @@ mod tests {
     /// time in 2^30 for damage within a row) 3-bit and 4-bit errors and runs of 512 bytes and 4 KiB
     /// of random bytes.
     #[test]
+    #[cfg_attr(miri, ignore = "hundreds of thousands of sums: sums_are_the_same_on_every_path_at_any_width reaches the same unsafe code")]
     fn sums_catch_every_one_and_two_bit_error_and_swapped_rows() {
         // (`cargo test --release` for the counts in the notes; a debug build takes a twentieth)
         let scale = if cfg!(debug_assertions) { 20 } else { 1 };
@@ -2296,6 +2321,7 @@ mod tests {
     /// Two 4 KiB pages of a group of rows swapped (rows as `sums_catch_every_one_and_two_bit_error_and_swapped_rows`
     /// lays them out, 1,200 of them, 44 pages): every pair, none missed.
     #[test]
+    #[cfg_attr(miri, ignore = "hundreds of thousands of sums: sums_are_the_same_on_every_path_at_any_width reaches the same unsafe code")]
     fn sums_catch_swapped_pages() {
         let (rows, codes) = (1200, 128);
         let stride = 16 + codes;
@@ -2350,6 +2376,7 @@ mod tests {
     /// again is the same bytes, folded it keeps its kind. The model says the kind (a model of a segment
     /// with no checks is written as before, version 1).
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn folds_and_the_reencoder_keep_the_check_kind() {
         let (n, d) = (3000, 48);
         let rows = data(n, d, 21);
@@ -2398,6 +2425,7 @@ mod tests {
     /// the same bytes. Folded, or made again from its model, it is written in the new format, the
     /// same bytes as the new one's, its check kind kept.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_segment_of_the_format_before_is_read_and_folded_into_the_new() {
         let (n, built, d) = (5000, 4200, 160);
         let rows = data(n, d, 31);
@@ -2509,6 +2537,7 @@ mod tests {
     /// reported by the search that reads it there (its id is part of the unit: the level is the
     /// last).
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn one_level_with_sketches_lies_in_both_places() {
         let (n, d) = (3000, 16);
         let rows = data(n, d, 5);
@@ -2553,6 +2582,7 @@ mod tests {
     /// with several levels and with one, read checks of either kind. Every case is tried, and
     /// those that fail are listed together.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn a_sweep_bounds_its_rows_with_the_first_level_it_checked() {
         let mut wrong = Vec::new();
         for (d, levels, lists, sketch, sums) in [(160, vec![], 60, 32, false), (160, vec![], 60, 32, true), (32, vec![16], 20, 16, false), (32, vec![16], 20, 16, true)] {
@@ -2617,11 +2647,11 @@ mod tests {
     /// A buffer for a segment with read checks that is not aligned to 8: an error, never a panic.
     #[test]
     fn a_fold_into_an_unaligned_buffer_is_an_error() {
-        let (n, d) = (2000, 32);
+        let (n, d) = if cfg!(miri) { (24, 16) } else { (2000, 32) };
         let rows = data(n, d, 4);
         let ids: Vec<u64> = (0..n as u64).collect();
         let mut o = BuildOptions::default();
-        (o.lists, o.sketch) = (20, Some(32));
+        (o.lists, o.sketch) = if cfg!(miri) { (2, Some(16)) } else { (20, Some(32)) };
         let built = words(&build(&rows, d, &ids, &o).unwrap());
         let seg = Segment::from_bytes(view(&built)).unwrap();
         let fold = seg.fold(None, &[]);
@@ -2638,6 +2668,7 @@ mod tests {
     /// business (not the model, not a row), and the model's check does not read the ids. A
     /// segment without checks says nothing.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn check_ids_finds_a_damaged_id() {
         let (n, d) = (2000, 32);
         let rows = data(n, d, 9);
@@ -2666,6 +2697,7 @@ mod tests {
     /// `check_model`: what encoding reads, checked; damage to each part of it found, and nothing
     /// else read (a damaged row is not its business).
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn check_model_checks_what_encoding_reads() {
         let (n, d) = (3000, 64);
         let rows = data(n, d, 8);
@@ -2699,6 +2731,7 @@ mod tests {
     /// by guessing, with no damage reported; for both kinds. And a damaged byte of a wide unit is
     /// reported.
     #[test]
+    #[cfg_attr(miri, ignore = "builds of thousands of rows: tests/miri.rs reaches the same unsafe code on small ones")]
     fn units_of_any_width_are_built_searched_and_checked() {
         // (more rows than dimensions at 3,072, or the basis has fewer than 3,072 coordinates to code)
         for (d, sketch, n) in [(1536, Some(384), 1200), (1536, Some(512), 1200), (3072, None, 4000)] {
@@ -2749,14 +2782,21 @@ mod tests {
         // RFC 3720's check value, and 32 bytes of zeros (iSCSI's test vector)
         assert_eq!(crc(&[b"123456789"]), 0xE306_9283);
         assert_eq!(crc(&[&[0u8; 32]]), 0x8A91_36AA);
-        let data: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let most = if cfg!(miri) { 3 * 8192 + 80 } else { 100_000u32 };
+        let data: Vec<u8> = (0..most).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         // (with and without the folding path, from any byte: lengths about each step of each path)
         let paths = Paths::hold();
         for narrow in [false, true] {
             paths.set(narrow, false);
             let lens = [0, 1, 7, 8, 9, 63, 64, 65, 255, 256, 257, 319, 320, 321, 511, 512, 513, 575, 576, 767, 768, 769, 1023, 1024, 1025, 3 * 8192 - 1, 3 * 8192, 3 * 8192 + 777, 99_990];
-            for len in lens.into_iter().chain(1000..1400) {
-                for start in [0, 1, 3, 8] {
+            // (under Miri a length on each side of each path's steps, from two addresses, and one
+            // that reaches the long runs)
+            #[cfg(miri)]
+            let (lens, more) = ([0, 1, 9, 64, 255, 256, 257, 321, 513, 767, 768, 1025].into_iter().chain((!narrow).then_some(3 * 8192 + 9)), 0..0);
+            #[cfg(not(miri))]
+            let more = 1000..1400;
+            for len in lens.into_iter().chain(more) {
+                for start in if cfg!(miri) { &[0, 3][..] } else { &[0, 1, 3, 8] }.iter().copied() {
                     let data = &data[start..start + len];
                     let want = !soft(!0, data);
                     assert_eq!(crc(&[data]), want, "{len} bytes from {start}, narrow {narrow}");
@@ -2767,7 +2807,7 @@ mod tests {
             }
             // a register that is not all ones, and runs of ones and zeros
             for fill in [0u8, 0xff] {
-                let same = vec![fill; 4096];
+                let same = vec![fill; if cfg!(miri) { 800 } else { 4096 }];
                 assert_eq!(update(0x1234_5678, &same), soft(0x1234_5678, &same), "fill {fill}, narrow {narrow}");
             }
         }

@@ -16,6 +16,8 @@ mod build;
 mod check;
 mod model;
 mod fold;
+#[cfg(miri)]
+mod miri;
 mod scan;
 
 pub use build::{build, build_rows, build_to, nearest_rows, BuildOptions, Rows};
