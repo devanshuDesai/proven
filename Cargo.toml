@@ -1,5 +1,5 @@
 [package]
-name = "proven"
+name = "calipers"
 version = "0.1.0"
 edition = "2021"
 description = "Bound-driven nearest-neighbour search kernel: exact top-k from compact codes, built to be hosted"

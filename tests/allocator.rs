@@ -2,7 +2,7 @@
 //! and as Miri's does: `build` returns a segment whatever address its bytes get. (glibc's malloc
 //! aligns everything to 16, so no other test sees this.)
 
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
+use calipers::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
 use std::alloc::{GlobalAlloc, Layout, System};
 
 /// The system's allocator, but anything with an alignment of 1 starts one byte past a multiple of 16.

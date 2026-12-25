@@ -1,9 +1,9 @@
 //! Times `nearest_rows` on the first N rows of a file of f32 rows: 200 rows as queries, cosine,
-//! with a filter that keeps one row in 100 (as pg_proven's measurement of recall does).
+//! with a filter that keeps one row in 100 (as pg_calipers's measurement of recall does).
 //!
 //! Usage: nearbench FILE DIMS N
 
-use proven::{nearest_rows, Metric, Rows};
+use calipers::{nearest_rows, Metric, Rows};
 use std::io::Read;
 use std::time::Instant;
 

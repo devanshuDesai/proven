@@ -2,7 +2,7 @@
 //! build's (K1), exact whatever rows are left out or however the rotation sums (K2), and the
 //! model's encoding of a new row the segment's own (K3).
 
-use proven::{build, BuildOptions, Metric, Model, Rows, Scratch, Segment, Tolerance};
+use calipers::{build, BuildOptions, Metric, Model, Rows, Scratch, Segment, Tolerance};
 
 /// A small deterministic generator (xorshift), uniform in [-1, 1).
 struct Rng(u64);
@@ -280,7 +280,7 @@ fn a_model_of_another_version_is_refused() {
     let tag = raw.windows(8).position(|w| w == b"PRVMODEL").expect("the model's tail");
     assert!(Model::from_bytes(raw).is_ok());
     let at = (tag + 8) / 8;
-    assert_eq!(words[at], proven::MODEL_VERSION);
+    assert_eq!(words[at], calipers::MODEL_VERSION);
     words[at] += 1;
     let err = Model::from_bytes(bytes(&words)).err().expect("a later version is refused");
     assert!(err.to_string().contains("version"), "{err}");

@@ -5,7 +5,7 @@
 //! Usage: buildbench FILE DIMS N [OUT]   (OUT: also write the segment there; WINDOW=bytes sets
 //! `BuildOptions::window`)
 
-use proven::{build, BuildOptions, Metric};
+use calipers::{build, BuildOptions, Metric};
 use std::io::Read;
 use std::time::Instant;
 

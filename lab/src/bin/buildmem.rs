@@ -2,12 +2,12 @@
 //! Postgres build maps its temporary file), and this process's footprint (anonymous and
 //! compressed pages, swapped ones included; a file's clean pages in the page cache are not in it)
 //! is read every 50 ms while the build runs. With `--file` the segment goes into a map of a new
-//! file, as `pg_proven` writes it; without, into memory, as `build` returns it.
+//! file, as `pg_calipers` writes it; without, into memory, as `build` returns it.
 //!
 //! Usage: buildmem <dataset dir> [--file <path>] [--cosine]
 
 use memmap2::{Mmap, MmapMut};
-use proven::{BuildOptions, Metric};
+use calipers::{BuildOptions, Metric};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::{env, fs, fs::File, path::Path, time::Instant};
 
@@ -54,13 +54,13 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         });
         let len = match &file {
-            Some(path) => proven::build_to(base, d, &ids, &o, |len| {
+            Some(path) => calipers::build_to(base, d, &ids, &o, |len| {
                 let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
                 f.set_len(len as u64)?;
                 // SAFETY: our own new file.
                 unsafe { MmapMut::map_mut(&f) }
             }).unwrap().len(),
-            None => proven::build(base, d, &ids, &o).unwrap().len(),
+            None => calipers::build(base, d, &ids, &o).unwrap().len(),
         };
         done.store(true, Relaxed);
         len

@@ -1,11 +1,14 @@
-# proven
+# calipers
 
 A nearest-neighbour search kernel whose answers come with bounds: every row it returns carries a
 lower and an upper bound on its true distance, and a search of every list returns a set that
 provably holds the true top k. It is built to be hosted: it holds no files, locks or vectors, and
-reads a segment from bytes the host owns. [`pg_proven`](https://github.com/devanshuDesai/pg_proven)
+reads a segment from bytes the host owns. [`pg_calipers`](https://github.com/devanshuDesai/pg_proven)
 hosts it as a Postgres index access method for pgvector columns. Measurements against pgvector
 HNSW, VectorChord, PRISM and pgvectorscale, and what it does worse, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md).
+
+This crate was named `proven` until December 2026. Segments still begin with the format marks of that time (`PROVEN04` to
+`PROVEN10`), so the two names read and write the same bytes.
 
 ## How it works
 
@@ -49,7 +52,7 @@ tightens early; the rest are read in the order they are stored. Searching every 
 returned set contain the true top k. Searching only the nearest lists is the approximate mode: it
 has already given up the rows in the other lists, so within the lists it reads it drops a row once
 the unread part, weighed at less than its worst case, cannot bring the row into the result. The
-sketch weighs it at `tail` (`proven.tail`, default 0.5) and the levels at halfway from `tail` to 1
+sketch weighs it at `tail` (`calipers.tail`, default 0.5) and the levels at halfway from `tail` to 1
 (0.75 at the default); `tail = 1` proves. Where a list's centre has coordinates past a level and
 points there along the query's part (a cosine of 0.35 or more), the level weighs the unread part
 of that list's rows at sqrt(cos^2 + share^2) of its worst case, 1 at most. Only the lists nearest
@@ -63,7 +66,7 @@ neighbours of 1,000 against the proof's 977; 221 without leaning). It leans only
 coordinate, rows of 128 or fewer: on Cohere's embeddings (768, or 384 coded) it found nothing
 more, and nothing is weighed there. It hands back the rows whose
 bounds, narrowed around their centre, still overlap the k-th row's: narrowed to `hedge` of their
-width (`proven.hedge`, default 0.4), or to two standard deviations of what the row's codes got
+width (`calipers.hedge`, default 0.4), or to two standard deviations of what the row's codes got
 wrong if that is more. The
 bounds charge that error at its worst; in hundreds of dimensions it comes to a small share of that
 (two deviations are a twentieth of the width on Cohere's embeddings), in a few dimensions, or with
@@ -72,7 +75,7 @@ of a proof however many lists were read (at 0.857 on 6,000 rows of rank 3 in 16 
 quarter). Both `tail` and `hedge` go toward 1 with the cube of the share of the lists read, so
 that each list added brings the search nearer the proof and a search of every list proves. The
 rows it returns still carry true bounds; what the shortcut costs in rows found is part of what
-`proven.recall` was measured with.
+`calipers.recall` was measured with.
 
 The approximate mode also reads less per row. Beside its codes every row keeps a sketch: one sign
 bit for each of its leading coordinates, taken about its list's centre, and four 16-bit numbers.
@@ -114,7 +117,7 @@ distance, and that a search by radius returns every row inside it.
 ## The kernel's API
 
 ```rust
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
+use calipers::{build, BuildOptions, Metric, Scratch, Segment, Tolerance};
 
 let mut o = BuildOptions::default();
 o.metric = Metric::Cosine;
@@ -135,15 +138,15 @@ the same basis and lists by `fold`, which can leave rows out.
 ## The lab
 
 `lab/` is the kernel's harness on a prepared dataset (`base.f32`, `queries.f32`, `gt.i32`,
-`meta.json`, as the benchmark repository's `lab/vec/prepare.py` writes them): `provenlab` builds a
+`meta.json`, as the benchmark repository's `lab/vec/prepare.py` writes them): `caliperslab` builds a
 segment, searches it at a ladder of list counts and scores recall against the ground truth;
-`buildmem` measures a build's memory. Built with `--features pages`, `provenlab --pages FILE`
+`buildmem` measures a build's memory. Built with `--features pages`, `caliperslab --pages FILE`
 writes the 8 KiB pages each query read (the kernel's `pages` feature, which costs nothing when
 off).
 
 ```bash
 cd lab && cargo build --release
-target/release/provenlab <dataset dir> --cosine --probes 0,64,256 --tail 0.5 --nq 500 --passes 3
+target/release/caliperslab <dataset dir> --cosine --probes 0,64,256 --tail 0.5 --nq 500 --passes 3
 ```
 
 ## Checking the unsafe code

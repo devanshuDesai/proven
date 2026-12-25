@@ -1,7 +1,7 @@
 //! Review of ee54b39 (narrowed bar, `Tail::hedge`, lighter deeper levels) and d2bda55 (empty lists
 //! ranked last): adversarial checks against brute force.
 
-use proven::{build, BuildOptions, Extra, Hit, Metric, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Extra, Hit, Metric, Scratch, Segment, Tail, Tolerance};
 use std::collections::HashSet;
 
 struct Rng(u64);
@@ -50,8 +50,8 @@ fn dist2(a: &[f32], b: &[f32], metric: Metric) -> f64 {
 }
 
 fn extra_of(seg: &Segment, vectors: &[Vec<f32>], first_id: u64) -> Extra {
-    let enc: Vec<proven::Encoded> = vectors.iter().map(|v| seg.encode(v).unwrap()).collect();
-    Extra::new(seg, enc.len(), |i| proven::Added { id: first_id + i as u64, list: enc[i].list, norm: enc[i].norm, codes: &enc[i].codes, numbers: &enc[i].numbers, sketch: &enc[i].sketch, sketch_numbers: enc[i].sketch_numbers })
+    let enc: Vec<calipers::Encoded> = vectors.iter().map(|v| seg.encode(v).unwrap()).collect();
+    Extra::new(seg, enc.len(), |i| calipers::Added { id: first_id + i as u64, list: enc[i].list, norm: enc[i].norm, codes: &enc[i].codes, numbers: &enc[i].numbers, sketch: &enc[i].sketch, sketch_numbers: enc[i].sketch_numbers })
 }
 
 /// Every hit's bounds hold its true distance, hits come nearest lower bound first, and no id twice.
@@ -72,7 +72,7 @@ fn check_hits(hits: &[Hit], truth: &dyn Fn(u64) -> f64, what: &str) -> Result<()
     Ok(())
 }
 
-/// What pg_proven's amgettuple does with a search's hits: hand them out in order, each with the
+/// What pg_calipers's amgettuple does with a search's hits: hand them out in order, each with the
 /// largest lower bound handed out so far. Postgres raises "index returned tuples in wrong order"
 /// if a value handed out is above the row's true distance.
 fn hand_out(hits: &[Hit], truth: &dyn Fn(u64) -> f64, what: &str) -> Result<(), String> {
@@ -106,7 +106,7 @@ fn cases() -> Vec<Case> {
     o.levels = vec![32, 32, 64, 64, 16];
     o.sketch = Some(64);
     out.push(Case { name: "levels", rows: data(4000, 200, 7, 30.0), d: 200, o });
-    // low dimension: every coordinate coded, tight bounds (the shape of pg_proven's check.sql)
+    // low dimension: every coordinate coded, tight bounds (the shape of pg_calipers's check.sql)
     let mut o = BuildOptions::default();
     o.rest = 0.0;
     out.push(Case { name: "d16", rows: data(6000, 16, 9, 1.0), d: 16, o });
@@ -120,7 +120,7 @@ fn cases() -> Vec<Case> {
 }
 
 /// ee54b39: whatever the share and hedge, every returned row's bounds are true bounds, in order,
-/// and a host handing them out as pg_proven does never hands one out above its distance.
+/// and a host handing them out as pg_calipers does never hands one out above its distance.
 #[test]
 fn approximate_bounds_hold_for_any_share_and_hedge() {
     let shares = [0.0, -0.0, 1e-300, 0.05, 0.3, 0.5, 0.75, 0.999_999, -1.0, f64::NEG_INFINITY];

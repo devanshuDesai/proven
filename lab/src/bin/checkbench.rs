@@ -13,7 +13,7 @@
 //!        [--nq 1000] [--k 10] [--tail 0.5] [--rounds 5] [--only on|off] [--norecall] [--save FILE | --load FILE]
 
 use memmap2::Mmap;
-use proven::{build, BuildOptions, Hit, Metric, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Hit, Metric, Scratch, Segment, Tail, Tolerance};
 use rayon::prelude::*;
 use std::{env, fs, fs::File, path::Path, time::Instant};
 
@@ -78,7 +78,7 @@ fn main() {
         Some(i) => fs::read(&args[i + 1]).unwrap(),
         None => {
             let mut o = BuildOptions::default();
-            o.metric = Metric::Cosine; // (as pg_proven builds it; the rows are unit vectors)
+            o.metric = Metric::Cosine; // (as pg_calipers builds it; the rows are unit vectors)
             let ids: Vec<u64> = (0..n as u64).collect();
             build(base, d, &ids, &o).unwrap()
         }

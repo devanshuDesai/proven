@@ -1,5 +1,5 @@
 //! Stress recall: recall (by distance, so ties are not misses) and rows read past the sketches per
-//! list count, on the proven_hedge rows (a row count) or a dataset dir (base.f32 + meta.json).
+//! list count, on the calipers_hedge rows (a row count) or a dataset dir (base.f32 + meta.json).
 //! Queries are rows of the data (themselves left out), as xhedge did.
 //! Each list count prints recall/rows passed past their sketches/rows handed back, per query
 //! (with --more also rows swept, outlasting the first level and finished; with --dump a line a
@@ -7,7 +7,7 @@
 //! in 768, 40 tight clusters) are written by numpy as base.f32 + meta.json ({"n", "d"}).
 //! Usage: stress <n|dir> [--k 10,100,1000] [--tail 0.5] [--hedge 0.4] [--nq 200] [--keep 1.0]
 //!        [--ladder 1,2,4,..] [--lists N] [--sketch N] [--seed 1] [--more] [--dump]
-use proven::{build, BuildOptions, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Scratch, Segment, Tail, Tolerance};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |name: &str, default: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone()).unwrap_or(default.into());

@@ -9,7 +9,7 @@
 //! keeps read checks by CRC-32C; --sums gives the rows, sketches and centres sums instead,
 //! --no-checks none. Each probe count's line says the bytes a search checked; built with the
 //! `pages` feature, also the bytes and 4 KiB pages of the segment each search read.
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
 use std::io::Read;
 
 fn floats(path: &std::path::Path) -> Vec<f32> {
@@ -109,10 +109,10 @@ fn main() {
         {
             // (untimed: the distinct bytes of the segment each search read, and their 4 KiB pages)
             let (mut read, mut pages) = (0usize, 0usize);
-            proven::touched();
+            calipers::touched();
             for i in 0..nq {
                 seg.search_with(query(i), k, p, Tolerance::default(), None, tails, &mut s);
-                let mut t = proven::touched();
+                let mut t = calipers::touched();
                 t.sort_unstable();
                 let mut end = 0;
                 let mut page_set = std::collections::HashSet::new();

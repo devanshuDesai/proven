@@ -13,9 +13,9 @@
 //! Usage: filtbench <dataset dir> --seg FILE [--nq 500] [--k 10] [--rounds 5] [--tail 0.5]
 //!        [--cases 100:0,100:4096,...] [--only NAME] [--truth DIR]
 //!
-//! `--seg FILE` is read if it exists; else a segment is built as pg_proven builds one (default
+//! `--seg FILE` is read if it exists; else a segment is built as pg_calipers builds one (default
 //! options, cosine) and written there. A case is F:P, F the filter (`none`, or N: one row in N
-//! kept) and P the lists (0 every list, at a tail of 1, as pg_proven searches every list; else
+//! kept) and P the lists (0 every list, at a tail of 1, as pg_calipers searches every list; else
 //! at `--tail`). `--only NAME` times that kernel alone (for a profiler). `--truth DIR` keeps the
 //! brute-force truths there between runs.
 

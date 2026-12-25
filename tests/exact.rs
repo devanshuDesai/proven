@@ -1,7 +1,7 @@
 //! The contract, checked against brute force: every bound holds, and scoring the returned rows
 //! gives exactly the true top k.
 
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
 
 /// A small deterministic generator (xorshift), uniform in [-1, 1).
 struct Rng(u64);
@@ -30,8 +30,8 @@ fn data(n: usize, d: usize, seed: u64, scale: f32) -> Vec<f32> {
 }
 
 /// An encoded row as `Extra::new` takes it.
-fn added(e: &proven::Encoded, id: u64) -> proven::Added<'_> {
-    proven::Added { id, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
+fn added(e: &calipers::Encoded, id: u64) -> calipers::Added<'_> {
+    calipers::Added { id, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
 }
 
 fn segment(words: &[u64]) -> Segment<'_> {
@@ -265,14 +265,14 @@ fn rows_added_after_the_build_are_found_exactly() {
         let mut late = rows[built * d..].to_vec();
         late[..d].iter_mut().for_each(|v| *v *= 2.0);
         let all: Vec<f32> = rows[..built * d].iter().chain(&late).copied().collect();
-        let encoded: Vec<proven::Encoded> = late.chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let encoded: Vec<calipers::Encoded> = late.chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
         // in two batches, as a host gathers them while rows keep arriving
         let half = (n - built) / 3;
-        let batch = |from: usize, to: usize| proven::Extra::new(&seg, to - from, |i| added(&encoded[from + i], ids[built + from + i]));
+        let batch = |from: usize, to: usize| calipers::Extra::new(&seg, to - from, |i| added(&encoded[from + i], ids[built + from + i]));
         let (first, second) = (batch(0, half), batch(half, n - built));
         assert_eq!(first.rows() + second.rows(), n - built);
         // every third added row is left out by a bit
-        let bits_of = |extra: &proven::Extra, from: usize| {
+        let bits_of = |extra: &calipers::Extra, from: usize| {
             let mut bits = vec![0u64; extra.rows().div_ceil(64)];
             (0..extra.rows()).filter(|i| (from + i) % 3 != 0).for_each(|i| bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
             bits
@@ -345,7 +345,7 @@ fn a_filter_gives_the_top_k_of_the_rows_it_includes() {
 /// added since the build, kept by bits of their own or all of them.
 #[test]
 fn one_scratch_kept_from_search_to_search_answers_as_a_new_one() {
-    // A host may keep one Scratch for every search it makes (pg_proven keeps one a backend): what
+    // A host may keep one Scratch for every search it makes (pg_calipers keeps one a backend): what
     // a search returns must not depend on the segment, filter or list count of the searches before.
     let d = 32;
     let built: Vec<(Vec<u64>, usize)> = [(3_000, 1u64, 16), (9_000, 2, 64)]
@@ -373,7 +373,7 @@ fn one_scratch_kept_from_search_to_search_answers_as_a_new_one() {
                 for (q, k) in queries.chunks_exact(d).zip([1, 10, 10, 1, 10, 37]) {
                     let fresh = seg.search(q, k, probes, Tolerance::default(), include, &mut Scratch::default());
                     let again = seg.search(q, k, probes, Tolerance::default(), include, &mut kept);
-                    let key = |h: &[proven::Hit]| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+                    let key = |h: &[calipers::Hit]| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
                     assert_eq!(key(&again), key(&fresh), "segment {which}, 1 in {one_in}, probes {probes}, k {k}");
                     searches += 1;
                     most = most.max(kept.bytes());
@@ -396,9 +396,9 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
     let off = seg.model().off().to_vec();
     let mut list_of = vec![0usize; n];
     seg.ids().iter().enumerate().for_each(|(p, &id)| list_of[id as usize] = off.partition_point(|&o| o <= p as u64) - 1);
-    let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+    let encoded: Vec<calipers::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
     encoded.iter().enumerate().for_each(|(i, e)| list_of[built + i] = e.list as usize);
-    let extra = proven::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
+    let extra = calipers::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
     let hash = |id: u64| id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
     let few = [3, lists / 2, lists - 1];
     let filters: [(&str, Box<dyn Fn(u64) -> bool + '_>); 4] = [
@@ -428,7 +428,7 @@ fn a_sparse_filter_reads_the_lists_that_hold_its_rows() {
                     t.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     t
                 };
-                let check = |hits: &[proven::Hit], read: &dyn Fn(usize) -> bool, proves: bool, how: &str| {
+                let check = |hits: &[calipers::Hit], read: &dyn Fn(usize) -> bool, proves: bool, how: &str| {
                     assert!(hits.windows(2).all(|w| w[0].lower <= w[1].lower), "nearest lower bound first ({how})");
                     let mut scored: Vec<(f64, u64)> = Vec::new();
                     for h in hits {
@@ -593,20 +593,20 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
         o.metric = metric;
         let words = aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap());
         let seg = segment(&words);
-        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let encoded: Vec<calipers::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
         assert!(encoded.iter().all(|e| e.sketch.len() * 8 >= 64), "added rows carry sketches");
-        let batch = |from: usize, to: usize| proven::Extra::new(&seg, to - from, |i| added(&encoded[from + i], ids[built + from + i]));
+        let batch = |from: usize, to: usize| calipers::Extra::new(&seg, to - from, |i| added(&encoded[from + i], ids[built + from + i]));
         let (first, second) = (batch(0, 700), batch(700, n - built));
         // vacuum's verdict: every fifth built row, and every fourth added one, is gone
         let row_of = |id: u64| ((id - 1) / 7) as usize;
         let gone = |id: u64| { let r = row_of(id); if r < built { r % 5 == 0 } else { r % 4 == 0 } };
         let keep: Vec<u64> = seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!gone(id)) as u64) << i)).collect();
-        let bits = |extra: &proven::Extra| -> Vec<u64> {
+        let bits = |extra: &calipers::Extra| -> Vec<u64> {
             let mut b = vec![0u64; extra.rows().div_ceil(64)];
             (0..extra.rows()).filter(|&p| !gone(extra_id(extra, p))).for_each(|p| b[p / 64] |= 1 << (p % 64));
             b
         };
-        fn extra_id(e: &proven::Extra, place: usize) -> u64 {
+        fn extra_id(e: &calipers::Extra, place: usize) -> u64 {
             e.ids()[place]
         }
         let (b1, b2) = (bits(&first), bits(&second));
@@ -623,15 +623,15 @@ fn a_fold_keeps_every_row_it_is_given_and_its_bounds() {
         assert_eq!(fold.off(), folded.off(), "the planned lists are the written segment's");
         assert_eq!(seg.off().len(), folded.off().len(), "the same lists");
         for l in 0..seg.lists() {
-            let added = |e: &proven::Extra, b: &[u64]| (0..e.rows()).filter(|&p| b[p / 64] >> (p % 64) & 1 == 1 && seg.encode(&rows[row_of(e.ids()[p]) * d..][..d]).unwrap().list == l as u32).count() as u64;
+            let added = |e: &calipers::Extra, b: &[u64]| (0..e.rows()).filter(|&p| b[p / 64] >> (p % 64) & 1 == 1 && seg.encode(&rows[row_of(e.ids()[p]) * d..][..d]).unwrap().list == l as u32).count() as u64;
             let kept = (seg.off()[l]..seg.off()[l + 1]).filter(|&r| !gone(seg.ids()[r as usize])).count() as u64;
             assert_eq!(folded.off()[l + 1] - folded.off()[l], kept + added(&first, &b1) + added(&second, &b2), "list {l}'s rows");
         }
         for i in 0..folded.rows() {
             let id = match fold.source(i) {
-                proven::Source::Built(r) => seg.ids()[r],
-                proven::Source::Added(0, g) => ids[built + g],
-                proven::Source::Added(_, g) => ids[built + 700 + g],
+                calipers::Source::Built(r) => seg.ids()[r],
+                calipers::Source::Added(0, g) => ids[built + g],
+                calipers::Source::Added(_, g) => ids[built + 700 + g],
             };
             assert_eq!(id, folded.ids()[i], "row {i}'s source");
         }
@@ -678,13 +678,13 @@ fn a_cancelled_build_stops() {
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     // Set while the buffer is made: the build stops after it, and drops it.
     let made = std::cell::Cell::new(false);
-    let err = proven::build_to(&rows, d, &ids, &o, |len| {
+    let err = calipers::build_to(&rows, d, &ids, &o, |len| {
         made.set(true);
         Ok(vec![0u8; len])
     });
     assert!(!made.get() && err.is_err());
     flag.store(false, Ordering::Relaxed);
-    let err = proven::build_to(&rows, d, &ids, &o, |len| {
+    let err = calipers::build_to(&rows, d, &ids, &o, |len| {
         flag.store(true, Ordering::Relaxed);
         Ok(vec![0u8; len])
     });
@@ -699,7 +699,7 @@ struct Wide {
     d: usize,
 }
 
-impl proven::Rows for Wide {
+impl calipers::Rows for Wide {
     fn len(&self) -> usize {
         self.rows.len() / self.d
     }
@@ -721,16 +721,16 @@ fn rows_read_through_rows_build_the_same_segment() {
         let mut o = BuildOptions::default();
         o.metric = metric;
         let slice = build(&rows, d, &ids, &o).unwrap();
-        let read = proven::build_rows(&wide, &ids, &o, |len| Ok(vec![0u8; len])).unwrap();
+        let read = calipers::build_rows(&wide, &ids, &o, |len| Ok(vec![0u8; len])).unwrap();
         assert!(slice == read, "{metric:?}: the segments differ");
     }
     // A row that is not finite is refused, and the buffer never made.
     let mut bad = Wide { rows: wide.rows.clone(), d };
     bad.rows[5 * d + 3] = f64::NAN;
-    let err = proven::build_rows(&bad, &ids, &BuildOptions::default(), |_| -> std::io::Result<Vec<u8>> { panic!("made a buffer") }).unwrap_err();
+    let err = calipers::build_rows(&bad, &ids, &BuildOptions::default(), |_| -> std::io::Result<Vec<u8>> { panic!("made a buffer") }).unwrap_err();
     assert!(err.to_string().contains("finite"), "{err}");
     // Rows that are not the ones named.
-    assert!(proven::build_rows(&wide, &ids[1..], &BuildOptions::default(), |len| Ok(vec![0u8; len])).is_err());
+    assert!(calipers::build_rows(&wide, &ids[1..], &BuildOptions::default(), |len| Ok(vec![0u8; len])).is_err());
 }
 
 /// Rows whose first principal component dominates, as Cohere's embeddings do at 10M rows: its
@@ -798,7 +798,7 @@ fn a_nan_tail_proves_and_does_not_drop_every_row() {
     let seg = Segment::from_bytes(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }).unwrap();
     let mut scratch = Scratch::default();
     for q in rows.chunks_exact(d).step_by(211) {
-        let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let key = |h: &Vec<calipers::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
         let proving = seg.search_with(q, 10, 0, Tolerance::default(), None, 1.0, &mut scratch);
         let nan = seg.search_with(q, 10, 0, Tolerance::default(), None, f64::NAN, &mut scratch);
         let above = seg.search_with(q, 10, 0, Tolerance::default(), None, 7.0, &mut scratch);
@@ -819,7 +819,7 @@ fn the_half_basis_switch_changes_no_proof_and_keeps_bounds_true() {
     let words = aligned(&build(&rows, d, &ids, &BuildOptions::default()).unwrap());
     let seg = segment(&words);
     let mut scratch = Scratch::default();
-    let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+    let key = |h: &Vec<calipers::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
     let (mut with, mut without) = (0usize, 0usize);
     for q in rows.chunks_exact(d).step_by(89) {
         let mut truth: Vec<(f64, u64)> = rows.chunks_exact(d).zip(&ids).map(|(r, &id)| (dist2(q, r, Metric::L2), id)).collect();
@@ -901,7 +901,7 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
     let words = aligned(&build(&rows, d, &ids, &o).unwrap());
     let seg = segment(&words);
     let mut scratch = Scratch::default();
-    let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+    let key = |h: &Vec<calipers::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
     // (rows handed back, neighbours among them) for each hedge
     let hedges = [0.0, 0.25, 0.5, 1.0];
     let mut tally = [(0usize, 0usize); 4];
@@ -937,11 +937,11 @@ fn a_wider_hedge_hands_back_more_rows_and_misses_fewer() {
     assert!(tally[0].0 < tally[3].0, "the hedge changed nothing: {tally:?}");
 }
 
-/// Rows whose bounds are loose for their spacing: pg_proven's check.sql rows (`proven_hedge`, a
+/// Rows whose bounds are loose for their spacing: pg_calipers's check.sql rows (`calipers_hedge`, a
 /// curve of rank 3 in 16 dimensions), 6,000 of them and 10,000. What the codes get wrong there is
 /// a large share of the bounds, and a search that kept a fixed quarter of each row's bounds found
 /// 0.857 (0.6925 of the 10,000) of the true 10 nearest at any number of lists short of all of
-/// them. Searched as pg_proven measures its recall (rows as queries, their own match set aside),
+/// them. Searched as pg_calipers measures its recall (rows as queries, their own match set aside),
 /// recall at the default tail and hedge rises with the lists read, reaches 0.99 well before all
 /// of them, and a search of every list proves whatever its tail.
 #[test]
@@ -957,7 +957,7 @@ fn approximate_recall_rises_with_the_lists_read() {
         let ladder: Vec<usize> = [1, 2, 4, 8, 16, 32, 64].into_iter().filter(|&p| p < lists).chain([lists / 2, lists - 1]).collect();
         let mut found = vec![0usize; ladder.len()];
         let mut asked = 0;
-        let key = |h: &Vec<proven::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let key = |h: &Vec<calipers::Hit>| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
         for q in (0..n).step_by(n / 200) {
             let query = &rows[q * d..][..d];
             // the 10 nearest other rows, and how far the 10th is (a row as near counts: ties)
@@ -1148,8 +1148,8 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
         o.levels = levels;
         let words = aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap());
         let seg = segment(&words);
-        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
-        let extra = proven::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
+        let encoded: Vec<calipers::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let extra = calipers::Extra::new(&seg, n - built, |i| added(&encoded[i], ids[built + i]));
         let also = [(&extra, None)];
         let (start, end) = (words.as_ptr() as usize, words.as_ptr() as usize + words.len() * 8);
         // (read_by_row: the ids, the copies' ids, then each level past the first: its codes, its
@@ -1158,7 +1158,7 @@ fn advice_changes_no_answer_and_names_only_rows_read_one_at_a_time() {
         assert!(by_row.len() >= 2 && by_row.iter().all(|&(a, b)| start <= a && a <= b && b <= end), "a section outside the segment");
         let (mut plain, mut advised) = (Scratch::default(), Scratch::default());
         advised.advise = Some(note);
-        let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let key = |hits: Vec<calipers::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
         for (i, q) in rows.chunks_exact(d).enumerate().step_by(131) {
             for (probes, tail) in [(2, 1.0), (seg.lists() / 4, 1.0), (0, 1.0), (2, 0.5), (seg.lists() / 4, 0.5)] {
                 let a = key(seg.search_also(q, 10, probes, Tolerance::default(), None, tail, &also, &mut plain));
@@ -1224,11 +1224,11 @@ fn records_and_sections_give_the_same_answers() {
             let (x, y) = (named(&sa, name), named(&sb, name));
             assert!(bytes_a[x.clone()] == bytes_b[y] && (x.end <= records.start || x.start >= records.end), "{name}: not the sections' first level, outside the records");
         }
-        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| a.encode(v).unwrap()).collect();
-        let extra = proven::Extra::new(&a, n - built, |i| added(&encoded[i], ids[built + i]));
+        let encoded: Vec<calipers::Encoded> = rows[built * d..].chunks_exact(d).map(|v| a.encode(v).unwrap()).collect();
+        let extra = calipers::Extra::new(&a, n - built, |i| added(&encoded[i], ids[built + i]));
         let also = [(&extra, None)];
         let filter: Vec<u64> = (0..built.div_ceil(64)).map(|i| 0x5555_5555_5555_5555u64.rotate_left(i as u32)).collect();
-        let key = |hits: Vec<proven::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
+        let key = |hits: Vec<calipers::Hit>| hits.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
         let mut scratch = Scratch::default();
         for q in rows.chunks_exact(d).step_by(173) {
             for (probes, tail) in [(0, 1.0), (2, 1.0), (a.lists() / 4, 1.0), (2, 0.5), (a.lists() / 4, 0.35)] {
@@ -1241,7 +1241,7 @@ fn records_and_sections_give_the_same_answers() {
         }
         // folded, each with the added rows: both into records, the same bytes
         let fold = |s: &Segment| {
-            let extra = proven::Extra::new(s, n - built, |i| added(&encoded[i], ids[built + i]));
+            let extra = calipers::Extra::new(s, n - built, |i| added(&encoded[i], ids[built + i]));
             let f = s.fold(None, &[(&extra, None)]);
             // (into words: a segment with read checks is written aligned to 8)
             let mut words = vec![0u64; f.len().div_ceil(8)];
@@ -1259,7 +1259,7 @@ fn records_and_sections_give_the_same_answers() {
             let folded = aligned(bytes);
             let f = segment(&folded);
             assert!(f.records().is_some() && Segment::row_sections(bytes).iter().any(|s| s.0 == "codes0") && f.rows() == n, "a fold keeps records, and the first level again in sections of its own");
-            assert_eq!(f.check_kind(), if bytes == &fa { a.check_kind() } else { proven::CheckKind::None });
+            assert_eq!(f.check_kind(), if bytes == &fa { a.check_kind() } else { calipers::CheckKind::None });
         }
         let (folded_a, folded_b) = (aligned(&fa), aligned(&fb));
         let (f, g) = (segment(&folded_a), segment(&folded_b));
