@@ -2772,6 +2772,32 @@ fn prefetch_rows(l: &Level, rows: Range<usize>) {
     }
 }
 
+/// The segment's rows a search may return.
+#[derive(Clone, Copy)]
+enum Only<'a> {
+    All,
+    /// Those whose bits are set.
+    Bits(&'a [u64]),
+    /// These, ascending.
+    Rows(&'a [u32]),
+}
+
+impl<'a> Only<'a> {
+    fn bits(include: Option<&'a [u64]>) -> Only<'a> {
+        include.map_or(Only::All, Only::Bits)
+    }
+
+    /// The rows of a segment of `n`, ascending, as `out`.
+    fn places(self, n: usize, out: &mut Vec<usize>) {
+        out.clear();
+        match self {
+            Only::All => out.extend(0..n),
+            Only::Bits(bits) => push_set(bits, 0, n, out),
+            Only::Rows(rows) => out.extend(rows.iter().map(|&r| r as usize)),
+        }
+    }
+}
+
 /// The bits set among the first `rows` of `bits`.
 fn ones_below(bits: &[u64], rows: usize) -> usize {
     let words = rows / 64;
@@ -3044,7 +3070,7 @@ impl Segment<'_> {
     /// (`Tail`): a search of every list proves whatever the tail.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail.into().sane(), None, &[], scratch)
+        self.scan(query, k, probes, tol, Only::bits(include), tail.into().sane(), None, &[], scratch)
     }
 
     /// `search_with` over the segment's rows and rows added since (`also`: the rows, and optionally a
@@ -3052,12 +3078,26 @@ impl Segment<'_> {
     /// any other: it is filed under one of the segment's lists and bounded by the same proof.
     #[allow(clippy::too_many_arguments)]
     pub fn search_also(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: impl Into<Tail>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, k, probes, tol, include, tail.into().sane(), None, also, scratch)
+        self.scan(query, k, probes, tol, Only::bits(include), tail.into().sane(), None, also, scratch)
+    }
+
+    /// `search_also` over the segment's rows `rows` alone (their places in it, ascending, each
+    /// once), where the host has them as a list: the same search, and the same rows, as with their
+    /// bits, without a pass over the bits of every row (three of them, with the host's own: 10% of
+    /// a search for a tenant of 1,000 rows among 1M in Postgres). A search that goes through the
+    /// lists (`probes` below the lists, and `rows` too many to read them all) makes the bits here.
+    ///
+    /// # Panics
+    /// If `rows` do not ascend, or name a row the segment does not have.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_rows(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, rows: &[u32], tail: impl Into<Tail>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+        assert!(rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&r| (r as usize) < self.n), "rows of this segment, ascending");
+        self.scan(query, k, probes, tol, Only::Rows(rows), tail.into().sane(), None, also, scratch)
     }
 
     /// `within` over the segment's rows and rows added since.
     pub fn within_also(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), also, scratch)
+        self.scan(query, usize::MAX, 0, tol, Only::bits(include), 1.0.into(), Some(radius2), also, scratch)
     }
 
     /// Every row that may be within `radius2` (a squared distance) of the query: all rows whose
@@ -3065,7 +3105,7 @@ impl Segment<'_> {
     /// below `radius2` too is certainly inside; the host scores the others. Every list is read and
     /// every dismissal is a proof, so no row inside is missed.
     pub fn within(&self, query: &[f32], radius2: f64, tol: Tolerance, include: Option<&[u64]>, scratch: &mut Scratch) -> Vec<Hit> {
-        self.scan(query, usize::MAX, 0, tol, include, 1.0.into(), Some(radius2), &[], scratch)
+        self.scan(query, usize::MAX, 0, tol, Only::bits(include), 1.0.into(), Some(radius2), &[], scratch)
     }
 
     /// The basis's f16 copy (`HalfBasis`), made the first time a search asks for it; `None` where
@@ -3115,11 +3155,11 @@ impl Segment<'_> {
     /// it reads is checked as it is read (`Guard`); on damage it returns nothing and says so in
     /// `scratch.damage`.
     #[allow(clippy::too_many_arguments)]
-    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
+    fn scan(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, only: Only, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch) -> Vec<Hit> {
         scratch.damage = None;
         let guard = Guard::new(self, also);
         // (the offsets of rows added since, read from bytes: whole, before any is read)
-        let hits = if guard.added_section(SLOT_OFF) { self.scan_checked(query, k, probes, tol, include, tail, radius, also, scratch, &guard) } else { Vec::new() };
+        let hits = if guard.added_section(SLOT_OFF) { self.scan_checked(query, k, probes, tol, only, tail, radius, also, scratch, &guard) } else { Vec::new() };
         scratch.checked += guard.bytes.get();
         // (a search of every list under a sparse filter is a scan of its own, with its own guard)
         scratch.damage = scratch.damage.or(guard.damage.get());
@@ -3130,10 +3170,10 @@ impl Segment<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_checked(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
+    fn scan_checked(&self, query: &[f32], k: usize, probes: usize, tol: Tolerance, only: Only, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
         let mut order = std::mem::take(&mut scratch.order);
         order.clear();
-        let hits = self.scan_checked_in(&mut order, query, k, probes, tol, include, tail, radius, also, scratch, checks);
+        let hits = self.scan_checked_in(&mut order, query, k, probes, tol, only, tail, radius, also, scratch, checks);
         // (a search made within this one, `scan` of every list, may have left its own there)
         if order.capacity() >= scratch.order.capacity() {
             order.clear();
@@ -3144,7 +3184,7 @@ impl Segment<'_> {
 
     /// `scan_checked`, with the buffer for the lists it reads.
     #[allow(clippy::too_many_arguments)]
-    fn scan_checked_in(&self, order: &mut Vec<(f32, usize)>, query: &[f32], k: usize, probes: usize, tol: Tolerance, include: Option<&[u64]>, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
+    fn scan_checked_in(&self, order: &mut Vec<(f32, usize)>, query: &[f32], k: usize, probes: usize, tol: Tolerance, only: Only, tail: Tail, radius: Option<f64>, also: &[(&Extra, Option<&[u64]>)], scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
         scratch.used_some = false; // (until it is known which lists it reads: `lists_used`)
         scratch.every_kept = false;
         let asked = tail;
@@ -3154,7 +3194,7 @@ impl Segment<'_> {
         for (extra, bits) in also {
             assert!(extra.off.len() == self.off.len() && bits.is_none_or(|b| b.len() * 64 >= extra.ids.len()), "added rows of this segment, one bit each");
         }
-        if let Some(bits) = include {
+        if let Only::Bits(bits) = only {
             assert!(bits.len() * 64 >= self.n, "one bit per row");
         }
         // A search of some lists goes from its shortcut toward the proof as the share of the lists
@@ -3177,12 +3217,16 @@ impl Segment<'_> {
         };
         // When few rows are included, score them one at a time instead of whole lists. (And the
         // segment's rows a filter keeps: not its bits past the last row, which name none.)
-        let (sparse, kept_rows) = include.map_or((false, self.n), |bits| {
-            let all: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
-            let words = self.n.div_ceil(64);
-            let past = bits[words..].iter().map(|w| w.count_ones() as usize).sum::<usize>() + if self.n % 64 == 0 { 0 } else { (bits[words - 1] >> (self.n % 64)).count_ones() as usize };
-            (all * 8 < self.n, all - past)
-        });
+        let (sparse, kept_rows) = match only {
+            Only::All => (false, self.n),
+            Only::Rows(rows) => (rows.len() * 8 < self.n, rows.len()),
+            Only::Bits(bits) => {
+                let all: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+                let words = self.n.div_ceil(64);
+                let past = bits[words..].iter().map(|w| w.count_ones() as usize).sum::<usize>() + if self.n % 64 == 0 { 0 } else { (bits[words - 1] >> (self.n % 64)).count_ones() as usize };
+                (all * 8 < self.n, all - past)
+            }
+        };
         assert_eq!(query.len(), self.d, "query dimension");
         let d = self.d;
         if k == 0 {
@@ -3305,16 +3349,20 @@ impl Segment<'_> {
             if !checks.small(check::IDS) || !checks.added_section(SLOT_IDS) {
                 return Vec::new();
             }
-            let mut hits = all(self.ids, include);
+            let mut hits = match only {
+                Only::All => all(self.ids, None),
+                Only::Bits(bits) => all(self.ids, Some(bits)),
+                Only::Rows(rows) => rows.iter().map(|&r| Hit { id: self.ids[r as usize], lower: 0.0, upper: f64::INFINITY }).collect(),
+            };
             also.iter().for_each(|&(extra, bits)| hits.extend(all(&extra.ids, bits)));
             return hits;
         }
         // A search of every list under a sparse filter, for the k nearest: the rows it keeps, not
         // the lists (`scan_kept`).
-        if let Some(bits) = include.filter(|_| kept_path() && sparse && radius.is_none() && (probes == 0 || probes >= self.lists())) {
-            if self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize) {
-                return self.scan_kept(k, bits, None, false, also, &bounder, None, scratch, checks);
-            }
+        let fits = self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize);
+        if kept_path() && sparse && fits && radius.is_none() && (probes == 0 || probes >= self.lists()) {
+            only.places(self.n, &mut scratch.held);
+            return self.scan_kept(k, None, also, &bounder, None, scratch, checks);
         }
 
         // A search of some lists under a sparse filter reads the kept rows of the lists it reads,
@@ -3325,15 +3373,27 @@ impl Segment<'_> {
         // names no lists (`lists_used`, as any search under a filter). Not where the host asks for
         // the rows ahead (`advise`: its segment is not all in memory, and every row read may be a
         // wait on the disk), nor where the lists would have been read otherwise (`leans`, copies).
-        let fits = self.n <= u32::MAX as usize && also.iter().all(|(extra, _)| extra.rows() <= u32::MAX as usize);
-        if let Some(bits) = include.filter(|_| kept_path() && sparse && fits && radius.is_none() && !leans && self.copies.ids.is_empty() && probes > 0 && probes < self.lists() && scratch.advise.is_none()) {
+        if kept_path() && sparse && fits && radius.is_none() && !leans && self.copies.ids.is_empty() && probes > 0 && probes < self.lists() && scratch.advise.is_none() {
             let also_kept: usize = also.iter().map(|&(extra, bits)| bits.map_or(extra.rows(), |b| ones_below(b, extra.rows()))).sum();
             if reads_every_kept(kept_rows + also_kept, read, probes, self.n, self.lists()) {
                 scratch.every_kept = true;
                 let narrowing = (tail < 1.0).then_some(Narrow { noise: &noise, hedge, basis_var });
-                return self.scan_kept(k, bits, None, false, also, &bounder, narrowing.as_ref(), scratch, checks);
+                only.places(self.n, &mut scratch.held);
+                return self.scan_kept(k, None, also, &bounder, narrowing.as_ref(), scratch, checks);
             }
         }
+        // (from here on the lists are read, and which of a list's rows are kept is asked of bits)
+        let made;
+        let include = match only {
+            Only::All => None,
+            Only::Bits(bits) => Some(bits),
+            Only::Rows(rows) => {
+                let mut bits = vec![0u64; self.n.div_ceil(64)];
+                rows.iter().for_each(|&r| bits[r as usize / 64] |= 1 << (r % 64));
+                made = bits;
+                Some(&made[..])
+            }
+        };
 
         // The centres, which the lists are ranked by; and under a filter, the lists' offsets and the
         // copies' (read for many lists at once below).
@@ -3569,7 +3629,7 @@ impl Segment<'_> {
                 // (with no read-ahead: a search of every list under a sparse filter reads a row
                 // or two of a list, as the kernel asks for them itself)
                 let advise = scratch.advise.take();
-                let hits = self.scan(query, k, 0, tol, include, asked, radius, also, scratch);
+                let hits = self.scan(query, k, 0, tol, only, asked, radius, also, scratch);
                 scratch.advise = advise;
                 return hits;
             }
@@ -3631,10 +3691,10 @@ impl Segment<'_> {
                 probes = order.len();
             }
         }
-        if let Some(bits) = include.filter(|_| rows_first) {
+        if include.is_some() && rows_first {
             let narrowing = (tail < 1.0).then_some(Narrow { noise: &noise, hedge, basis_var });
             // (the rows of the lists it reads were found above)
-            return self.scan_kept(k, bits, Some(&order[..]), true, also, &bounder, narrowing.as_ref(), scratch, checks);
+            return self.scan_kept(k, Some(&order[..]), also, &bounder, narrowing.as_ref(), scratch, checks);
         }
         // The nearest few lists go first, nearest first: they set the bar. (`probes` stays the lists
         // asked for, all of them or fewer: what `every` lists, the lists that hold rows to read, is
@@ -4598,7 +4658,7 @@ impl Segment<'_> {
     /// some lists that need not prove (`narrow`) drops rows as `scan_checked` does, against the
     /// bar of the narrowed bounds, and returns what it does.
     #[allow(clippy::too_many_arguments)]
-    fn scan_kept(&self, k: usize, include: &[u64], lists: Option<&[(f32, usize)]>, gathered: bool, also: &[(&Extra, Option<&[u64]>)], bounder: &Bounder, narrow: Option<&Narrow>, scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
+    fn scan_kept(&self, k: usize, lists: Option<&[(f32, usize)]>, also: &[(&Extra, Option<&[u64]>)], bounder: &Bounder, narrow: Option<&Narrow>, scratch: &mut Scratch, checks: &Guard) -> Vec<Hit> {
         let Scratch { alive, held, kept, seq, swept, outlasted, finished, advise, .. } = scratch;
         let ql = bounder.ql;
         let (nl, q0) = (self.levels.len(), &ql[0]);
@@ -4609,16 +4669,8 @@ impl Segment<'_> {
         let store = |s: usize| stores[s];
         debug_assert!(narrow.is_some() || q0.rest == q0.proof, "a search that proves");
         kept.clear();
-        // The segment's rows the filter keeps, in the order they are stored: of every list in one
-        // pass over its bits, of some list by list (unless found already, `gathered`); and their
-        // first level.
-        if !gathered {
-            held.clear();
-            match lists {
-                None => push_set(include, 0, self.n, held),
-                Some(order) => order.iter().for_each(|&(_, list)| push_set(include, self.off[list] as usize, self.off[list + 1] as usize, held)),
-            }
-        }
+        // The segment's rows the filter keeps are in `held`, those of a list in the order they are
+        // stored (of every list: `Only::places`); first, their first level.
         {
             let (levels, ids) = store(0);
             let first = &levels[0];
@@ -6206,6 +6258,7 @@ mod tests {
                 let mut bits = vec![0u64; n.div_ceil(64)];
                 seg.ids.iter().enumerate().filter(|(_, &id)| keeps(id)).for_each(|(p, _)| bits[p / 64] |= 1 << (p % 64));
                 assert!(bits.iter().map(|w| w.count_ones() as usize).sum::<usize>() * 8 < n, "{fname}: sparse");
+                let list: Vec<u32> = seg.ids.iter().enumerate().filter(|(_, &id)| keeps(id)).map(|(p, _)| p as u32).collect();
                 let mut extra_bits = vec![0u64; added.div_ceil(64)];
                 (0..added).filter(|&i| keeps((n + i) as u64)).for_each(|i| extra_bits[extra.order()[i] as usize / 64] |= 1 << (extra.order()[i] % 64));
                 for (aname, also) in [("none added", &[][..]), ("added, all kept", &[(&extra, None)][..]), ("added, filtered", &[(&extra, Some(&extra_bits[..]))][..])] {
@@ -6225,6 +6278,12 @@ mod tests {
                                 let new = seg.search_also(q, k, probes, Tolerance::default(), Some(&bits), Tail::from(tail), also, &mut sc);
                                 let all_kept = sc.read_every_kept();
                                 every_kept += all_kept as usize;
+                                // (and the same filter given as a list of rows)
+                                let mut sl = Scratch::default();
+                                let listed = seg.search_rows(q, k, probes, Tolerance::default(), &list, Tail::from(tail), also, &mut sl);
+                                if listed != new || (sl.swept, sl.outlasted, sl.finished, sl.read_every_kept()) != (sc.swept, sc.outlasted, sc.finished, all_kept) {
+                                    bad.push(format!("{how}: the filter's rows as a list: {listed:?}, as bits {new:?}"));
+                                }
                                 if all_kept && (probes == 0 || probes >= lists) {
                                     bad.push(format!("{how}: a search of every list took the rule for some"));
                                 }
