@@ -740,7 +740,7 @@ impl Extra {
     /// keeps the map beside it, and drops the `Extra` first).
     pub unsafe fn from_bytes(seg: &Segment, bytes: &[u8], check_sum: bool) -> Result<Extra, String> {
         fn no<T>(what: impl std::fmt::Display) -> Result<T, String> {
-            Err(format!("proven added rows: {what}"))
+            Err(format!("calipers added rows: {what}"))
         }
         if cfg!(target_endian = "big") {
             return no("their bytes are little-endian, and are borrowed only on a little-endian machine");
@@ -1794,7 +1794,7 @@ impl<'a> ShortBasis<'a> {
     /// for a section of another length or not aligned to 8. Its numbers are not looked at here:
     /// a search reads them only once they match their checksum (`Segment::trust_short_basis`).
     pub(crate) fn view(raw: &'a [u8], dp: usize, d: usize) -> std::io::Result<ShortBasis<'a>> {
-        let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("proven segment: the int16 basis {what}"));
+        let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("calipers segment: the int16 basis {what}"));
         let at = short_codes_at(dp);
         if dp.checked_mul(d).and_then(|x| x.checked_mul(2)).and_then(|x| x.checked_add(at)) != Some(raw.len()) {
             return Err(bad("does not fit the header"));
@@ -4549,8 +4549,8 @@ impl Segment<'_> {
         // way. Near a group of near-copies the sketches dismiss every other row of the lists read,
         // and a row dismissed by its sketch is never one: the host cannot then release the rows it
         // holds, and searches again, wider (138,000 rows of Cohere's 768 dimensions with 2,000
-        // groups of 20 near-copies: at proven.recall 0.95 a query near a group took 6.5 ms, 6.5 at
-        // proven.tail 1, 3.1 with proven.k 40, and the exact search 2.1). So, of the lists read
+        // groups of 20 near-copies: at calipers.recall 0.95 a query near a group took 6.5 ms, 6.5 at
+        // calipers.tail 1, 3.1 with calipers.k 40, and the exact search 2.1). So, of the lists read
         // that do not lean, farthest first, a few rows not found (`CLOSING_TRIES`), checked whole,
         // and the first whose lower bound from every level is past the k-th upper bound closes
         // the result: a row farther than every row the host needs, so that it can release them.
@@ -6981,7 +6981,7 @@ mod tests {
                 let wrote = fold.write(bytes_in_mut(&mut out, fold.len()));
                 assert!(wrote.is_err() == (unit.is_some() || sketch_damaged), "{how}: fold {wrote:?}");
                 if let Err(err) = wrote {
-                    assert!(err.kind() == std::io::ErrorKind::InvalidData && err.to_string().starts_with("proven added rows (batch 0)"), "{how}: {err}");
+                    assert!(err.kind() == std::io::ErrorKind::InvalidData && err.to_string().starts_with("calipers added rows (batch 0)"), "{how}: {err}");
                 }
                 b[at] ^= bit;
             }
@@ -7089,7 +7089,7 @@ mod tests {
                 }
                 let hits = seg.within_also(q, near_upper(&seg, q, &owned), Tolerance::default(), None, &also, &mut sc);
                 assert!(hits.is_empty() && sc.damage() == Some(want), "{name}, {what}: within {:?}", sc.damage());
-                assert!(want.to_string().starts_with("proven added rows (batch 1): "), "{want}");
+                assert!(want.to_string().starts_with("calipers added rows (batch 1): "), "{want}");
             };
             let p = 7;
             for li in 0..nl {

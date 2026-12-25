@@ -3,7 +3,7 @@
 //! nothing it returns, bit for bit; a row added to a list it read can. A database host locks those
 //! lists under serializable transactions in place of the whole index.
 
-use proven::{build, Added, BuildOptions, Encoded, Extra, Metric, Scratch, Segment, Tolerance};
+use calipers::{build, Added, BuildOptions, Encoded, Extra, Metric, Scratch, Segment, Tolerance};
 
 struct Rng(u64);
 impl Rng {

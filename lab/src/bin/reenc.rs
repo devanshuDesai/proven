@@ -5,7 +5,7 @@
 //! Usage: reenc <dataset dir> [--load seg] [--save seg] [--threads 1,4] [--nq 200] [--probes 0,64,256] [--passes 2]
 
 use memmap2::Mmap;
-use proven::{build, Added, BuildOptions, Encoded, Extra, Metric, Rows, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, Added, BuildOptions, Encoded, Extra, Metric, Rows, Scratch, Segment, Tail, Tolerance};
 use rayon::prelude::*;
 use std::{env, fs, fs::File, path::Path, time::Instant};
 
@@ -179,7 +179,7 @@ fn main() {
         1.0 - ab / (aa.sqrt() * bb.sqrt())
     };
     for probes in opt("--probes", "0,64,256").split(',').map(|s| s.parse::<usize>().unwrap()) {
-        let tail = if probes == 0 { Tail::from(1.0) } else { Tail { share: 0.5, hedge: 0.4 } };
+        let tail = if probes == 0 { Tail::from(1.0) } else { Tail { hedge: 0.4, ..Tail::from(0.5) } };
         let mut ms: Vec<Vec<f64>> = vec![Vec::new(); segs.len()];
         let mut found = vec![0usize; segs.len()];
         let mut counts = vec![(0u64, 0u64, 0u64, 0u64, 0usize); segs.len()];

@@ -1,4 +1,4 @@
-//! proven: a nearest-neighbour search kernel whose answers come with bounds.
+//! calipers: a nearest-neighbour search kernel whose answers come with bounds.
 //!
 //! A segment holds, for every row, int8 codes of the vector in a PCA basis, split into levels, and
 //! a few numbers that say how wrong each level's code can be. From those the kernel computes, for
@@ -124,12 +124,12 @@ pub enum Damage {
 impl std::fmt::Display for Damage {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Damage::Section(name) => write!(f, "proven segment: the {name} do not match their checksum"),
-            Damage::List { list, sketches: false } => write!(f, "proven segment: list {list}'s offsets do not match their checksum"),
-            Damage::List { list, sketches: true } => write!(f, "proven segment: list {list}'s sketches do not match their checksum"),
-            Damage::Row { row, level, copy } => write!(f, "proven segment: {} {row} at level {level} does not match its checksum", if *copy { "copy" } else { "row" }),
-            Damage::Added { also, row, level } => write!(f, "proven added rows (batch {also}): row {row} at level {level} does not match its checksum"),
-            Damage::AddedSection { also, section } => write!(f, "proven added rows (batch {also}): the {section} do not match their checksum"),
+            Damage::Section(name) => write!(f, "calipers segment: the {name} do not match their checksum"),
+            Damage::List { list, sketches: false } => write!(f, "calipers segment: list {list}'s offsets do not match their checksum"),
+            Damage::List { list, sketches: true } => write!(f, "calipers segment: list {list}'s sketches do not match their checksum"),
+            Damage::Row { row, level, copy } => write!(f, "calipers segment: {} {row} at level {level} does not match its checksum", if *copy { "copy" } else { "row" }),
+            Damage::Added { also, row, level } => write!(f, "calipers added rows (batch {also}): row {row} at level {level} does not match its checksum"),
+            Damage::AddedSection { also, section } => write!(f, "calipers added rows (batch {also}): the {section} do not match their checksum"),
         }
     }
 }
@@ -310,7 +310,7 @@ pub(crate) fn record_bytes(code_bytes: impl Iterator<Item = usize>) -> usize {
 }
 
 fn bad(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("proven segment: {what}"))
+    io::Error::new(io::ErrorKind::InvalidData, format!("calipers segment: {what}"))
 }
 
 /// A typed view of a section, checked for bounds and alignment.
@@ -403,7 +403,7 @@ impl<'a> Segment<'a> {
         // SAFETY: at least FIXED aligned words (checked above).
         let h = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), FIXED) };
         if !MAGICS.contains(&h[0]) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a proven segment, or one from another format version"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a calipers segment, or one from another format version"));
         }
         let (checked, laid) = (checked_magic(h[0]), build::Layout::of(h[0]));
         let (n, d, dp, lists, cd, nlevels) = (h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize, h[5] as usize, h[6] as usize);

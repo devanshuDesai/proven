@@ -6,7 +6,7 @@
 //! is `exact` must be identical between commits; `partial` (tail 1, some lists) may differ only on
 //! segments with empty lists; `approx` (tail < 1) is expected to differ.
 
-use proven::{build, BuildOptions, Extra, Metric, Scratch, Segment, Tolerance};
+use calipers::{build, BuildOptions, Extra, Metric, Scratch, Segment, Tolerance};
 use std::io::Write;
 
 struct Rng(u64);
@@ -57,7 +57,7 @@ fn aligned(bytes: &[u8]) -> Vec<u64> {
     words
 }
 
-fn line(hits: &[proven::Hit]) -> String {
+fn line(hits: &[calipers::Hit]) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     hits.iter().for_each(|x| (x.id, x.lower.to_bits(), x.upper.to_bits()).hash(&mut h));
@@ -100,8 +100,8 @@ fn main() {
                 // rows added since: some like the data, some far (filed under whatever list is nearest)
                 let mut more: Vec<Vec<f32>> = (0..300).map(|i| rows[(i * 131 % n) * d..][..d].iter().map(|&x| x + 0.3 * r.next()).collect()).collect();
                 more.extend((0..40).map(|_| (0..d).map(|_| 40.0 * r.next()).collect::<Vec<f32>>()));
-                let enc: Vec<proven::Encoded> = more.iter().map(|v| seg.encode(v).unwrap()).collect();
-                let extra = Extra::new(&seg, enc.len(), |i| proven::Added { id: 1_000_000 + i as u64, list: enc[i].list, norm: enc[i].norm, codes: &enc[i].codes, numbers: &enc[i].numbers, sketch: &enc[i].sketch, sketch_numbers: enc[i].sketch_numbers });
+                let enc: Vec<calipers::Encoded> = more.iter().map(|v| seg.encode(v).unwrap()).collect();
+                let extra = Extra::new(&seg, enc.len(), |i| calipers::Added { id: 1_000_000 + i as u64, list: enc[i].list, norm: enc[i].norm, codes: &enc[i].codes, numbers: &enc[i].numbers, sketch: &enc[i].sketch, sketch_numbers: enc[i].sketch_numbers });
                 let extra_bits: Vec<u64> = (0..enc.len().div_ceil(64)).map(|i| 0x5555_5555_5555_5555u64.rotate_left(i as u32)).collect();
                 let tols = [Tolerance::default(), Tolerance { relative: 0.0, absolute: 4.0 * (d as f64 + 8.0) / (1u64 << 24) as f64 }];
                 let mut s = Scratch::default();

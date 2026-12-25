@@ -60,6 +60,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
+name = "calipers"
+version = "0.1.0"
+dependencies = [
+ "faer",
+ "rayon",
+]
+
+[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -667,14 +675,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proven"
-version = "0.1.0"
-dependencies = [
- "faer",
- "rayon",
-]
-
-[[package]]
 name = "pulp"
 version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -972,8 +972,8 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 name = "veclab"
 version = "0.0.0"
 dependencies = [
+ "calipers",
  "memmap2",
- "proven",
  "rayon",
 ]
 

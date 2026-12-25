@@ -10,7 +10,7 @@
 //! runs on different instruction sets can be compared bit for bit; `REVIEW_STRICT=1` fails the
 //! fuzz on results with no closing row too, a fault of the search that int8 builds share.
 
-use proven::{build, BuildOptions, Hit, Metric, Scratch, Segment, Tolerance};
+use calipers::{build, BuildOptions, Hit, Metric, Scratch, Segment, Tolerance};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 // ---------------------------------------------------------------------------------------------
@@ -416,7 +416,7 @@ fn fuzz_case(seed: u64, dig: &mut u64, all8: bool) -> Result<String, String> {
             let r = built + rng.below(n - built);
             grown[r * d..][..d].iter_mut().for_each(|x| *x *= 30.0);
         }
-        let encoded: Vec<proven::Encoded> = match grown[built * d..].chunks_exact(d).map(|v| bseg.encode(v)).collect::<Option<Vec<_>>>() {
+        let encoded: Vec<calipers::Encoded> = match grown[built * d..].chunks_exact(d).map(|v| bseg.encode(v)).collect::<Option<Vec<_>>>() {
             Some(e) => e,
             None => return Ok(format!("an added row not encodable: {what}")),
         };
@@ -428,9 +428,9 @@ fn fuzz_case(seed: u64, dig: &mut u64, all8: bool) -> Result<String, String> {
                 }
             }
         }
-        let extra = proven::Extra::new(&bseg, n - built, |i| {
+        let extra = calipers::Extra::new(&bseg, n - built, |i| {
             let e = &encoded[i];
-            proven::Added { id: (built + i) as u64, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
+            calipers::Added { id: (built + i) as u64, list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
         });
         let mut scratch = Scratch::default();
         for (qi, q) in queries.iter().enumerate().take(3) {
@@ -878,9 +878,9 @@ fn folds_of_folds_stay_exact() {
         let w0 = aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap());
         let s0 = segment(&w0);
         let mid = 2100;
-        let enc = |seg: &Segment, from: usize, to: usize| -> Vec<proven::Encoded> { rows[from * d..to * d].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect() };
+        let enc = |seg: &Segment, from: usize, to: usize| -> Vec<calipers::Encoded> { rows[from * d..to * d].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect() };
         let e1 = enc(&s0, built, mid);
-        let x1 = proven::Extra::new(&s0, mid - built, |i| proven::Added { id: (built + i) as u64, list: e1[i].list, norm: e1[i].norm, codes: &e1[i].codes, numbers: &e1[i].numbers, sketch: &e1[i].sketch, sketch_numbers: e1[i].sketch_numbers });
+        let x1 = calipers::Extra::new(&s0, mid - built, |i| calipers::Added { id: (built + i) as u64, list: e1[i].list, norm: e1[i].norm, codes: &e1[i].codes, numbers: &e1[i].numbers, sketch: &e1[i].sketch, sketch_numbers: e1[i].sketch_numbers });
         let gone = |id: u64| id % 9 == 4;
         let keep: Vec<u64> = s0.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!gone(id)) as u64) << i)).collect();
         let mut kb = vec![0u64; x1.rows().div_ceil(64)];
@@ -891,7 +891,7 @@ fn folds_of_folds_stay_exact() {
         let w1 = aligned(&b1);
         let s1 = segment(&w1);
         let e2 = enc(&s1, mid, n);
-        let x2 = proven::Extra::new(&s1, n - mid, |i| proven::Added { id: (mid + i) as u64, list: e2[i].list, norm: e2[i].norm, codes: &e2[i].codes, numbers: &e2[i].numbers, sketch: &e2[i].sketch, sketch_numbers: e2[i].sketch_numbers });
+        let x2 = calipers::Extra::new(&s1, n - mid, |i| calipers::Added { id: (mid + i) as u64, list: e2[i].list, norm: e2[i].norm, codes: &e2[i].codes, numbers: &e2[i].numbers, sketch: &e2[i].sketch, sketch_numbers: e2[i].sketch_numbers });
         let f2 = s1.fold(None, &[(&x2, None)]);
         let mut b2 = vec![0u8; f2.len()];
         f2.write(&mut b2).unwrap();
@@ -980,7 +980,7 @@ fn a_truncated_segment_is_refused_without_a_panic() {
             Ok(true) => opened.push(len),
             Ok(false) => {}
         }
-        let _ = catch_unwind(|| proven::ids_at(&bytes[..len])).unwrap_or_else(|_| panic!("ids_at panics on {len} bytes"));
+        let _ = catch_unwind(|| calipers::ids_at(&bytes[..len])).unwrap_or_else(|_| panic!("ids_at panics on {len} bytes"));
     }
     for &len in &opened {
         let seg = Segment::from_bytes(&bytes[..len]).unwrap();
@@ -1135,8 +1135,8 @@ fn the_candidate_default_layout_is_exact() {
         let qs = queries_of(&mut rng, &rows[..built * d], d, 0, 12);
         let mut dig = 0;
         check_all(&seg, &rows[..built * d], d, metric, &qs, &[1, 10, 100], &mut dig, &mut Rng(4)).unwrap_or_else(|e| panic!("d {d} {metric:?}: {e}"));
-        let enc: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
-        let extra = proven::Extra::new(&seg, n - built, |i| proven::Added { id: (built + i) as u64, list: enc[i].list, norm: enc[i].norm, codes: &enc[i].codes, numbers: &enc[i].numbers, sketch: &enc[i].sketch, sketch_numbers: enc[i].sketch_numbers });
+        let enc: Vec<calipers::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let extra = calipers::Extra::new(&seg, n - built, |i| calipers::Added { id: (built + i) as u64, list: enc[i].list, norm: enc[i].norm, codes: &enc[i].codes, numbers: &enc[i].numbers, sketch: &enc[i].sketch, sketch_numbers: enc[i].sketch_numbers });
         let fold = seg.fold(None, &[(&extra, None)]);
         let mut out = vec![0u8; fold.len()];
         fold.write(&mut out).unwrap();

@@ -6,7 +6,7 @@
 //! round. Prints each round's mean in µs a row and a hash of the lists the rows were filed under
 //! (the same hash from two versions of the kernel: the same lists). The machine's speed drifts:
 //! to compare two versions, run each in turn, several times.
-use proven::Segment;
+use calipers::Segment;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 

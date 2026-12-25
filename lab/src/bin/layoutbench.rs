@@ -13,7 +13,7 @@
 //! with read checks under the magic of the same layout without them.
 
 use memmap2::Mmap;
-use proven::{Hit, Scratch, Segment, Tail, Tolerance};
+use calipers::{Hit, Scratch, Segment, Tail, Tolerance};
 use std::{env, fs, fs::File, path::Path, time::Instant};
 
 fn floats(m: &[u8]) -> &[f32] {

@@ -2,7 +2,7 @@
 //! still holds and scoring the returned rows still gives exactly the true top k, on data made to
 //! make a 4-bit code as wrong as it can be.
 
-use proven::{build, BuildOptions, Hit, Metric, Scratch, Segment, Tolerance};
+use calipers::{build, BuildOptions, Hit, Metric, Scratch, Segment, Tolerance};
 
 /// A small deterministic generator (xorshift), uniform in [-1, 1).
 struct Rng(u64);
@@ -208,12 +208,12 @@ fn added_and_folded_rows_keep_codes_of_four_bits() {
         let o = options(metric, &[16, 32, 32], &[8, 4, 4]);
         let words = aligned(&build(&rows[..built * d], d, &ids[..built], &o).unwrap());
         let seg = segment(&words);
-        let encoded: Vec<proven::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
+        let encoded: Vec<calipers::Encoded> = rows[built * d..].chunks_exact(d).map(|v| seg.encode(v).unwrap()).collect();
         assert!(encoded.iter().all(|e| e.codes.len() == 80 && e.codes[16..].iter().all(|&c| (-7..=7).contains(&c))), "codes of the 4-bit levels within 7");
         assert!(encoded[0].codes[16..].iter().any(|&c| c.abs() == 7), "the far row's codes clip");
-        let extra = proven::Extra::new(&seg, n - built, |i| {
+        let extra = calipers::Extra::new(&seg, n - built, |i| {
             let e = &encoded[i];
-            proven::Added { id: ids[built + i], list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
+            calipers::Added { id: ids[built + i], list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers }
         });
         let fold = seg.fold(None, &[(&extra, None)]);
         let mut out = vec![0u8; fold.len()];
@@ -262,7 +262,7 @@ fn a_segment_of_the_format_before_opens_and_searches_as_before() {
     now[0] = u64::from_le_bytes(*b"PROVEN05");
     (0..nl).for_each(|i| now[8 + i] |= 8 << 32);
     let (a, b) = (segment(&now), segment(&before));
-    assert_eq!(proven::ids_at(bytes(&before)).unwrap(), proven::ids_at(bytes(&now)).unwrap());
+    assert_eq!(calipers::ids_at(bytes(&before)).unwrap(), calipers::ids_at(bytes(&now)).unwrap());
     let mut scratch = Scratch::default();
     let key = |h: &[Hit]| h.iter().map(|h| (h.id, h.lower.to_bits(), h.upper.to_bits())).collect::<Vec<_>>();
     for q in rows.chunks_exact(d).step_by(301) {
@@ -308,7 +308,7 @@ fn refuses_levels_it_cannot_read() {
     bad[0] = u64::from_le_bytes(*b"PROVEN11");
     let err = Segment::from_bytes(bytes(&bad)).err().unwrap();
     assert!(err.to_string().contains("format version"), "{err}");
-    assert!(proven::ids_at(bytes(&bad)).is_err());
+    assert!(calipers::ids_at(bytes(&bad)).is_err());
     for (levels, bits) in [(vec![16, 16, 32], vec![4, 8, 8]), (vec![16, 16, 32], vec![8, 4, 8]), (vec![16, 16, 32], vec![8, 8, 6]), (vec![16, 16, 32], vec![8, 8])] {
         assert!(build(&rows, d, &ids, &options(Metric::L2, &levels, &bits)).is_err(), "levels {levels:?} of {bits:?} bits");
     }

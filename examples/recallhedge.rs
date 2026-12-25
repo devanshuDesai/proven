@@ -1,6 +1,6 @@
-//! pg_proven's measure_recall on check.sql's proven_hedge rows: recall of a search of 1..64 lists, per (share:hedge) argument.
+//! pg_calipers's measure_recall on check.sql's calipers_hedge rows: recall of a search of 1..64 lists, per (share:hedge) argument.
 //! Usage: cargo run --release --example recallhedge -- 0.5:0.25 0.5:1
-use proven::{build, BuildOptions, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Scratch, Segment, Tail, Tolerance};
 fn main() {
     let (n, d) = (6000usize, 16usize);
     let rows: Vec<f32> = (1..=n).flat_map(|i| (1..=d).map(move |j| ((i as f64 * 0.53 + j as f64 * 0.9).sin() + (i % 13) as f64 * 0.25 * (j as f64 * 1.3).cos()) as f32)).collect();

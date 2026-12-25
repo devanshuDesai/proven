@@ -5,12 +5,12 @@ edition = "2021"
 publish = false
 
 [features]
-pages = ["proven/pages"]
+pages = ["calipers/pages"]
 
 [dependencies]
 memmap2 = "0.9"
 rayon = "1.10"
-proven = { path = ".." }
+calipers = { path = ".." }
 
 [profile.release]
 opt-level = 3

@@ -1,5 +1,5 @@
 //! probe <dir> <query row> <k> <probes> [keep] [tail] [hedge]: the hits of one search with true distances
-use proven::{build, BuildOptions, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Scratch, Segment, Tail, Tolerance};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let dir = std::path::Path::new(&a[1]);

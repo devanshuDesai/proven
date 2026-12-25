@@ -7,7 +7,7 @@
 //! query by query. The machine's speed drifts, so the queries go round by round and the medians
 //! are of every query of every round. (To compare two versions of the kernel, run each in turn,
 //! several times.)
-use proven::{build, BuildOptions, Scratch, Segment, Tolerance};
+use calipers::{build, BuildOptions, Scratch, Segment, Tolerance};
 use std::time::Instant;
 
 /// A small deterministic generator (xorshift), uniform in [-1, 1).

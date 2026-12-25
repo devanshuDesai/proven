@@ -5,11 +5,11 @@
 //! CPU features; `cargo test` runs it as any other test.
 //!
 //! Building is most of what a test costs, and safe code for the most part, so Miri is given the
-//! segments built: with `PROVEN_MIRI_CASES` naming a directory, a run outside Miri leaves each
+//! segments built: with `CALIPERS_MIRI_CASES` naming a directory, a run outside Miri leaves each
 //! segment there, with its rows, queries and their distances, and a run under Miri reads them.
 //! `small_builds` builds a few under Miri itself.
 
-use proven::{build, Added, BuildOptions, CheckKind, Encoded, Extra, Hit, Metric, Model, Scratch, Segment, Source, Tail, Tolerance};
+use calipers::{build, Added, BuildOptions, CheckKind, Encoded, Extra, Hit, Metric, Model, Scratch, Segment, Source, Tail, Tolerance};
 use std::io::{Read, Write};
 
 /// A segment, in an allocation of just its length, and what brute force says of its rows.
@@ -103,7 +103,7 @@ fn options(name: &str) -> (usize, usize, BuildOptions) {
 impl Case {
     fn new(name: &'static str) -> Case {
         let (n, d, o) = options(name);
-        let dir = std::env::var_os("PROVEN_MIRI_CASES").map(std::path::PathBuf::from);
+        let dir = std::env::var_os("CALIPERS_MIRI_CASES").map(std::path::PathBuf::from);
         let file = dir.map(|dir| dir.join(name));
         if cfg!(miri) {
             let file = file.expect("under Miri the segments are read, not built: run ./miri.sh");
@@ -424,10 +424,10 @@ fn models() {
         }
         made.finish().unwrap();
         // sealed again where it lies
-        let (at, count) = proven::ids_at(bytes(&out)).unwrap();
+        let (at, count) = calipers::ids_at(bytes(&out)).unwrap();
         assert_eq!(count, c.n);
-        proven::reseal(bytes_mut(&mut out)).unwrap();
-        assert!(proven::checks_at(bytes(&out)) == (seg.check_kind() != CheckKind::None));
+        calipers::reseal(bytes_mut(&mut out)).unwrap();
+        assert!(calipers::checks_at(bytes(&out)) == (seg.check_kind() != CheckKind::None));
         assert_eq!(&bytes(&out)[at..][..8 * count], bytes(&ids));
         let again = Segment::from_bytes(&bytes(&out)[..model.segment_len()]).unwrap();
         let mut scratch = Scratch::default();
@@ -443,7 +443,7 @@ struct Picked {
     rows: Vec<f32>,
 }
 
-impl proven::Rows for Picked {
+impl calipers::Rows for Picked {
     fn len(&self) -> usize {
         self.rows.len() / self.d
     }

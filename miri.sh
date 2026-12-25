@@ -18,10 +18,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 toolchain=${TOOLCHAIN:-nightly}
 target_dir=${CARGO_TARGET_DIR:-$PWD/target}
-export PROVEN_MIRI_CASES=$target_dir/miri-cases
+export CALIPERS_MIRI_CASES=$target_dir/miri-cases
 
 # The segments the suite searches, built outside Miri (most of the time would go there).
-mkdir -p "$PROVEN_MIRI_CASES"
+mkdir -p "$CALIPERS_MIRI_CASES"
 cargo test --release --test miri
 
 # As release builds run it: a debug assertion must not stop what Miri is to see.

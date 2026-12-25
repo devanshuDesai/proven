@@ -3,7 +3,7 @@
 //! as integer counts, plus a check that every hit's bounds hold its true distance.
 //! Usage: stress2 <dir> [--k 1,10] [--tail 0.5] [--hedge 0.4] [--nq 200] [--keep 1.0] [--ladder ..]
 //!        [--lists N] [--copies f] [--levels a,b] [--cosine] [--added f] [--perturb e] [--scale s] [--dump]
-use proven::{build, Added, BuildOptions, Extra, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, Added, BuildOptions, Extra, Scratch, Segment, Tail, Tolerance};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |name: &str, default: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone()).unwrap_or(default.into());
@@ -28,7 +28,7 @@ fn main() {
     let mut o = BuildOptions::default();
     o.lists = opt("--lists", "0").parse().unwrap();
     o.copies = opt("--copies", "0").parse().unwrap();
-    if cosine { o.metric = proven::Metric::Cosine; }
+    if cosine { o.metric = calipers::Metric::Cosine; }
     if let Some(i) = args.iter().position(|a| a == "--levels") { o.levels = args[i + 1].split(',').map(|s| s.parse().unwrap()).collect(); }
     if let Some(i) = args.iter().position(|a| a == "--sketch") { o.sketch = args[i + 1].parse().ok(); }
     let bytes = build(&rows[..nb * d], d, &ids, &o).unwrap();

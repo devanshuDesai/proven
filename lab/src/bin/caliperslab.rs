@@ -21,10 +21,10 @@
 //! length (a prefix of the embedding, as an index that codes fewer coordinates sees it), and
 //! `--gt FILE` gives their true neighbours (i32, gt_k per query, as gt.i32).
 //!
-//! Usage: provenlab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--half-basis 0|1] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--order 1] [--records 1] [--save FILE | --load FILE] [--unchecked] [--hits FILE] [--fold N]
+//! Usage: caliperslab <dataset dir> [--k 10] [--dims N --gt FILE] [--nq 200] [--probes 0,40,80] [--lists N] [--levels 128,128,256,256] [--bits 8,8,4,4] [--tail 1.0] [--hedge 0.4] [--half-basis 0|1] [--copies 0] [--sketch auto] [--rest 0.006] [--passes 1] [--order 1] [--records 1] [--save FILE | --load FILE] [--unchecked] [--hits FILE] [--fold N]
 
 use memmap2::Mmap;
-use proven::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
+use calipers::{build, BuildOptions, Metric, Scratch, Segment, Tail, Tolerance};
 use std::{env, fs, fs::File, path::Path, time::Instant};
 
 fn floats(m: &[u8]) -> &[f32] {
@@ -154,7 +154,7 @@ fn main() {
     }
     let tail: f64 = opt("--tail", "1.0").parse().unwrap();
     let hedge: f64 = opt("--hedge", "0.4").parse().unwrap();
-    // (as pg_proven's proven.half_basis = auto: on above 1,024 dimensions)
+    // (as pg_calipers's calipers.half_basis = auto: on above 1,024 dimensions)
     let half_basis = opt("--half-basis", if d > 1024 { "1" } else { "0" }) != "0";
     #[cfg(feature = "pages")]
     let mut page_file = args.iter().position(|a| a == "--pages").map(|i| std::io::BufWriter::new(File::create(&args[i + 1]).unwrap()));
@@ -184,7 +184,7 @@ fn main() {
                 let q = &queries[qi * d..][..d];
                 let did = (scratch.swept, scratch.passed, scratch.outlasted, scratch.finished);
                 let (t, before) = (Instant::now(), counters());
-                let hits = seg.search_with(q, k, probes, Tolerance::default(), None, Tail { share: tail, hedge, half_basis }, &mut scratch);
+                let hits = seg.search_with(q, k, probes, Tolerance::default(), None, Tail { half_basis, hedge, ..Tail::from(tail) }, &mut scratch);
                 let took = t.elapsed().as_secs_f64() * 1e3;
                 let after = counters();
                 if let (0, Some(f)) = (pass, hit_file.as_mut()) {
@@ -196,7 +196,7 @@ fn main() {
                     // the segment's pages (8 KiB, or --page-bytes) this search read (with --pages, written out a line a query)
                     let (base_at, len) = (bytes.as_ptr() as usize, bytes.len());
                     let pb: usize = opt("--page-bytes", "8192").parse().unwrap();
-                    let touched = proven::touched();
+                    let touched = calipers::touched();
                     let level_bytes = seg.level_bytes();
                     // (the levels in sections of their own; then, where rows lie in records, the records)
                     let sections = level_bytes.len() - seg.records().is_some() as usize;
